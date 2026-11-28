@@ -5,10 +5,8 @@
 @use Test: @test, @testset
 @use "github.com/jkroso/MiniFB.jl" Window Keys
 @use "github.com/jkroso/Font.jl/units" px
-@use "github.com/jkroso/UI.jl/Interface/Geometric"...
-@use "github.com/jkroso/UI.jl/Interface/draw" frame rect
+@use "github.com/jkroso/UI.jl" padding background border shadow Shadow BorderSide BorderStyle Radius rgb pt mm px Container Box Stack Column Row Scroll ScrollbarMode scroll_into_view! Image Wedge Text TextAlign width height GrowType Alignment radius rect frame save_png
 @use "github.com/jkroso/UI.jl/Interface/testing" click! move!
-@use "github.com/jkroso/UI.jl/Interface/save" save_png
 @use "../web/view" View
 @use "../web" => Web
 @use "../web/paint" => Paint

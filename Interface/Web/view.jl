@@ -35,10 +35,7 @@
 @use "github.com/jkroso/Prospects.jl" @def
 @use "github.com/jkroso/MiniFB.jl" onkey KeyPress Keys flt
 @use "github.com/jkroso/Font.jl/units" px
-@use "github.com/jkroso/UI.jl/Interface/Geometric"...
-@use "github.com/jkroso/UI.jl/Interface/Specific" ConcreteRect
-@use "github.com/jkroso/UI.jl/Interface/abstract" SemanticUI describe handled window_of
-@use "github.com/jkroso/UI.jl/Interface/draw" draw cursor open_url rect redraw_in!
+@use "github.com/jkroso/UI.jl" padding background border shadow Shadow BorderSide BorderStyle Radius rgb pt mm px Container Box Stack Column Row Scroll ScrollbarMode scroll_into_view! Image Wedge Text TextAlign width height GrowType Alignment radius ConcreteRect SemanticUI describe window_of handled draw rect cursor open_url redraw_in!
 @use "./main" => Web
 @use "./live" => Live
 @use "./dom" document

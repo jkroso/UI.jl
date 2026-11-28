@@ -7,10 +7,8 @@
 @use Test: @test, @testset
 @use "github.com/jkroso/MiniFB.jl" Window Keys KeyPress KeyRelease Typed onkey ontype onscroll
 @use "github.com/jkroso/Font.jl/units" px
-@use "github.com/jkroso/UI.jl/Interface/Geometric"...
-@use "github.com/jkroso/UI.jl/Interface/draw" frame rect popups clipboard
+@use "github.com/jkroso/UI.jl" padding background border shadow Shadow BorderSide BorderStyle Radius rgb pt mm px Container Box Stack Column Row Scroll ScrollbarMode scroll_into_view! Image Wedge Text TextAlign width height GrowType Alignment radius rect clipboard popups frame save_png
 @use "github.com/jkroso/UI.jl/Interface/testing" click! move! press! type! holding
-@use "github.com/jkroso/UI.jl/Interface/save" save_png
 @use "../web/dom" document Element attr
 @use "../web/form" => Forms
 @use "../web/files" => Fetch
