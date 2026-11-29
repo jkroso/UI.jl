@@ -349,6 +349,15 @@ if Sys.which("ffmpeg") !== nothing
     @test !ready(v) && !failed(v) && !playing(v) && !has_picture(v)
   end
 
+  # A video bigger than the room it's shown in asks macOS for smaller pictures
+  let small = VideoPlayer(flat, height=20px, screen=true, autoplay=true, muted=true)
+    w = Window(Shelf(small), size=(500px, 400px))
+    shown() = (frame(w); true)
+    @test until(() -> shown() && has_picture(small))
+    @test small.still.image != C_NULL && Skia.sk_image_get_width(small.still.image) < 160
+    pause!(small)
+  end
+
   # The pictures come in sRGB, as macOS shows the video itself. An HD video of #F38020 shows as (241,139,33).
   # Its own numbers, which the pictures had before, are a little darker: about (239,128,30).
   orange = joinpath(dir, "orange.mp4")

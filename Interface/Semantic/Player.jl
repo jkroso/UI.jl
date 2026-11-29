@@ -453,10 +453,10 @@ screen(ctx, ui, area, v::VideoPlayer, m::Playback) = begin
   end
   left, top, wide, tall = flt(area.left), flt(area.top), flt(area.width), flt(area.height)
   # The picture stops inside the player's border and its round corners
-  inset, round = v.screen ? (0px, v.corners) : (1px, 7px)   # a picture that fills a screen has the corners that the player is given
+  inset, corners = v.screen ? (0px, v.corners) : (1px, 7px)   # a picture that fills a screen has the corners that the player is given
   edge = Ref(Skia.sk_rect_t(flt(ui.left + inset), flt(ui.top + inset), flt(ui.left + ui.width - inset), flt(ui.top + ui.height - inset)))
   clip = Skia.sk_path_new()
-  Skia.sk_path_add_rounded_rect(clip, edge, flt(round), flt(round), Skia.SK_PATH_DIRECTION_CW)
+  Skia.sk_path_add_rounded_rect(clip, edge, flt(corners), flt(corners), Skia.SK_PATH_DIRECTION_CW)
   paint = Skia.sk_paint_new()
   Skia.sk_paint_set_antialias(paint, true)
   Skia.sk_canvas_save(ctx)
