@@ -64,9 +64,12 @@
 # A small circle hangs off the bottom edge of each player, at the right, while
 # the mouse is over the player or the file plays. It says how fast the file
 # plays: 1× is as fast as it was made. Click it to play at 1½×, then at 2×, then
-# at ½×, then at 1× again. macOS keeps each voice at its own pitch. A player
-# whose `screen` is true has nothing under it, so its speed button is the last
-# of its controls, after the times, and it shows while they show.
+# at ½×, then at 1× again. macOS keeps each voice at its own pitch. A sound
+# keeps the speed you give that sound. A video plays at one speed, the speed
+# you last chose on any video: the next video starts there, and a video already
+# open changes to it too. A player whose `screen` is true has nothing under it,
+# so its speed button is the last of its controls, after the times, and it
+# shows while they show.
 #
 # Once a click has given a player the keyboard, the space bar plays and stops,
 # ← and → go back and on by 5 seconds, and < and > play slower and faster, by a
@@ -123,9 +126,16 @@ const Player = Union{AudioPlayer,VideoPlayer}
 
 "The file as macOS plays it. It's opened the first time that the player is shown."
 media(p::AudioPlayer) = (p.media === nothing && (p.media = Playback(p.path)); p.media::Playback)
+
+# The speed every video plays at. 1 is as fast as the file was made. A sound keeps its own speed.
+const video_speed = Ref(1.0)
+
 media(p::VideoPlayer) = begin
   p.media === nothing && (p.media = Playback(p.path, from=p.from, to=p.to, length=p.length, loop=p.loop, muted=p.muted, autoplay=p.autoplay))
-  p.media::Playback
+  m = p.media::Playback
+  # It plays at the speed last chosen, even when that choice was on another video
+  m.speed == video_speed[] || speed!(m, video_speed[])
+  m
 end
 
 "Has macOS read enough of the file to play it? A player that hasn't been shown yet hasn't asked macOS for its file."
@@ -185,6 +195,17 @@ speed(p::Player) = media(p).speed
 
 "Play the file at `s` times as fast as it was made. A file that plays changes speed at once."
 speed!(p::Player, s) = (speed!(media(p), s); nothing)
+
+"""
+Play every video at `s` times as fast as it was made. The next video starts at
+that speed, and a video already open changes to it too. A sound keeps its own speed.
+"""
+speed!(p::VideoPlayer, s) = begin
+  s > 0 || error("A file plays at a speed above 0. $s isn't one.")
+  video_speed[] = Float64(s)
+  p.media isa Playback && speed!(p.media, video_speed[])
+  nothing
+end
 
 # The speeds that < and > step through, and the ones that a click on the speed button goes round
 const SPEEDS = (0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0)

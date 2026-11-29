@@ -263,9 +263,12 @@ if Sys.which("ffmpeg") !== nothing
     @test speed(v) == 1.5
     type!(w, "<")
     @test speed(v) == 1.25
-    # The other video plays at its own speed
-    @test speed(t) == 1
+    # The speed is one for every video. One already open changes, and one made after starts there.
+    @test speed(t) == 1.25
+    later = VideoPlayer(flat, height=90px)
+    @test speed(later) == 1.25
     speed!(v, 1)
+    @test speed(t) == 1 && speed(later) == 1
     # The turned video is tall and narrow. The speed button hangs under its controls, so its track keeps its length.
     @test rect(t).width ≈ 240px && parts(t)[2].width > 40px
   end
