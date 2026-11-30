@@ -19,6 +19,7 @@
 # the page shows them, have no place. So a place is never a wrong one.
 
 @use "./entities" entities
+@use "./dom" Element attributes RAW
 
 "Elements whose text a page doesn't show as words"
 const UNSHOWN = ("script", "style", "title", "textarea", "template", "noscript", "xmp", "noembed", "noframes", "iframe", "desc")
@@ -163,4 +164,77 @@ line_column(html::AbstractString, i) = begin
   line = count(==('\n'), before) + 1
   edge = findlast('\n', before)
   (line, length(SubString(before, edge === nothing ? 1 : nextind(before, edge))) + 1)
+end
+
+# --- where an element's tag is ---
+#
+#     ts = start_tags(html)   # each start tag of the HTML, in its order
+#     t = tag_of(ts, e)       # the tag of the element `e` of the page that the HTML made, or nothing
+#     line_column(html, t.from)
+#
+# The engine keeps no link from an element back to its HTML either, so an
+# element is matched by its name and by what its tag says, as the page read
+# it: the page's `k`th element with that same tag is the HTML's `k`th, when
+# the HTML has as many of them as the page. An element that a script made or
+# changed, or that the page made itself, like a <tbody> that the HTML left
+# out, has no tag. So a tag is never a wrong one.
+
+"A start tag of an HTML file: the name of its element in lower case, what the tag says, as a page reads it, its first byte and the byte after it"
+struct StartTag
+  name::String
+  attrs::Dict{String,String}
+  from::Int
+  upto::Int
+end
+
+"The start tags of `html`, in its order, read as a page reads them: none in a comment, or in what a <script>, a <style> or a <title> holds"
+start_tags(html::AbstractString) = begin
+  html = String(html)
+  out = StartTag[]
+  i, n = 1, ncodeunits(html)
+  while i <= n
+    lt = findnext('<', html, i)
+    lt === nothing && break
+    rest = SubString(html, lt)
+    if startswith(rest, "<!--")
+      close = startswith(rest, "<!-->") ? (lt+4:lt+4) : startswith(rest, "<!--->") ? (lt+5:lt+5) : findnext("-->", html, lt + 4)
+      i = close === nothing ? n + 1 : last(close) + 1
+    elseif startswith(rest, "<![CDATA[")
+      close = findnext("]]>", html, lt + 9)
+      i = close === nothing ? n + 1 : last(close) + 1
+    elseif startswith(rest, "<!") || startswith(rest, "<?")
+      gt = findnext('>', html, lt)
+      i = gt === nothing ? n + 1 : gt + 1
+    elseif (m = match(r"^</([A-Za-z][^\s/>]*)[^>]*>?", rest)) !== nothing
+      i = lt + ncodeunits(m.match)
+    elseif (m = match(r"^<([A-Za-z][^\s/>]*)", rest)) !== nothing
+      name = lowercase(m[1])
+      attrs, i, closed = attributes(html, lt + ncodeunits(m.match))
+      push!(out, StartTag(name, attrs, lt, i))
+      # What a <script> or a <style> holds is text, with no tags in it
+      if name in RAW && !closed
+        close = findnext(Regex("</$name\\b[^>]*>?", "i"), html, min(i, n + 1))
+        i = close === nothing ? n + 1 : nextind(html, last(close))
+      end
+    else
+      i = lt + 1
+    end
+  end
+  out
+end
+
+"Each element of the tree under `e`, `e` first, in the order that the HTML has them"
+elements(e::Element, out=Element[]) = (push!(out, e); foreach(c -> c isa Element && elements(c, out), e.children); out)
+
+"The tag of `tags`, the start tags of an HTML file, that the element `e` of the page that the file made is from, or nothing"
+tag_of(tags::AbstractVector{StartTag}, e::Element) = begin
+  same(name, attrs) = name == e.tag && attrs == e.attrs
+  there = findall(t -> same(t.name, t.attrs), tags)
+  isempty(there) && return nothing
+  root = e
+  while root.parent !== nothing; root = root.parent end
+  here = filter(x -> same(x.tag, x.attrs), elements(root))
+  length(here) == length(there) || return nothing
+  k = findfirst(x -> x === e, here)
+  k === nothing ? nothing : tags[there[k]]
 end

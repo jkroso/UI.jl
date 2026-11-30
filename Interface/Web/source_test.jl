@@ -5,6 +5,7 @@
 
 @use Test: @test, @testset
 @use "../web/source" => S
+@use "../web/dom" => Dom
 
 "The words of a page that shows `lines`, one piece of words for each"
 words(lines...) = begin
@@ -52,4 +53,42 @@ end
   @test S.line_column(twice, S.start(S.seen(twice), S.shown(ws), place(ws, "Paint", 2))) == (2, 4)
   # Words that a script wrote aren't in the HTML
   @test S.start(S.seen(twice), S.shown(words("Bought by a script")), 0) === nothing
+end
+
+@testset "an element of a page is the tag of its HTML with the same name and attributes, in the same order" begin
+  html = """<!DOCTYPE html>
+  <body>
+  <!-- <a class="buy">Not a tag</a> -->
+  <script>let a = '<a class="buy">';</script>
+  <p>First</p>
+  <a class="buy" href="#">Buy</a>
+  <p>Second</p>
+    <a class="buy"
+       href="#">Buy again</a>
+  <table><tr><td>Cell</td></tr></table>
+  </body>"""
+  tags = S.start_tags(html)
+  # Tags in a comment and in what a script holds are left out
+  @test [t.name for t in tags] == ["body", "script", "p", "a", "p", "a", "table", "tr", "td"]
+  doc = Dom.document(html)
+  all = S.elements(doc.root)
+  ps = filter(x -> x.tag == "p", all)
+  as = filter(x -> x.tag == "a", all)
+  spot(x) = (t = S.tag_of(tags, x); t === nothing ? nothing : S.line_column(html, t.from))
+  @test spot(ps[2]) == (7, 1) && spot(as[1]) == (6, 1)
+  # A tag over two lines starts where its < is
+  @test spot(as[2]) == (8, 3)
+  # A <tbody> that the page made has no tag, and nor has the <html> or the <head>
+  @test spot(only(filter(x -> x.tag == "tbody", all))) === nothing
+  @test spot(doc.root) === nothing
+  @test spot(only(filter(x -> x.tag == "td", all))) == (10, 12)
+  # An element that a script made, with the same tag as two of the HTML, makes all three unknown
+  extra = Dom.Element("a", Dict("class" => "buy", "href" => "#"))
+  extra.parent = doc.body
+  push!(doc.body.children, extra)
+  @test spot(as[1]) === nothing && spot(extra) === nothing
+  # And one whose attributes a script changed has none either
+  @test spot(ps[1]) == (5, 1)
+  ps[1].attrs["class"] = "new"
+  @test spot(ps[1]) === nothing
 end
