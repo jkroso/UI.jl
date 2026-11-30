@@ -145,6 +145,15 @@ keep!(dir::AbstractString, address::AbstractString, k::Kept; bytes=true) = begin
   nothing
 end
 
+"Remove any copy kept in `dir` for `address`"
+drop_kept!(dir::AbstractString, address::AbstractString) = begin
+  isempty(dir) && return nothing
+  file = joinpath(dir, kept_name(address))
+  rm(file, force=true)
+  rm(file * ".about", force=true)
+  nothing
+end
+
 "Delete the kept files used longest ago, when all of them come to more than `CACHE_MOST` bytes. They're counted once an hour at most."
 prune!(dir::AbstractString) = begin
   time() - PRUNED[] < 3600 && return
@@ -215,9 +224,10 @@ mutable struct Files
   cache::String               # the folder where files are kept between runs, or "" to keep none
   checking::Dict{String,Kept} # the kept copy of each file whose site is being asked whether it has changed
   since::Float64              # a copy kept before this Unix time is checked with its site, however fresh: see `forget!`
+  fresh_from::Float64         # a copy kept before this Unix time is bypassed and replaced on disk: see `forget!(; hard=true)`
 end
 Files(; getter=curl, online=() -> true, cache=getter === curl ? CACHE[] : "") =
-  Files("", Dict{String,Any}(), String[], 0, 0, 0, 0, getter, online, cache, Dict{String,Kept}(), 0.0)
+  Files("", Dict{String,Any}(), String[], 0, 0, 0, 0, getter, online, cache, Dict{String,Kept}(), 0.0, 0.0)
 
 "The address without what follows a #, which names a place in the file and isn't sent to the site"
 bare(address::AbstractString) = String(first(split(strip(address), '#', limit=2)))
@@ -272,11 +282,16 @@ ask!(f::Files, address::AbstractString) = begin
     land!(f, address, nothing)
   else
     k = kept(f.cache, address)
-    if k !== nothing && k.fresh > time() && k.checked >= f.since
+    bypass = k !== nothing && k.checked < f.fresh_from
+    if k !== nothing && !bypass && k.fresh > time() && k.checked >= f.since
       try touch(joinpath(f.cache, kept_name(address))) catch end   # it was used now, so it's deleted after the files used longer ago
       land!(f, address, k.got)
     else
-      k === nothing || (f.checking[address] = k)
+      if k !== nothing && !bypass
+        f.checking[address] = k
+      elseif bypass
+        drop_kept!(f.cache, address)
+      end
       f.known[address] = :queued
       push!(f.queue, address)
       start!(f)
@@ -292,9 +307,10 @@ start!(f::Files) = begin
     get(f.known, address, nothing) === :queued || continue   # it was forgotten since
     isempty(f.dir) && (f.dir = mktempdir())
     name = joinpath(f.dir, string(f.count += 1))
-    # A kept copy that isn't fresh is sent back only if it has changed
+    # A kept copy that isn't fresh is sent back only if it has changed; a hard reload asks unconditionally
     k = get(f.checking, address, nothing)
-    asks = k === nothing ? String[] : [(isempty(k.tag) ? String[] : ["If-None-Match: $(k.tag)"]); (isempty(k.changed) ? String[] : ["If-Modified-Since: $(k.changed)"])]
+    asks = k === nothing ? (f.fresh_from > 0 && !isempty(f.cache) ? ["Cache-Control: no-cache"] : String[]) :
+      [(isempty(k.tag) ? String[] : ["If-None-Match: $(k.tag)"]); (isempty(k.changed) ? String[] : ["If-Modified-Since: $(k.changed)"])]
     job = try (isempty(asks) ? f.getter(address, name, name * ".about") : f.getter(address, name, name * ".about"; headers=asks), name) catch; nothing end
     f.known[address] = job
     job === nothing ? (f.landed += 1) : (f.running += 1)
@@ -367,12 +383,16 @@ coming(f::Files) = count(address -> (job = settle!(f, address); job isa Tuple ||
 """
 Drop every file, so that each is asked for again. The files that are on their
 way are left to end. With `again`, as for a reload, each copy kept on the disk
-until now is checked with its site, however fresh the site said it is.
+until now is checked with its site, however fresh the site said it is. With
+`hard`, each copy kept on the disk until now is bypassed and overwritten on
+disk with a fresh response from its site.
 """
-forget!(f::Files; again=false) = begin
+forget!(f::Files; again=false, hard=false) = begin
   empty!(f.known); empty!(f.queue); empty!(f.checking)
   f.running, f.held = 0, 0
-  again && (f.since = time())
+  now = time()
+  (again || hard) && (f.since = now)
+  hard && (f.fresh_from = now)
   f
 end
 

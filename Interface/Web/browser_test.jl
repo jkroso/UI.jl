@@ -172,6 +172,24 @@ end
     Fetch.ask!(g, "https://cdn.example.com/lib.js")
     settled(g)
     @test asked == ["https://cdn.example.com/lib.js"] && sent["https://cdn.example.com/lib.js"] == ["If-None-Match: \"v1\""] && bytes(g, "https://cdn.example.com/lib.js") == "lib"
+    # A hard reload bypasses the disk cache unconditionally (no ETag), fetches fresh, and overwrites the disk cache
+    site["https://cdn.example.com/lib.js"] = ("max-age=31536000, immutable", "\"v1\"", "lib2")
+    empty!(asked)
+    Fetch.forget!(g; hard=true)
+    Fetch.ask!(g, "https://cdn.example.com/lib.js")
+    settled(g)
+    @test asked == ["https://cdn.example.com/lib.js"] && sent["https://cdn.example.com/lib.js"] == ["Cache-Control: no-cache"] && bytes(g, "https://cdn.example.com/lib.js") == "lib2"
+    # A fresh reader now gets the overwritten copy straight from the disk cache with no request
+    g2 = Fetch.Files(getter=server, cache=dir)
+    empty!(asked)
+    Fetch.ask!(g2, "https://cdn.example.com/lib.js")
+    @test isempty(asked) && bytes(g2, "https://cdn.example.com/lib.js") == "lib2"
+    # If the site now says no-store, a hard reload removes the old disk cache entry
+    site["https://cdn.example.com/lib.js"] = ("no-store", "", "lib3")
+    Fetch.forget!(g; hard=true)
+    Fetch.ask!(g, "https://cdn.example.com/lib.js")
+    settled(g)
+    @test bytes(g, "https://cdn.example.com/lib.js") == "lib3" && Fetch.kept(dir, "https://cdn.example.com/lib.js") === nothing
     # A site that doesn't answer gives the kept copy
     down[] = true
     h = Fetch.Files(getter=server, cache=dir)
