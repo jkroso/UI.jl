@@ -68,9 +68,8 @@
 # leaves the plain wheel to the document. A pinch reaches the page's scripts
 # as a browser sends it, as the wheel with Ctrl held.
 #
-# What it doesn't do yet: a box that's fixed in the window scrolls with the
-# page. What the page's CSS says for the mouse over an element (`:hover`) or
-# for the field with the keyboard (`:focus`) is left out. Text in a field
+# What it doesn't do yet: what the page's CSS says for the mouse over an
+# element (`:hover`) or for the field with the keyboard (`:focus`) is left out. Text in a field
 # that's longer than the field isn't scrolled into view. A selection of the
 # page's words is kept as places in its words, so a script that changes the
 # words before it moves it. A page's `user-select: none` is left out. And see
@@ -477,7 +476,7 @@ draw(ctx, size, ui::ConcreteRect, b::Browser) = begin
   s = scrolled(b)
   left, top, wide, high = Float64(flt(ui.left)), Float64(flt(ui.top)), Float64(flt(ui.width)), Float64(flt(ui.height))
   with_clip(ctx, ui.left, ui.top, ui.width, ui.height) do
-    Web.draw(ctx, p; x=left, y=top - s, top=s, bottom=s + high)
+    Web.draw(ctx, p; x=left, y=top - s, top=s, bottom=s + high, scroll=s)
     # The page's words that are selected, in grey while the keyboard is elsewhere, as a browser shows them. A view that
     # only shows the page shows no selection.
     colour = focused(b) ? SELECTED : ASIDE
@@ -526,17 +525,31 @@ end
 "The element at the point `(x, y)` of the page, or nothing. Of the boxes there, it's the one that the page has last."
 element(b::Browser, x, y) = begin
   p = b.view.page
-  z = p.zoom
+  z, s = p.zoom, scrolled(b)
   places = p.list.places
-  i = findlast(q -> q.left <= x / z < q.left + q.wide && q.top <= y / z < q.top + q.tall, places)
+  i = findlast(q -> (py = (q.fixed ? y - s : y) / z; q.left <= x / z < q.left + q.wide && q.top <= py < q.top + q.tall), places)
   i === nothing ? nothing : places[i].element
+end
+
+"The link at the point `(x, y)` of the page, or nothing when none is there or a fixed box covers it"
+link_at(b::Browser, x, y) = begin
+  p = b.view.page
+  s = scrolled(b)
+  l = Web.link(p, x, y; scroll=s)
+  l === nothing && return nothing
+  if !l.fixed
+    z = p.zoom
+    i = findlast(q -> (py = (q.fixed ? y - s : y) / z; q.left <= x / z < q.left + q.wide && q.top <= py < q.top + q.tall), p.list.places)
+    i !== nothing && p.list.places[i].fixed && return nothing
+  end
+  l
 end
 
 "Where the box of the element `e` is on the page: its left, its top, its width and its height in px, or nothing for an element with no box"
 place(b::Browser, e::Element) = begin
   p = b.view.page
   i = findfirst(q -> q.element === e, p.list.places)
-  i === nothing ? nothing : (q = p.list.places[i]; (q.left, q.top, q.wide, q.tall) .* p.zoom)
+  i === nothing ? nothing : (q = p.list.places[i]; (q.left * p.zoom, q.top * p.zoom + (q.fixed ? scrolled(b) : 0.0), q.wide * p.zoom, q.tall * p.zoom))
 end
 
 "The element of the page that a link to `#name` leads to: the one with that `id`, or the <a> with that `name`"
@@ -723,15 +736,18 @@ The page's own layout of the text says where each letter is.
 """
 caret_stops(b::Browser, e::Element) = begin
   p = b.view.page
-  r = place(b, e)
-  r === nothing && return [(0.0, 0.0, 0.0)]
-  left, top, wide, tall = r
+  idx = findfirst(q -> q.element === e, p.list.places)
+  idx === nothing && return [(0.0, 0.0, 0.0)]
+  q = p.list.places[idx]
+  dy = q.fixed ? scrolled(b) : 0.0
+  left, top, wide, tall = q.left * p.zoom, q.top * p.zoom + dy, q.wide * p.zoom, q.tall * p.zoom
   # The letters that the page drew in the field's box, in order
   letters = NTuple{4,Float64}[]   # left, right, top, tall
   for w in p.words
-    top - 1 <= w.top + w.tall / 2 <= top + tall + 1 || continue
+    wtop = w.top + dy
+    top - 1 <= wtop + w.tall / 2 <= top + tall + 1 || continue
     for i in eachindex(w.letters)
-      left - 1 <= (w.edges[i] + w.edges[i+1]) / 2 <= left + wide + 1 && push!(letters, (w.edges[i], w.edges[i+1], w.top, w.tall))
+      left - 1 <= (w.edges[i] + w.edges[i+1]) / 2 <= left + wide + 1 && push!(letters, (w.edges[i], w.edges[i+1], wtop, w.tall))
     end
   end
   value = Forms.value(e)
@@ -963,7 +979,7 @@ cursor(b::Browser) = begin
   b.active || return b.idle
   at = point(b)
   at === nothing && return :arrow
-  Web.link(b.view.page, at...) === nothing || return :hand
+  link_at(b, at...) === nothing || return :hand
   e = element(b, at...)
   e !== nothing && Forms.typed(e) && return :ibeam
   Select.over_words(page_words(b), at...) ? :ibeam : :arrow
@@ -1078,7 +1094,7 @@ click!(b::Browser, x, y) = begin
   # A click while a script has the mouse to itself goes to that script's element, and follows no link
   b.locked === nothing || return (l === nothing || Live.click!(l, x, y); b)
   e = element(b, x, y)
-  link = Web.link(p, x, y)
+  link = link_at(b, x, y)
   if l !== nothing
     # The page's scripts hear the click first. window.jl ticks a tick box and sends the form of a button.
     Live.click!(l, x, y) || return b

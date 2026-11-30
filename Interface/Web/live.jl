@@ -62,7 +62,7 @@ mutable struct Live
   options::NamedTuple        # what `page` takes
   pictures::Pictures
   page::Union{Page,Nothing}  # the page as it was last laid out
-  places::IdDict{Element,Vector{NTuple{4,Float64}}}   # where the box of each element is in that page, in px before the zoom
+  places::IdDict{Element,Vector{Tuple{Float64,Float64,Float64,Float64,Bool}}}   # where the box of each element is in that page, in px before the zoom, and whether it's fixed in the window
   boxes::IdDict{Element,Box}                          # and the first box of each element
   scroll::Float64                                     # how far down the page the top of the window is, in px before the zoom
   focused::Union{Element,Nothing}                     # the element that has the keyboard
@@ -82,12 +82,15 @@ live(html::AbstractString; wide=700, zoom=1.0, load=src -> nothing, pictures=Pic
      limit=10, say=(level, text) -> nothing, go=nothing, allowed=address -> true, dark=false) = begin
   doc = document(html)
   options = (; wide, zoom, load, css=css * WITH_SCRIPTS, fit, widest, high, base, clock=Clock(), dark)
-  l = Live(doc, Scripts(doc; load, base, say, limit, go, allowed), options, pictures, nothing, IdDict{Element,Vector{NTuple{4,Float64}}}(), IdDict{Element,Box}(),
+  l = Live(doc, Scripts(doc; load, base, say, limit, go, allowed), options, pictures, nothing, IdDict{Element,Vector{Tuple{Float64,Float64,Float64,Float64,Bool}}}(), IdDict{Element,Box}(),
            0.0, nothing, nothing, 0.0)
   s = l.scripts
   s.scroll = (y...) -> isempty(y) ? l.scroll : scroll!(l, y[1])
   s.focused = e -> (l.focused = e; nothing)
-  s.place = e -> (page!(l); get(l.places, e, NTuple{4,Float64}[]))
+  s.place = e -> begin
+    page!(l)
+    [(q[1], q[5] ? q[2] + l.scroll : q[2], q[3], q[4]) for q in get(l.places, e, Tuple{Float64,Float64,Float64,Float64,Bool}[])]
+  end
   s.at = (x, y) -> at(l, x, y)
   s.computed = (e, name) -> computed(l, e, name)
   s.window = () -> (Float64(l.options.wide / l.options.zoom), Float64(something(l.options.high, 800) / l.options.zoom), l.options.dark)
@@ -114,7 +117,7 @@ page!(l::Live) = begin
   p = l.page = page(l.doc; l.options..., pictures=l.pictures, at=time() - s.started)
   empty!(l.places)
   for q in p.list.places
-    push!(get!(() -> NTuple{4,Float64}[], l.places, q.element), (q.left, q.top, q.wide, q.tall))
+    push!(get!(() -> Tuple{Float64,Float64,Float64,Float64,Bool}[], l.places, q.element), (q.left, q.top, q.wide, q.tall, q.fixed))
   end
   empty!(l.boxes)
   note(b::Box) = begin
@@ -138,7 +141,8 @@ was last laid out: the mouse points at what the window shows.
 """
 at(l::Live, x, y; fresh=true) = begin
   places = (fresh ? page!(l) : seen(l)).list.places
-  i = findlast(q -> q.left <= x < q.left + q.wide && q.top <= y < q.top + q.tall, places)
+  s = l.scroll
+  i = findlast(q -> (py = q.fixed ? y - s : y; q.left <= x < q.left + q.wide && q.top <= py < q.top + q.tall), places)
   i === nothing ? nothing : places[i].element
 end
 

@@ -257,9 +257,9 @@ Start or stop the <video> at the point `(x, y)` of the page, as a click on it
 does in a browser, when the video shows its buttons (`controls`). True when
 there was one: lay the page out again then, to see it play.
 """
-toggle!(p::Page, x, y) = begin
-  x, y = x / p.zoom, y / p.zoom
-  i = findlast(q -> q.element.tag == "video" && q.left <= x < q.left + q.wide && q.top <= y < q.top + q.tall, p.list.places)
+toggle!(p::Page, x, y; scroll=0.0) = begin
+  x, y, s = x / p.zoom, y / p.zoom, scroll / p.zoom
+  i = findlast(q -> (py = q.fixed ? y - s : y; q.element.tag == "video" && q.left <= x < q.left + q.wide && q.top <= py < q.top + q.tall), p.list.places)
   (i === nothing || !haskey(p.list.places[i].element.attrs, "controls")) && return false
   e = p.list.places[i].element
   at, again = something(p.at, 0.0), haskey(e.attrs, "loop")
@@ -379,7 +379,7 @@ page(doc::Document; dark=false, wide=700, zoom=1.0, load=src -> nothing, picture
   end
   # The styles of the last time are the page's: the clock keeps what they noted
   clock === nothing || commit!(clock)
-  z(link::Paint.Link) = (left=link.left * zoom, top=link.top * zoom, wide=link.wide * zoom, tall=link.tall * zoom, url=link.url)
+  z(link::Paint.Link) = (left=link.left * zoom, top=link.top * zoom, wide=link.wide * zoom, tall=link.tall * zoom, url=link.url, fixed=link.fixed)
   z(w::Paint.Words) = (before=w.before, top=w.top * zoom, tall=w.tall * zoom, edges=w.edges .* zoom, letters=w.letters, from=w.from, seen=w.seen .* zoom)
   Page(ceil(inner * zoom), ceil(tall * zoom), Float64(zoom), l, zoom == 1 ? l.links : map(z, l.links), zoom == 1 ? l.words : map(z, l.words), pictures, root, at, max(until, flicker), held,
        at === nothing ? Inf : at < until ? at : soon)
@@ -396,11 +396,11 @@ that many seconds after the page was first shown, with no new layout:
 it was when the page was laid out. Only a picture in an <img> does this: one
 behind a box, and all else that moves, needs a new layout.
 """
-draw(canvas, p::Page; x=0.0, y=0.0, top=-Inf, bottom=Inf, at=p.at) = begin
+draw(canvas, p::Page; x=0.0, y=0.0, top=-Inf, bottom=Inf, scroll=0.0, at=p.at) = begin
   Skia.sk_canvas_save(canvas)
   Skia.sk_canvas_translate(canvas, Float32(x), Float32(y))
   Skia.sk_canvas_scale(canvas, Float32(p.zoom), Float32(p.zoom))
-  Paint.draw(canvas, p.list; top=top / p.zoom, bottom=bottom / p.zoom, at)
+  Paint.draw(canvas, p.list; top=top / p.zoom, bottom=bottom / p.zoom, scroll=scroll / p.zoom, at)
   Skia.sk_canvas_restore(canvas)
 end
 
@@ -441,9 +441,9 @@ theme_colour(p::Page; under=0xffffffff) = begin
 end
 
 "The link at the point `(x, y)` of the page, or nothing"
-link(p::Page, x, y) = begin
+link(p::Page, x, y; scroll=0.0) = begin
   # A link that's written later is drawn over one that's written before it
-  i = findlast(l -> l.left <= x <= l.left + l.wide && l.top <= y <= l.top + l.tall, p.links)
+  i = findlast(l -> (py = l.fixed ? y - scroll : y; l.left <= x <= l.left + l.wide && l.top <= py <= l.top + l.tall), p.links)
   i === nothing ? nothing : p.links[i]
 end
 

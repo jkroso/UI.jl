@@ -106,6 +106,10 @@ end
     @test load(joinpath(dir, "note.txt")) === nothing && load("file://" * joinpath(dir, "note.txt")) === nothing
     here = Fetch.loader(f, "file://" * joinpath(dir, "page.html"))
     @test String(here("file://" * joinpath(dir, "note.txt"))) == "private" && String(here(joinpath(dir, "note.txt"))) == "private"
+    @test String(copy(here("file://" * joinpath(dir, "note.txt") * "?v=2"))) == "private"
+    @test String(copy(here("file://" * joinpath(dir, "note.txt") * "?v=2#top"))) == "private"
+    @test Fetch.path("file://" * joinpath(dir, "note.txt") * "#top") == joinpath(dir, "note.txt")
+    @test Fetch.path("file://" * joinpath(dir, "why%3F.txt") * "?v=2") == joinpath(dir, "why?.txt")
     @test Fetch.readable(f, joinpath(dir, "note.txt"), joinpath(dir, "page.html")) && !Fetch.readable(f, joinpath(dir, "note.txt"), "https://example.com/")
   end
   # A script reads the files of its page's own site, and another site's only when that site says so
@@ -675,5 +679,81 @@ end
   onkey(w, KeyRelease{Keys.mouse_middle}(0, w))
   @test Live.evaluate(l, "heard.join('|')") == "down 1 4|move 4|up 1 0"
   @test Browsers.selected_words(b) == ""
+  close(w)
+end
+
+@testset "boxes that stay fixed when the page scrolls" begin
+  site = Dict(
+    "https://example.com/" => ("text/html", """<!doctype html><body style="margin:0;background:#ffffff">
+      <header id=bar style="position:fixed;top:10px;left:0;right:0;height:40px;background:#c02020;z-index:10">
+        <button id=btn style="position:absolute;left:10px;top:5px;width:80px;height:30px">Go</button>
+        <a id=navlink href="/nav" style="position:absolute;left:110px;top:5px;width:80px;height:30px;display:block">Nav</a>
+      </header>
+      <div style="height:260px;background:#ffffff"></div>
+      <div id=under style="height:80px;background:#20a040;position:relative">
+        <button id=underbtn style="position:absolute;left:10px;top:10px;width:80px;height:40px">Under</button>
+        <a id=underlink href="/under" style="position:absolute;left:220px;top:10px;width:120px;height:40px;display:block">Under link</a>
+      </div>
+      <div style="height:1000px;background:#2060c0"></div>
+      <script>
+        var clicks = []
+        document.getElementById('btn').addEventListener('click', () => clicks.push('bar'))
+        document.getElementById('underbtn').addEventListener('click', () => clicks.push('under'))
+      </script></body>"""),
+    "https://example.com/nav" => ("text/html", "<p>nav page</p>"),
+    "https://example.com/under" => ("text/html", "<p>under page</p>"),
+  )
+  b = Browser(files=Fetch.Files(getter=fake(site)), wide=400px, high=300px)
+  w = Window(b, size=(400px, 300px))
+  go!(b, "https://example.com/")
+  frame(w); frame(w)
+  l = b.view.live
+  @test Live.evaluate(l, "Math.round(document.getElementById('bar').getBoundingClientRect().top)") == 10
+
+  # Scroll down so #under (y=260..340) sits right behind #bar (fixed y=10..50)
+  scroll!(b, 250)
+  frame(w)
+  @test Browsers.scrolled(b) == 250
+  # getBoundingClientRect and elementFromPoint keep the fixed bar in the window
+  @test Live.evaluate(l, "Math.round(document.getElementById('bar').getBoundingClientRect().top)") == 10
+  @test Live.evaluate(l, "document.elementFromPoint(50, 25).id") == "btn"
+  @test Live.evaluate(l, "document.elementFromPoint(250, 25).id") == "bar"
+
+  # Clicking the fixed button hits it instead of #underbtn behind it
+  click!(w, (50px, 25px))
+  @test Live.evaluate(l, "clicks.join(',')") == "bar"
+
+  # Clicking an empty area of the fixed bar does not click through to #underlink behind it
+  click!(w, (250px, 25px))
+  frame(w)
+  @test b.shown == "https://example.com/"
+
+  # Paint draws the fixed red bar at the top of the scrolled viewport, over the green band
+  p = b.view.page
+  s = Browsers.scrolled(b)
+  @test Browsers.Web.Paint.edge_colour(p.list, s) == 0xffffffff   # y=0..10 above the bar is white
+  # A fixed header flush with the top edge colours the bar even when the page is scrolled down
+  flush = Browsers.Web.page("""<body style="margin:0;background:#ffffff"><header style="position:fixed;top:0;left:0;right:0;height:40px;background:#142846"></header><div style="height:1000px"></div></body>"""; wide=400, high=300)
+  @test Browsers.Web.Paint.edge_colour(flush.list, 300) == 0xff142846
+  buf = zeros(UInt32, 400, 300)
+  info = Ref(Browsers.Skia.sk_image_info_t(C_NULL, Browsers.Skia.SK_COLOR_TYPE_BGRA_8888, Browsers.Skia.SK_ALPHA_TYPE_PREMUL, 400, 300))
+  GC.@preserve buf info begin
+    surf = Browsers.Skia.sk_surface_make_raster_direct(pointer_from_objref(info), pointer(buf), Csize_t(400 * 4), C_NULL)
+    canvas = Browsers.Skia.sk_surface_get_canvas(surf)
+    Browsers.Skia.sk_canvas_clear(canvas, 0xffffffff)
+    Browsers.Web.draw(canvas, p; y=-s, top=s, bottom=s + 300, scroll=s)
+    Browsers.Skia.sk_surface_unref(surf)
+  end
+  rgb_at(x, y) = (c = buf[x, y]; (Int((c >> 16) & 0xff), Int((c >> 8) & 0xff), Int(c & 0xff)))
+  # (250, 25) is inside the fixed red bar; (250, 70) is in the green band just below it
+  r1, g1, b1 = rgb_at(250, 25)
+  r2, g2, b2 = rgb_at(250, 70)
+  @test r1 > 160 && g1 < 60 && b1 < 60
+  @test g2 > 130 && r2 < 60
+
+  # Clicking the link inside the fixed bar navigates even while scrolled
+  click!(w, (150px, 25px))
+  frame(w); frame(w)
+  @test b.shown == "https://example.com/nav"
   close(w)
 end

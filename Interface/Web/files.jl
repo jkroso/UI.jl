@@ -243,7 +243,7 @@ kind(path::AbstractString) = get(KINDS, lowercase(lstrip(splitext(first(split(pa
 
 "The path of the file on this computer that `address` names, or nothing for an address on the web"
 path(address::AbstractString) = begin
-  m = match(r"^file://(?:localhost)?(/.*)$"i, address)
+  m = match(r"^file://(?:localhost)?(/[^?#]*)"i, address)
   m !== nothing && return replace(String(m[1]), r"%([0-9a-fA-F]{2})" => s -> Char(parse(UInt8, s[2:3], base=16)))
   startswith(address, '/') ? String(address) : nothing
 end

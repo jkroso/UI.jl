@@ -198,13 +198,17 @@ struct Move <: Item
 end
 struct Unmove <: Item end
 
-const Link = @NamedTuple{left::Float64, top::Float64, wide::Float64, tall::Float64, url::String}
+"From here to the `Unpin` that matches, what's drawn stays in the window when the page scrolls"
+struct Pin <: Item end
+struct Unpin <: Item end
+
+const Link = @NamedTuple{left::Float64, top::Float64, wide::Float64, tall::Float64, url::String, fixed::Bool}
 # Where the border of an element's box is on the page. An element in lines of text has one of these for each line that it's in.
-const Place = @NamedTuple{element::Element, left::Float64, top::Float64, wide::Float64, tall::Float64}
+const Place = @NamedTuple{element::Element, left::Float64, top::Float64, wide::Float64, tall::Float64, fixed::Bool}
 
 "The boxes that are drawn apart from the text of the box that orders them: each piece with its band, its z-index and when it was met"
 mutable struct Order
-  pieces::Vector{Tuple{Int,Int,Int,Vector{Item}}}
+  pieces::Vector{Tuple{Int,Int,Int,Vector{Item},Vector{Place},Vector{Link}}}
   clips::Int                 # how many cuts were open where the order started
 end
 
@@ -230,11 +234,16 @@ mutable struct List
   matrix::NTuple{6,Float64}                   # how what's drawn now is moved
   met::Int
   base::String                                # the address of the page, which its links are from
-  places::Vector{Place}                       # where each element's box is, in the order that the boxes are met
+  places::Vector{Place}                       # where each element's box is, in the order that the boxes are drawn
   floats::Vector{Vector{Vector{Item}}}        # for each box that's drawn apart and is open, the floats in it: they're drawn over its text's boxes
   now::Base.RefValue{Any}                     # how many seconds after the page was first shown it's drawn, for its pictures that move, or nothing
   seen::Vector{NTuple{4,Float64}}             # for each cut that's open, the part of the page that it and the cuts round it let be seen
+  place_mark::Int                             # how many places there were when `heading`'s own box was noted
+  link_mark::Int                              # and how many links
+  pinned::Int                                 # how many `position: fixed` boxes are open
 end
+List(items, links, words, wide, tall, background, pictures, before, line, behind, clips, orders, heading, mark, still, corners, matrix, met, base, places, floats, now, seen) =
+  List(items, links, words, wide, tall, background, pictures, before, line, behind, clips, orders, heading, mark, still, corners, matrix, met, base, places, floats, now, seen, 0, 0, 0)
 
 const SAME = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
 "The move `a` after the move `b`"
@@ -602,7 +611,7 @@ end
 place!(l::List, b::Box, x, y, w, h) = begin
   b.element === nothing && return
   x, y, w, h = around(l, x, y, w, h)
-  push!(l.places, (element=b.element, left=x, top=y, wide=w, tall=h))
+  push!(l.places, (element=b.element, left=x, top=y, wide=w, tall=h, fixed=l.pinned > 0))
 end
 
 "Add a rectangle of the page that's a link. Only a page that's a file of this computer links to a file of it."
@@ -611,12 +620,13 @@ link!(l::List, url, x, y, w, h) = begin
   url = resolve(l.base, url)
   occursin(r"^(https?|mailto|tel):"i, url) || (occursin(r"^file:"i, url) && occursin(r"^file:"i, l.base)) || return
   x, y, w, h = around(l, x, y, w, h)
+  fixed = l.pinned > 0
   last = isempty(l.links) ? nothing : l.links[end]
   # A link's words on one line are one rectangle
-  if last !== nothing && last.url == url && abs(last.top - y) < 0.5 && abs(last.tall - h) < 0.5 && abs(last.left + last.wide - x) < 0.5
-    l.links[end] = (left=last.left, top=last.top, wide=x + w - last.left, tall=last.tall, url=url)
+  if last !== nothing && last.url == url && last.fixed == fixed && abs(last.top - y) < 0.5 && abs(last.tall - h) < 0.5 && abs(last.left + last.wide - x) < 0.5
+    l.links[end] = (left=last.left, top=last.top, wide=x + w - last.left, tall=last.tall, url=url, fixed=fixed)
   else
-    push!(l.links, (left=Float64(x), top=Float64(y), wide=Float64(w), tall=Float64(h), url=String(url)))
+    push!(l.links, (left=Float64(x), top=Float64(y), wide=Float64(w), tall=Float64(h), url=String(url), fixed=fixed))
   end
 end
 
@@ -721,8 +731,8 @@ emit!(l::List, b::Box, ox, oy; cuts=nothing) = begin
   order = l.orders[end]
   # It's drawn before the boxes in it that are kept apart too
   met = (l.met += 1)
-  saved = l.items
-  l.items = Item[]
+  saved, saved_places, saved_links = l.items, l.places, l.links
+  l.items, l.places, l.links = Item[], Place[], Link[]
   # What cuts the text here cuts this too. A box with a place of its own is cut only by what cuts the box that it's placed from.
   limit = cuts === nothing ? length(l.clips) : max(order.clips, min(cuts, length(l.clips)))
   open = l.clips[order.clips+1:limit]
@@ -739,14 +749,16 @@ emit!(l::List, b::Box, ox, oy; cuts=nothing) = begin
   end
   foreach(_ -> push!(l.items, Unclip()), open)
   l.seen = kept
-  made = l.items
-  l.items = saved
+  made, made_places, made_links = l.items, l.places, l.links
+  l.items, l.places, l.links = saved, saved_places, saved_links
   z = s.zindex == NO_Z || (s.position == :static && !b.item) ? 0 : s.zindex
   if s.position == :static && s.float != :none && !whole
     # A float is drawn with the box that it's in, after the boxes of that box's text
     push!(l.floats[end], made)
+    append!(l.places, made_places)
+    append!(l.links, made_links)
   else
-    push!(order.pieces, (z < 0 ? 1 : 4, z, met, made))
+    push!(order.pieces, (z < 0 ? 1 : 4, z, met, made, made_places, made_links))
   end
   nothing
 end
@@ -764,29 +776,46 @@ piece!(l::List, b::Box, ox, oy) = begin
   end
   w, h = b.width, b.height
   m = matrix(s, x, y, w, h)
-  saved, was = l.items, l.matrix
-  l.items = Item[]
+  saved, saved_places, saved_links, was = l.items, l.places, l.links, l.matrix
+  l.items, l.places, l.links = Item[], Place[], Link[]
   l.matrix = times(was, m)
-  push!(l.orders, Order(Tuple{Int,Int,Int,Vector{Item}}[], length(l.clips)))
-  heading, mark = l.heading, l.mark
+  push!(l.orders, Order(Tuple{Int,Int,Int,Vector{Item},Vector{Place},Vector{Link}}[], length(l.clips)))
+  heading, mark, place_mark, link_mark = l.heading, l.mark, l.place_mark, l.link_mark
   l.heading = b
-  l.mark = 0
+  l.mark = l.place_mark = l.link_mark = 0
   push!(l.floats, Vector{Item}[])
+  pinned = s.position == :fixed
+  pin = pinned && l.pinned == 0
+  pinned && (l.pinned += 1)
   draw!(l, b, ox, oy)
+  pinned && (l.pinned -= 1)
   floats = pop!(l.floats)
   order = pop!(l.orders)
   # What has a z-index under 0 is drawn over the box's own background and under its text
   sort!(order.pieces; by=x -> (x[1], x[2], x[3]), alg=MergeSort)
-  own = l.items
+  own, own_places, own_links = l.items, l.places, l.links
   cut = min(l.mark, length(own))
   made = own[1:cut]
   foreach(p -> p[1] == 1 && append!(made, p[4]), order.pieces)
   append!(made, @view own[cut+1:end])
   foreach(f -> append!(made, f), floats)
   foreach(p -> p[1] != 1 && append!(made, p[4]), order.pieces)
-  l.heading, l.mark = heading, mark
-  l.items, l.matrix = saved, was
+  pcut = min(l.place_mark, length(own_places))
+  made_places = own_places[1:pcut]
+  foreach(p -> p[1] == 1 && append!(made_places, p[5]), order.pieces)
+  append!(made_places, @view own_places[pcut+1:end])
+  foreach(p -> p[1] != 1 && append!(made_places, p[5]), order.pieces)
+  lcut = min(l.link_mark, length(own_links))
+  made_links = own_links[1:lcut]
+  foreach(p -> p[1] == 1 && append!(made_links, p[6]), order.pieces)
+  append!(made_links, @view own_links[lcut+1:end])
+  foreach(p -> p[1] != 1 && append!(made_links, p[6]), order.pieces)
+  l.heading, l.mark, l.place_mark, l.link_mark = heading, mark, place_mark, link_mark
+  l.items, l.places, l.links, l.matrix = saved, saved_places, saved_links, was
+  append!(l.places, made_places)
+  append!(l.links, made_links)
   # The piece, in what changes how it's drawn
+  pin && push!(l.items, Pin())
   m == SAME || push!(l.items, Move(m))
   shape = isempty(s.clippath) ? nothing : cut_shape(s.clippath, w, h, s.size)
   shape === nothing || push!(l.items, Clip(x + shape[1], y + shape[2], shape[3], shape[4], shape[5], shape[6]))
@@ -803,6 +832,7 @@ piece!(l::List, b::Box, ox, oy) = begin
   layered && push!(l.items, Unlayer())
   shape === nothing || push!(l.items, Unclip())
   m == SAME || push!(l.items, Unmove())
+  pin && push!(l.items, Unpin())
   nothing
 end
 
@@ -921,8 +951,12 @@ draw!(l::List, b::Box, ox, oy) = begin
       push!(l.items, Unlayer(), Unlayer())
     end
   end
-  l.heading === b && (l.mark = length(l.items))
+  if l.heading === b
+    l.mark = length(l.items)
+    l.place_mark = length(l.places)
+  end
   b.element !== nothing && b.element.tag == "a" && link!(l, b.link, x, y, w, h)
+  l.heading === b && (l.link_mark = length(l.links))
   cx, cy = x + b.border[4] + b.padding[4], y + b.border[1] + b.padding[1]
   iw, ih = w - b.border[2] - b.border[4] - b.padding[2] - b.padding[4], h - b.border[1] - b.border[3] - b.padding[1] - b.padding[3]
   if b.kind == :image
@@ -1018,7 +1052,7 @@ draw!(l::List, b::Box, ox, oy) = begin
     for j in links+1:length(l.links)
       k = l.links[j]
       mx, my = by(column(k.top))
-      l.links[j] = (left=k.left + mx, top=k.top + my, wide=k.wide, tall=k.tall, url=k.url)
+      l.links[j] = (left=k.left + mx, top=k.top + my, wide=k.wide, tall=k.tall, url=k.url, fixed=k.fixed)
     end
     for j in words+1:length(l.words)
       k = l.words[j]
@@ -1132,8 +1166,13 @@ edge_colour(l::List, y; under=0xffffffff) = begin
   moves = NTuple{6,Float64}[]
   shares = Float64[1.0]          # how much of each piece that's drawn as one shows
   cuts = NTuple{4,Float64}[]     # the rectangles that what's drawn is cut to
+  pinned = 0                     # how many fixed layers are open
   for i in l.items
-    if i isa Move
+    if i isa Pin
+      pinned += 1
+    elseif i isa Unpin
+      pinned -= 1
+    elseif i isa Move
       push!(moves, m)
       m = times(m, i.m)
     elseif i isa Unmove
@@ -1149,10 +1188,11 @@ edge_colour(l::List, y; under=0xffffffff) = begin
       isempty(cuts) || pop!(cuts)
     elseif i isa Fill || i isa Backing || i isa Picture || i isa Sketch || i isa Moving || i isa Drawing || i isa Widget
       r = placed_area(m, i.x, i.y, i.w, i.h)
-      (r === nothing || !(r[2] <= at < r[2] + r[4])) && continue
+      sample = pinned > 0 ? 0.5 : at
+      (r === nothing || !(r[2] <= sample < r[2] + r[4])) && continue
       share = i isa Fill ? alpha(i.color) * shares[end] : 0.0
       for (k, x) in enumerate(xs)
-        (r[1] <= x < r[1] + r[3] && all(c -> c[1] <= x < c[1] + c[3] && c[2] <= at < c[2] + c[4], cuts)) || continue
+        (r[1] <= x < r[1] + r[3] && all(c -> c[1] <= x < c[1] + c[3] && c[2] <= sample < c[2] + c[4], cuts)) || continue
         seen[k] = !(i isa Fill) ? nothing : share >= 1 ? i.color | 0xff000000 : seen[k] === nothing ? nothing : over(seen[k], i.color, share)
       end
     end
@@ -1857,7 +1897,7 @@ paint!(canvas, f::Layer) = begin
 end
 paint!(canvas, ::Unlayer) = Skia.sk_canvas_restore(canvas)
 
-const Bracket = Union{Clip,Unclip,Layer,Unlayer,Move,Unmove}
+const Bracket = Union{Clip,Unclip,Layer,Unlayer,Move,Unmove,Pin,Unpin}
 
 "The top and the bottom of what an item draws"
 reach(i::Item) = (i.y, i.y + i.h)
@@ -1890,19 +1930,36 @@ hidden(canvas, ::Bracket) = false
 
 """
 Draw the page, with its top left corner at the canvas's. With `top` and
-`bottom`, only what's between those two heights of the page is drawn. What
-the canvas cuts off, as a window does with what's scrolled out of it, isn't
-drawn either.
+`bottom`, only what's between those two heights of the page is drawn. With
+`scroll`, boxes with `position: fixed` stay that many px down the page so
+that they don't move when the window scrolls. What the canvas cuts off, as
+a window does with what's scrolled out of it, isn't drawn either.
 """
-draw(canvas, l::List; top=-Inf, bottom=Inf, at=l.now[]) = begin
-  moved = 0   # how many moves are open: what's moved isn't where its numbers say
+draw(canvas, l::List; top=-Inf, bottom=Inf, scroll=0.0, at=l.now[]) = begin
+  moved = 0    # how many moves are open: what's moved isn't where its numbers say
+  pinned = 0   # how many fixed layers are open: what's fixed stays in the window as the page scrolls
   # A picture that moves shows its picture of the moment `at`, and the list is as it was after
   was, l.now[] = l.now[], at
   for i in l.items
+    if i isa Pin
+      pinned += 1
+      if pinned == 1 && scroll != 0
+        Skia.sk_canvas_save(canvas)
+        Skia.sk_canvas_translate(canvas, 0f0, Float32(scroll))
+      end
+      continue
+    elseif i isa Unpin
+      if pinned == 1 && scroll != 0
+        Skia.sk_canvas_restore(canvas)
+      end
+      pinned -= 1
+      continue
+    end
     i isa Move ? (moved += 1) : i isa Unmove ? (moved -= 1) : nothing
     if !(i isa Bracket)
       a, z = reach(i)
-      ((moved == 0 && (z < top || a > bottom)) || hidden(canvas, i)) && continue
+      lo, hi = pinned > 0 ? (top - scroll, bottom - scroll) : (top, bottom)
+      ((moved == 0 && (z < lo || a > hi)) || hidden(canvas, i)) && continue
     end
     paint!(canvas, i)
   end
