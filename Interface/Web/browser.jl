@@ -331,6 +331,7 @@ show!(b::Browser, c::Coming) = begin
   v.load = Fetch.loader(b.files, c.base)
   v.allowed = address -> Fetch.readable(b.files, address, c.base)
   restart!(v)
+  b.made, b.rest = nothing, 0.0
   b.shown, b.failed, b.title = c.base, c.failed, title_of(c.html)
   b.offset, b.field, b.caret, b.anchor, b.down = 0.0, nothing, 0, 0, nothing
   b.picked, b.drag = (0, 0), :none
