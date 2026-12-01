@@ -63,9 +63,9 @@
 
 @use Random: RandomDevice
 @use "./jsc" => JS
-@use "./jsc" Context Object ScriptError
+@use "./jsc" Context Object ScriptError Raw
 @use "./dom" Node Element Text Document document attr text VOID RAW
-@use "./css" selectors matches resolve media DARK
+@use "./css" selectors matches resolve media DARK declarations
 using Base.ScopedValues: with
 @use "./form" sent
 @use "./window" WINDOW
@@ -117,6 +117,8 @@ mutable struct Scripts
   pending::Vector{Element}       # the <script> elements whose file is on its way
   modules::Modules
   unready::Bool                  # the page waits for its modules before it says that it's ready
+  full_changed::Bool             # true when any non-compositor DOM mutation occurred since last layout
+  composited::Vector{Element}    # elements whose inline style only changed transform/opacity
 end
 
 # No more lines than this are kept in the log: a script in a loop can print for ever
@@ -134,9 +136,10 @@ Scripts(doc::Document; load=address -> nothing, base="", say=(level, text) -> no
         scroll=(y...) -> 0.0, go=nothing, focused=e -> nothing, allowed=address -> true) = begin
   s = Scripts(Context(; limit), doc, Dict{Int,Node}(), IdDict{Node,Int}(), 0, 0, false, Tuple{Symbol,String}[], say, load, String(base),
               place, at, computed, window, Dict{String,Object}(), IdDict{Element,Bool}(), IdDict{Element,Element}(), Dict{String,Any}(), time(),
-              scroll, go, focused, allowed, Element[], Modules(limit), false)
+              scroll, go, focused, allowed, Element[], Modules(limit), false, false, Element[])
   apart!(s, doc.root)
-  made = JS.evaluate(s.js, WINDOW; name="window.js")(natives(s))
+  made = JS.evaluate(s.js, WINDOW; name="window.js")(natives(s), snapshot(s, Node[doc.root]))
+  s.kept = length(s.nodes)
   JS.evaluate(s.js, LOADER; name="modules.js")(Dict{String,Any}(
     # What `import()` asks: the address of the module, once it's there with what it imports, false while a file is on its way
     "gather" => (name, from) -> begin
@@ -146,12 +149,12 @@ Scripts(doc::Document; load=address -> nothing, base="", say=(level, text) -> no
       got === :waiting ? false : got === true ? address : error(got)
     end,
     "resolve" => (name, from) -> something(module_address(s, name, from), name)))
-  for name in ("tick", "waiting", "click", "fire", "script", "ready", "alive", "rejected", "focus", "input", "submit", "locked", "unlock")
+  for name in ("tick", "waiting", "click", "fire", "crossing", "script", "ready", "alive", "rejected", "focus", "input", "submit", "locked", "unlock", "flush", "select")
     s.hooks[name] = made[name]
   end
   JS.unhandled!(s.js, s.hooks["rejected"])
   # A <canvas> that a script can draw on: see context.jl
-  s.hooks["ending"] = Drawing.start!(s.js; node=id -> element(s, id), load=address -> s.load(resolve(home(s), address)), now=() -> time() - s.started, changed=() -> (s.changed = true))
+  s.hooks["ending"] = Drawing.start!(s.js; node=id -> element(s, id), load=address -> s.load(resolve(home(s), address)), now=() -> time() - s.started, changed=() -> (s.changed = true; s.full_changed = true))
   s
 end
 
@@ -283,15 +286,20 @@ html(io::IO, s::Scripts, e::Element) = begin
 end
 inner(io::IO, s::Scripts, e::Element) = foreach(c -> html(io, s, c), get(s.contents, e, e).children)
 
-# What the HTML of a part of a table has to be in, to be read as that part
+# What the HTML of a part of a table (or RCDATA element) has to be in, to be read as that part
 const AROUND = Dict("table" => ("<table>", 1), "thead" => ("<table><thead>", 2), "tbody" => ("<table><tbody>", 2), "tfoot" => ("<table><tfoot>", 2),
-                    "tr" => ("<table><tbody><tr>", 3), "colgroup" => ("<table><colgroup>", 2))
+                    "tr" => ("<table><tbody><tr>", 3), "colgroup" => ("<table><colgroup>", 2),
+                    "textarea" => ("<textarea>", 1), "title" => ("<title>", 1))
+const RAWTEXT_TAGS = ("script", "style", "xmp", "iframe", "noembed", "noframes", "plaintext")
 
 "The tag of the <svg> or <math> that `e` is in, or that it is, or nothing"
 foreign(e) = (while e isa Element; e.tag in ("svg", "math") && return e.tag; e = e.parent end; nothing)
 
 "The nodes that `html` writes, as it would be read in the element `inside` (`nothing` is the body). They're in no tree."
 parsed(s::Scripts, html::AbstractString, inside::Union{Element,Nothing}) = begin
+  if inside !== nothing && inside.tag in RAWTEXT_TAGS
+    return isempty(html) ? Node[] : Node[Text(String(html), nothing)]
+  end
   open, deep = get(AROUND, inside === nothing ? "body" : inside.tag, ("", 0))
   # In an <svg> or a <math>, a tag that ends with `/>` has nothing in it. The reader knows that only inside one.
   outer = foreign(inside)
@@ -353,114 +361,269 @@ end
 "The element that the number `id` means for a search: the whole page when it's 0"
 top(s::Scripts, id) = id == 0 ? (s.doc.root, true) : (element(s, id), false)
 
+"Register `n` under an explicit `id` chosen by JavaScript"
+register!(s::Scripts, id::Int, n::Node) = (s.nodes[id] = n; s.numbers[n] = id; n)
+
+"Flush any buffered DOM mutations from JavaScript into `s.doc`"
+flush!(s::Scripts) = (isopen(s) && haskey(s.hooks, "flush") && guarded(() -> s.hooks["flush"](), s); nothing)
+
+# --- snapshot & batched mutation replay ---------------------------------------------------
+
+const OP_CREATE_EL = Int32(1)
+const OP_CREATE_TEXT = Int32(2)
+const OP_CREATE_COMMENT = Int32(3)
+const OP_CREATE_FRAG = Int32(4)
+const OP_INSERT = Int32(5)
+const OP_REMOVE = Int32(6)
+const OP_SET_ATTR = Int32(7)
+const OP_REMOVE_ATTR = Int32(8)
+const OP_SET_DATA = Int32(9)
+const OP_SET_TEXT = Int32(10)
+const OP_SET_CONTENT = Int32(11)
+
+"Serialize `nodes` and their descendants (including `<template>` fragments) into `[nums, strs]` for JS hydration"
+snapshot(s::Scripts, nodes::AbstractVector{<:Node}) = begin
+  nums = Int[]
+  strs = String[]
+  emit(n::Node, parent_id::Int) = begin
+    id = number(s, n)
+    k = kind(n)
+    if k == 1
+      e = n::Element
+      cid = e.tag == "template" && haskey(s.contents, e) ? number(s, s.contents[e]) : 0
+      push!(nums, id, 1, parent_id, length(e.attrs), cid)
+      push!(strs, e.tag)
+      for (ak, av) in e.attrs
+        push!(strs, ak, av)
+      end
+      for c in e.children
+        emit(c, id)
+      end
+      cid != 0 && emit(s.contents[e], 0)
+    elseif k == 3
+      push!(nums, id, 3, parent_id)
+      push!(strs, (n::Text).text)
+    elseif k == 8
+      push!(nums, id, 8, parent_id)
+      push!(strs, attr(n::Element, "data"))
+    else
+      push!(nums, id, 11, parent_id)
+      for c in (n::Element).children
+        emit(c, id)
+      end
+    end
+  end
+  for n in nodes
+    emit(n, 0)
+  end
+  Any[nums, strs]
+end
+
+"True when `old_s -> new_s` inline style mutation ONLY updates `transform` and/or `opacity` (eligible for compositor fast path)"
+function compositor_only_style(old_s::String, new_s::String)
+  old_s == new_s && return true
+  old_decls = isempty(old_s) ? () : declarations(old_s)
+  new_decls = isempty(new_s) ? () : declarations(new_s)
+  old_other = Dict{String,Tuple{String,Bool}}()
+  old_has_tr = false; old_has_op = false
+  for d in old_decls
+    if d.name == "transform"
+      old_has_tr = true
+    elseif d.name == "opacity"
+      old_has_op = true
+    else
+      old_other[d.name] = (d.value, d.important)
+    end
+  end
+  new_other = Dict{String,Tuple{String,Bool}}()
+  new_has_tr = false; new_has_op = false
+  for d in new_decls
+    if d.name == "transform"
+      (d.important || occursin("var(", d.value) || occursin("env(", d.value) || occursin("em", d.value)) && return false
+      new_has_tr = true
+    elseif d.name == "opacity"
+      (d.important || occursin("var(", d.value) || occursin("env(", d.value)) && return false
+      new_has_op = true
+    else
+      new_other[d.name] = (d.value, d.important)
+    end
+  end
+  # If transform or opacity was removed, fall back to full layout so stylesheet rules take back over cleanly
+  ((old_has_tr && !new_has_tr) || (old_has_op && !new_has_op)) && return false
+  (new_has_tr || new_has_op) || return false
+  old_other == new_other
+end
+
+"Replay a batch of JS DOM mutations (`ops` as Int32Array, `n` words, `strs` as JS Array of strings) onto `s`"
+replay!(s::Scripts, c::Context, a) = begin
+  n = Int(JS.number(c, a[2]))
+  n <= 0 && return nothing
+  m = JS.bytes(c, a[1])
+  m === nothing && return nothing
+  ops = Ptr{Int32}(m[1])
+  strs = a[3]
+  si = Cuint(0)
+  nextstr() = begin
+    v = ccall((:JSObjectGetPropertyAtIndex, JS.LIB), JS.Handle, (JS.Handle, JS.Handle, Cuint, Ptr{JS.Handle}), c.ref, strs, si, C_NULL)
+    si += Cuint(1)
+    JS.text(c, v)
+  end
+  i = 1
+  @inbounds while i <= n
+    op = unsafe_load(ops, i); i += 1
+    if op == OP_CREATE_EL
+      id = Int(unsafe_load(ops, i)); i += 1
+      register!(s, id, Element(nextstr()))
+    elseif op == OP_CREATE_TEXT
+      id = Int(unsafe_load(ops, i)); i += 1
+      register!(s, id, Text(nextstr(), nothing))
+    elseif op == OP_CREATE_COMMENT
+      id = Int(unsafe_load(ops, i)); i += 1
+      register!(s, id, Element("#comment", Dict("data" => nextstr())))
+    elseif op == OP_CREATE_FRAG
+      id = Int(unsafe_load(ops, i)); i += 1
+      register!(s, id, Element("#fragment"))
+    elseif op == OP_INSERT
+      pid = Int(unsafe_load(ops, i)); cid = Int(unsafe_load(ops, i + 1)); bid = Int(unsafe_load(ops, i + 2)); i += 3
+      p = element(s, pid)
+      ch = node(s, cid)
+      was = !s.full_changed && ch.parent !== nothing && connected(s, ch)
+      detach!(ch)
+      ch.parent = p
+      if bid == 0
+        push!(p.children, ch)
+      else
+        b = node(s, bid)
+        idx = something(findfirst(k -> k === b, p.children), length(p.children) + 1)
+        insert!(p.children, idx, ch)
+      end
+      if was || s.full_changed || connected(s, p)
+        s.changed = true
+        s.full_changed = true
+      end
+    elseif op == OP_REMOVE
+      cid = Int(unsafe_load(ops, i)); i += 1
+      ch = node(s, cid)
+      was = !s.full_changed && ch.parent !== nothing && connected(s, ch)
+      detach!(ch)
+      if was
+        s.changed = true
+        s.full_changed = true
+      end
+    elseif op == OP_SET_ATTR
+      id = Int(unsafe_load(ops, i)); i += 1
+      e = element(s, id)
+      k = nextstr()
+      new_val = nextstr()
+      old_val = k == "style" && !s.full_changed ? get(e.attrs, "style", "") : ""
+      e.attrs[k] = new_val
+      if connected(s, e)
+        if k == "style" && !s.full_changed && compositor_only_style(old_val, new_val)
+          s.changed = true
+          any(x -> x === e, s.composited) || push!(s.composited, e)
+        else
+          s.changed = true
+          s.full_changed = true
+        end
+      end
+    elseif op == OP_REMOVE_ATTR
+      id = Int(unsafe_load(ops, i)); i += 1
+      e = element(s, id)
+      delete!(e.attrs, nextstr())
+      if !s.full_changed && connected(s, e)
+        s.changed = true
+        s.full_changed = true
+      end
+    elseif op == OP_SET_DATA
+      id = Int(unsafe_load(ops, i)); i += 1
+      nd = node(s, id)
+      v = nextstr()
+      nd isa Text ? (nd.text = v) : (nd.attrs["data"] = v)
+      if !s.full_changed && connected(s, nd)
+        s.changed = true
+        s.full_changed = true
+      end
+    elseif op == OP_SET_TEXT
+      id = Int(unsafe_load(ops, i)); tid = Int(unsafe_load(ops, i + 1)); i += 2
+      e = element(s, id)
+      foreach(k -> k.parent = nothing, e.children)
+      empty!(e.children)
+      if tid != 0
+        t = Text(nextstr(), e)
+        register!(s, tid, t)
+        push!(e.children, t)
+      end
+      if !s.full_changed && connected(s, e)
+        s.changed = true
+        s.full_changed = true
+      end
+    elseif op == OP_SET_CONTENT
+      tid = Int(unsafe_load(ops, i)); fid = Int(unsafe_load(ops, i + 1)); i += 2
+      s.contents[element(s, tid)] = element(s, fid)
+    end
+  end
+  nothing
+end
+
 # --- what a script can ask ----------------------------------------------------------------
 
 "The Julia functions that window.jl calls, by name. Each takes and gives numbers, strings and lists of them."
 natives(s::Scripts) = begin
-  touched() = (s.changed = true; nothing)
   Dict{String,Any}(
     "root" => () -> number(s, s.doc.root),
     "quirks" => () -> s.doc.mode == :quirks,
-    "kind" => id -> kind(node(s, id)),
-    "tag" => id -> element(s, id).tag,
-    "parent" => id -> number(s, node(s, id).parent),
-    "children" => id -> (n = node(s, id); n isa Element ? Int[number(s, c) for c in n.children] : Int[]),
-    "child" => (id, i) -> begin
-      n = node(s, id)
-      (n isa Element && !isempty(n.children)) ? number(s, i < 0 ? n.children[end] : n.children[1]) : 0
-    end,
-    "sibling" => (id, step) -> begin
-      n = node(s, id)
-      n.parent === nothing && return 0
-      i = index(n) + Int(step)
-      checkbounds(Bool, n.parent.children, i) ? number(s, n.parent.children[i]) : 0
-    end,
-    "connected" => id -> connected(s, node(s, id)),
-    "order" => (a, b) -> order(node(s, a), node(s, b)),
+    "flush" => Raw((c, a) -> replay!(s, c, a)),
 
-    "text" => id -> (n = node(s, id); iscomment(n) ? attr(n, "data") : text(n)),
-    "setText" => (id, value) -> begin
-      e = element(s, id)
-      refill!(e, isempty(value) ? Node[] : Node[Text(value, nothing)])
-      touched()
-    end,
-    "data" => id -> (n = node(s, id); n isa Text ? n.text : attr(n, "data")),
-    "setData" => (id, value) -> begin
-      n = node(s, id)
-      n isa Text ? (n.text = value) : (n.attrs["data"] = value)
-      touched()
-    end,
-
-    "attr" => (id, name) -> get(element(s, id).attrs, name, nothing),
-    "setAttr" => (id, name, value) -> (element(s, id).attrs[name] = value; touched()),
-    "removeAttr" => (id, name) -> (delete!(element(s, id).attrs, name); touched()),
-    "attrs" => id -> (out = String[]; foreach(((k, v),) -> push!(out, k, v), element(s, id).attrs); out),
-
-    "create" => tag -> number(s, Element(String(tag))),
-    "createText" => value -> number(s, Text(String(value), nothing)),
-    "createComment" => value -> number(s, Element("#comment", Dict("data" => String(value)))),
-    "createFragment" => () -> number(s, Element("#fragment")),
-    "clone" => (id, deep) -> number(s, clone(s, node(s, id), deep)),
-    "content" => id -> number(s, get!(() -> Element("#fragment"), s.contents, element(s, id))),
-    "insert" => (parent, child, before) -> begin
-      p, c = element(s, parent), node(s, child)
-      detach!(c)
-      i = before == 0 ? length(p.children) + 1 : something(findfirst(k -> k === node(s, before), p.children), length(p.children) + 1)
-      c.parent = p
-      insert!(p.children, i, c)
-      touched()
-    end,
-    "remove" => id -> (detach!(node(s, id)); touched()),
-
-    "html" => id -> sprint(inner, s, element(s, id)),
-    "outer" => id -> sprint(html, s, element(s, id)),
-    "setHTML" => (id, value) -> begin
-      e = element(s, id)
-      refill!(e, parsed(s, value, e))
-      touched()
-    end,
-    "parse" => (inside, value) -> begin
+    "html" => Raw((c, a) -> sprint(inner, s, element(s, Int(JS.number(c, a[1]))))),
+    "outer" => Raw((c, a) -> sprint(html, s, element(s, Int(JS.number(c, a[1]))))),
+    "setHTML" => Raw((c, a) -> begin
+      e = element(s, Int(JS.number(c, a[1])))
+      new = parsed(s, JS.text(c, a[2]), e)
+      refill!(e, new)
+      if !s.full_changed && connected(s, e)
+        s.changed = true
+        s.full_changed = true
+      end
+      snapshot(s, new)
+    end),
+    "parse" => Raw((c, a) -> begin
+      inside = Int(JS.number(c, a[1]))
       fragment = Element("#fragment")
-      refill!(fragment, parsed(s, value, inside == 0 ? nothing : element(s, inside)))
-      number(s, fragment)
-    end,
+      refill!(fragment, parsed(s, JS.text(c, a[2]), inside == 0 ? nothing : element(s, inside)))
+      snapshot(s, Node[fragment])
+    end),
 
-    "query" => (id, selector, all) -> begin
-      sels = selected(s, selector)
-      from, self = top(s, id)
-      under(e -> fits(sels, e), s, from, all; self)
-    end,
-    "matches" => (id, selector) -> fits(selected(s, selector), element(s, id)),
-    "closest" => (id, selector) -> begin
-      sels = selected(s, selector)
-      e = element(s, id)
+    "query" => Raw((c, a) -> begin
+      sels = selected(s, JS.text(c, a[2]))
+      from, self = top(s, Int(JS.number(c, a[1])))
+      under(e -> fits(sels, e), s, from, JS.flag(c, a[3]); self)
+    end),
+    "matches" => Raw((c, a) -> fits(selected(s, JS.text(c, a[2])), element(s, Int(JS.number(c, a[1]))))),
+    "closest" => Raw((c, a) -> begin
+      sels = selected(s, JS.text(c, a[2]))
+      e = element(s, Int(JS.number(c, a[1])))
       while e !== nothing && !isfragment(e)
         fits(sels, e) && return number(s, e)
         e = e.parent
       end
       0
-    end,
-    "tagged" => (id, tag) -> begin
-      from, self = top(s, id)
-      under(e -> e.tag == tag, s, from, true; self)
-    end,
-    "byId" => id -> (found = under(e -> get(e.attrs, "id", nothing) == id, s, s.doc.root, false; self=true); isempty(found) ? 0 : found[1]),
+    end),
 
-    "rects" => id -> begin
-      e = node(s, id)
+    "rects" => Raw((c, a) -> begin
+      e = node(s, Int(JS.number(c, a[1])))
       out = Float64[]
       e isa Element && connected(s, e) && foreach(r -> append!(out, r), s.place(e))
       out
-    end,
-    "hit" => (x, y) -> number(s, s.at(Float64(x), Float64(y))),
+    end),
+    "hit" => Raw((c, a) -> number(s, s.at(JS.number(c, a[1]), JS.number(c, a[2])))),
     "window" => () -> (w = s.window(); [w[1], w[2]]),
-    "computed" => (id, name) -> (e = element(s, id); connected(s, e) ? s.computed(e, String(name)) : nothing),
+    "computed" => Raw((c, a) -> (e = element(s, Int(JS.number(c, a[1]))); connected(s, e) ? s.computed(e, JS.text(c, a[2])) : nothing)),
     "media" => query -> (w = s.window(); with(() -> media(query, w[1], w[2]), DARK => length(w) > 2 && w[3] === true)),
-    "scroll" => () -> Float64(s.scroll()),
-    "scrollTo" => y -> (s.scroll(Float64(y)); nothing),
+    "scroll" => Raw((c, a) -> Float64(s.scroll())),
+    "scrollTo" => Raw((c, a) -> (s.scroll(JS.number(c, a[1])); nothing)),
     "go" => address -> (go!(s, resolve(home(s), address)); nothing),
     "send" => (form, by) -> (send!(s, element(s, form), by == 0 ? nothing : element(s, by)); nothing),
-    "focused" => id -> (s.focused(id == 0 ? nothing : element(s, id)); nothing),
+    "focused" => Raw((c, a) -> (id = Int(JS.number(c, a[1])); s.focused(id == 0 ? nothing : element(s, id)); nothing)),
 
     "log" => (level, line) -> note!(s, Symbol(level), line),
     # A file that's on its way is false, and one that can't be had, or that a script of this page may not read, is nothing
@@ -470,7 +633,7 @@ natives(s::Scripts) = begin
     end,
     "resolve" => address -> isempty(address) ? home(s) : resolve(home(s), address),
     "join" => (base, address) -> resolve(base, address),
-    "now" => () -> 1000 * (time() - s.started),
+    "now" => Raw((c, a) -> 1000.0 * (time() - s.started)),
     "run" => id -> (run!(s, element(s, id)); nothing),
     "random" => n -> Int.(rand(RandomDevice(), UInt8, Int(n))),
   )
@@ -527,6 +690,7 @@ run!(s::Scripts, e::Element) = begin
   end
   guarded(() -> s.hooks["script"](id), s)
   guarded(() -> JS.evaluate(s.js, code; name=isempty(src) ? "" : resolve(home(s), src)), s)
+  flush!(s)
   guarded(() -> s.hooks["script"](0), s)
   isempty(src) || guarded(() -> s.hooks["fire"](id, "load"), s)
   nothing
@@ -604,6 +768,10 @@ submit!(s::Scripts, form::Element, by::Union{Element,Nothing}=nothing) = guarded
 fire!(s::Scripts, e::Union{Element,Nothing}, type::AbstractString, init=Dict{String,Any}("bubbles" => true, "cancelable" => true)) =
   guarded(() -> s.hooks["fire"](number(s, e), type, init), s, true)::Bool
 
+"Tell the page's scripts that the pointer moved from `old` to `next` (`pointerout`/`mouseout`/`pointerleave`/`mouseleave`/`pointerover`/`mouseover`/`pointerenter`/`mouseenter`)"
+crossing!(s::Scripts, old::Union{Element,Nothing}, next::Union{Element,Nothing}, init=Dict{String,Any}("bubbles" => true, "cancelable" => true)) =
+  (guarded(() -> s.hooks["crossing"](number(s, old), number(s, next), init), s); nothing)
+
 """
 True while a script of the page has the mouse to itself, since it asked with
 `requestPointerLock`. Each event of the mouse goes to the element that asked
@@ -614,8 +782,17 @@ locked(s::Scripts) = guarded(() -> s.hooks["locked"](), s, 0) != 0
 "Take the mouse back from the script that has it to itself, as Esc does. The page hears `pointerlockchange`."
 unlock!(s::Scripts) = (guarded(() -> s.hooks["unlock"](), s); nothing)
 
+"Select the option `option` in the `<select>` `list`, keeping the JS DOM mirror in sync"
+select!(s::Scripts, list::Element, option::Element) = (guarded(() -> s.hooks["select"](number(s, list), number(s, option)), s); nothing)
+
 "Run `code` in the page, and give the value of its last statement. What the script throws is thrown here, as a `ScriptError`."
-evaluate(s::Scripts, code::AbstractString; kw...) = JS.evaluate(s.js, code; kw...)
+evaluate(s::Scripts, code::AbstractString; kw...) = begin
+  try
+    JS.evaluate(s.js, code; kw...)
+  finally
+    flush!(s)
+  end
+end
 
 # --- modules ------------------------------------------------------------------------------
 
@@ -742,6 +919,7 @@ run_module!(s::Scripts, e::Element) = begin
   longer && JS.limit!(s.js, MODULE_LIMIT)
   try
     guarded(() -> JS.evaluate(s.js, "globalThis[Symbol.for('ladder.modules')].run(" * repr(address) * ")"; name=address), s)
+    flush!(s)
   finally
     longer && JS.limit!(s.js, s.modules.limit)
   end
@@ -751,6 +929,7 @@ end
 
 "Forget the number of each node that no script holds any more, so that Julia can free the nodes that left the page"
 sweep!(s::Scripts) = begin
+  flush!(s)
   JS.collect!(s.js)
   alive = guarded(() -> s.hooks["alive"](), s)
   alive === nothing && return
@@ -764,4 +943,4 @@ sweep!(s::Scripts) = begin
   nothing
 end
 
-export Scripts, ScriptError, start!, step!, waiting, click!, fire!, focus!, input!, submit!, locked, unlock!, sweep!, evaluate
+export Scripts, ScriptError, start!, step!, waiting, click!, fire!, crossing!, focus!, input!, submit!, select!, locked, unlock!, sweep!, evaluate

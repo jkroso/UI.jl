@@ -48,9 +48,13 @@
 #
 # Use a live page from the main task only: see jsc.jl.
 
-@use "./dom" Element Document document
+@use "./dom" Element Document document attr
+@use "./css" HOVERED ACTIVED FOCUSED declarations
+using Base.ScopedValues: with
 @use "./box" Box
-@use "./style" alpha Clock events!
+@use "./style" => StyleMod
+@use "./style" alpha Clock events! px isauto NO_Z
+@use "./paint" => Paint
 @use "./script" => JS
 @use "./script" Scripts ScriptError
 @use "./main" Page Pictures page moving due retry!
@@ -67,6 +71,9 @@ mutable struct Live
   scroll::Float64                                     # how far down the page the top of the window is, in px before the zoom
   focused::Union{Element,Nothing}                     # the element that has the keyboard
   over::Union{Element,Nothing}                        # the element that the mouse is over
+  pressed::Union{Element,Nothing}                     # the element that the mouse button is pressed on (:active)
+  dirty::Bool                                         # hover/active/focus changed since the last layout
+  places_stale::Bool                                  # composited transform moved a box; relayout before getBoundingClientRect/hit-test
   rest::Float64                                       # until when a page that moves isn't laid out again only because time passed
 end
 
@@ -83,12 +90,12 @@ live(html::AbstractString; wide=700, zoom=1.0, load=src -> nothing, pictures=Pic
   doc = document(html)
   options = (; wide, zoom, load, css=css * WITH_SCRIPTS, fit, widest, high, base, clock=Clock(), dark)
   l = Live(doc, Scripts(doc; load, base, say, limit, go, allowed), options, pictures, nothing, IdDict{Element,Vector{Tuple{Float64,Float64,Float64,Float64,Bool}}}(), IdDict{Element,Box}(),
-           0.0, nothing, nothing, 0.0)
+           0.0, nothing, nothing, nothing, false, false, 0.0)
   s = l.scripts
   s.scroll = (y...) -> isempty(y) ? l.scroll : scroll!(l, y[1])
-  s.focused = e -> (l.focused = e; nothing)
+  s.focused = e -> (l.focused === e || (l.focused = e; l.dirty = true); nothing)
   s.place = e -> begin
-    page!(l)
+    page!(l; need_places=true)
     [(q[1], q[5] ? q[2] + l.scroll : q[2], q[3], q[4]) for q in get(l.places, e, Tuple{Float64,Float64,Float64,Float64,Bool}[])]
   end
   s.at = (x, y) -> at(l, x, y)
@@ -101,20 +108,73 @@ end
 Base.close(l::Live) = close(l.scripts)
 Base.isopen(l::Live) = isopen(l.scripts)
 
+"Fast path: update `Move` and `Layer` paint items in-place when only inline `transform`/`opacity` changed"
+function try_composite!(l::Live)
+  p = l.page
+  p === nothing && return false
+  comp = p.list.composited
+  z = l.options.zoom
+  ctx = StyleMod.Context(Float64(l.options.wide / z), 16.0, l.doc.mode == :quirks, Float64(something(l.options.high, 800) / z))
+  for e in l.scripts.composited
+    entry = get(comp, e, nothing)
+    entry === nothing && return false
+    mv, lay, b, x, y = entry
+    tr_val = nothing
+    op_val = nothing
+    for d in declarations(attr(e, "style"))
+      if d.name == "transform"
+        tr_val = d.value
+      elseif d.name == "opacity"
+        op_val = d.value
+      end
+    end
+    if tr_val !== nothing
+      mv === nothing && return false
+      StyleMod.set!(b.style, "transform", tr_val, ctx, StyleMod.DEFAULT)
+      mv.m = Paint.matrix(b.style, x, y, b.width, b.height)
+      l.places_stale = true
+    end
+    if op_val !== nothing
+      lay === nothing && return false
+      op = tryparse(Float64, strip(op_val))
+      op === nothing && return false
+      op = clamp(op, 0.0, 1.0)
+      b.style.opacity = op
+      lay.opacity = op
+    end
+  end
+  true
+end
+
 "The page of `l`, laid out as its tree is now"
-page!(l::Live) = begin
+page!(l::Live; need_places::Bool=false) = begin
   s = l.scripts
+  # Compositor fast path: update transform/opacity in-place without restyling or relayout
+  if !need_places && l.page !== nothing && s.changed && !s.full_changed && !l.dirty && !isempty(s.composited) &&
+     !(due(l.page, time() - s.started) && time() >= l.rest)
+    if try_composite!(l)
+      s.changed = false
+      empty!(s.composited)
+      return l.page
+    end
+  end
   # A page that moves is laid out again as time passes. A layout that takes long leaves three times as long for the
   # rest: a script that asks where things are, again and again, would else get a new layout each time.
-  (l.page === nothing || s.changed || (due(l.page, time() - s.started) && time() >= l.rest)) || return l.page
+  (l.page === nothing || s.changed || l.dirty || (need_places && l.places_stale) || (due(l.page, time() - s.started) && time() >= l.rest)) || return l.page
   began = time()
   s.changed = false
+  s.full_changed = false
+  empty!(s.composited)
+  l.dirty = false
+  l.places_stale = false
   # A script can add a <style> or a <base>, and can put another <body> in the page
   root = l.doc.root
   i = findfirst(c -> c isa Element && c.tag == "body", root.children)
   l.doc = s.doc = Document(root, i === nothing ? l.doc.body : root.children[i], l.doc.mode)
   # The page's time is the scripts' time: what `performance.now()` gives a script
-  p = l.page = page(l.doc; l.options..., pictures=l.pictures, at=time() - s.started)
+  p = l.page = with(HOVERED => l.over, ACTIVED => l.pressed, FOCUSED => l.focused) do
+    page(l.doc; l.options..., pictures=l.pictures, at=time() - s.started)
+  end
   empty!(l.places)
   for q in p.list.places
     push!(get!(() -> Tuple{Float64,Float64,Float64,Float64,Bool}[], l.places, q.element), (q.left, q.top, q.wide, q.tall, q.fixed))
@@ -126,7 +186,8 @@ page!(l::Live) = begin
     foreach(note, b.over)
   end
   note(p.root)
-  l.rest = time() + max(1 / 30, 3 * (time() - began))
+  elapsed = time() - began
+  l.rest = time() + max(1 / 60, elapsed > 0.025 ? 3 * elapsed : 0.0)
   p
 end
 
@@ -140,7 +201,7 @@ asks about the page as it is now. With `fresh=false`, it's the page as it
 was last laid out: the mouse points at what the window shows.
 """
 at(l::Live, x, y; fresh=true) = begin
-  places = (fresh ? page!(l) : seen(l)).list.places
+  places = (fresh ? page!(l; need_places=true) : seen(l)).list.places
   s = l.scroll
   i = findlast(q -> (py = q.fixed ? y - s : y; q.left <= x < q.left + q.wide && q.top <= py < q.top + q.tall), places)
   i === nothing ? nothing : places[i].element
@@ -153,11 +214,28 @@ end
 
 pixels(x) = string(round(x, digits=3), "px") |> t -> replace(t, r"\.0px$" => "px")
 
+"Multiply two 2D affine transforms `(a, b, c, d, e, f)`"
+mul2d(m, n) = (m[1]*n[1] + m[3]*n[2], m[2]*n[1] + m[4]*n[2], m[1]*n[3] + m[3]*n[4], m[2]*n[3] + m[4]*n[4],
+               m[1]*n[5] + m[3]*n[6] + m[5], m[2]*n[5] + m[4]*n[6] + m[6])
+
+"Computed CSS `transform` matrix string for box `b`, or \"none\""
+computed_transform(b::Box) = begin
+  s = b.style
+  isempty(s.translate) && isempty(s.rotate) && isempty(s.scale) && isempty(s.transform) && return "none"
+  m = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+  for list in (s.translate, s.rotate, s.scale, s.transform), t in list
+    step = t.kind == :move ? (1.0, 0.0, 0.0, 1.0, px(t.x, b.width), px(t.y, b.height)) :
+           t.kind == :spin ? (c = cos(t.n[1]); sn = sin(t.n[1]); (c, sn, -sn, c, 0.0, 0.0)) : t.n
+    m = mul2d(m, step)
+  end
+  fmt(x) = (r = round(x; digits=6); isinteger(r) ? string(Int(r)) : string(r))
+  "matrix($(fmt(m[1])), $(fmt(m[2])), $(fmt(m[3])), $(fmt(m[4])), $(fmt(m[5])), $(fmt(m[6])))"
+end
+
 """
 What the page's CSS gives the element `e` for the property `name`, as CSS
 writes it, or nothing for a property that isn't known here. This is what
-`getComputedStyle` in a script reads. The few properties here are the ones
-that scripts ask for most.
+`getComputedStyle` in a script reads.
 """
 computed(l::Live, e::Element, name::AbstractString) = begin
   page!(l)
@@ -169,12 +247,39 @@ computed(l::Live, e::Element, name::AbstractString) = begin
   name == "visibility" ? (s.visible ? "visible" : "hidden") :
   name == "opacity" ? string(s.opacity) :
   name == "float" ? string(s.float) :
+  name == "clear" ? string(s.clear) :
   name == "color" ? rgb(s.color) :
   name == "background-color" ? rgb(s.background) :
   name == "font-size" ? pixels(s.size) :
   name == "font-weight" ? string(s.weight) :
+  name == "font-style" ? (s.italic ? "italic" : "normal") :
+  name == "font-family" ? (isempty(s.family) ? "sans-serif" : join(s.family, ", ")) :
+  name == "line-height" ? (s.lineheight[1] == :normal ? "normal" : pixels(s.lineheight[1] == :number ? s.lineheight[2] * s.size : s.lineheight[2])) :
+  name == "text-align" ? string(s.align) :
+  name == "direction" ? string(s.direction) :
+  name == "white-space" ? replace(string(s.whitespace), '_' => '-') :
+  name == "box-sizing" ? (s.borderbox ? "border-box" : "content-box") :
+  name in ("overflow", "overflow-x", "overflow-y") ? string(s.overflow) :
+  name == "z-index" ? (s.zindex == NO_Z ? "auto" : string(s.zindex)) :
+  name == "flex-direction" ? replace(string(s.flexdir), '_' => '-') :
+  name == "flex-wrap" ? replace(string(s.flexwrap), '_' => '-') :
+  name == "justify-content" ? replace(string(s.justify), '_' => '-') :
+  name == "align-items" ? replace(string(s.alignitems), '_' => '-') :
+  name == "flex-grow" ? string(s.grow) :
+  name == "flex-shrink" ? string(s.shrink) :
+  name == "transform" ? computed_transform(b) :
+  name == "transform-origin" ? "$(pixels(px(s.origin[1], b.width))) $(pixels(px(s.origin[2], b.height)))" :
   name == "width" ? pixels(b.width - b.padding[2] - b.padding[4] - b.border[2] - b.border[4]) :
   name == "height" ? pixels(b.height - b.padding[1] - b.padding[3] - b.border[1] - b.border[3]) :
+  name == "top" ? (isauto(s.inset[1]) ? "auto" : pixels(px(s.inset[1], b.height))) :
+  name == "right" ? (isauto(s.inset[2]) ? "auto" : pixels(px(s.inset[2], b.width))) :
+  name == "bottom" ? (isauto(s.inset[3]) ? "auto" : pixels(px(s.inset[3], b.height))) :
+  name == "left" ? (isauto(s.inset[4]) ? "auto" : pixels(px(s.inset[4], b.width))) :
+  name == "border-top-left-radius" ? pixels(px(s.radius[1], b.width)) :
+  name == "border-top-right-radius" ? pixels(px(s.radius[2], b.width)) :
+  name == "border-bottom-right-radius" ? pixels(px(s.radius[3], b.width)) :
+  name == "border-bottom-left-radius" ? pixels(px(s.radius[4], b.width)) :
+  name == "border-radius" ? pixels(px(s.radius[1], b.width)) :
   (m = match(r"^(margin|padding|border)-(top|right|bottom|left)(-width)?$", name)) !== nothing && (m[1] == "border") == (m[3] !== nothing) ?
     pixels(getfield(b, Symbol(m[1]))[findfirst(==(m[2]), ("top", "right", "bottom", "left"))]) :
   nothing
@@ -234,14 +339,27 @@ move!(l::Live, x, y; dx=0.0, dy=0.0, buttons=0) = begin
   z = l.options.zoom
   e = at(l, x / z, y / z; fresh=false)
   if e !== l.over
-    l.over === nothing || JS.fire!(l.scripts, l.over, "mouseout", mouse(l, x, y))
+    old = l.over
     l.over = e
-    e === nothing || JS.fire!(l.scripts, e, "mouseover", mouse(l, x, y))
+    l.dirty = true
+    JS.crossing!(l.scripts, old, e, mouse(l, x, y; buttons))
   end
-  e === nothing || JS.fire!(l.scripts, e, "mousemove", mouse(l, x, y; dx, dy, buttons))
+  if e !== nothing
+    init = mouse(l, x, y; dx, dy, buttons)
+    JS.fire!(l.scripts, e, "pointermove", init)
+    JS.fire!(l.scripts, e, "mousemove", init)
+  end
   l
 end
-move!(l::Live) = (l.over === nothing || (JS.fire!(l.scripts, l.over, "mouseout"); l.over = nothing); l)
+move!(l::Live) = begin
+  if l.over !== nothing
+    old = l.over
+    l.over = nothing
+    l.dirty = true
+    JS.crossing!(l.scripts, old, nothing, Dict{String,Any}("bubbles" => true, "cancelable" => true))
+  end
+  l
+end
 
 """
 A mouse button goes down at the point `(x, y)` of the page. False when a script
@@ -249,9 +367,29 @@ said to do no more with it. `button` is which one, as a script counts them: 0
 the left, 1 the middle. `buttons` is all that are down now: 1 the left, 4 the
 middle.
 """
-press!(l::Live, x, y; button=0, buttons=1) = (z = l.options.zoom; JS.fire!(l.scripts, at(l, x / z, y / z; fresh=false), "mousedown", mouse(l, x, y; button, buttons)))
+press!(l::Live, x, y; button=0, buttons=1) = begin
+  z = l.options.zoom
+  e = at(l, x / z, y / z; fresh=false)
+  if l.pressed !== e
+    l.pressed = e
+    l.dirty = true
+  end
+  init = mouse(l, x, y; button, buttons)
+  ok = JS.fire!(l.scripts, e, "pointerdown", init)
+  ok ? JS.fire!(l.scripts, e, "mousedown", init) : false
+end
 "A mouse button comes up at the point `(x, y)` of the page. `button` and `buttons` are as for `press!`."
-release!(l::Live, x, y; button=0, buttons=0) = (z = l.options.zoom; JS.fire!(l.scripts, at(l, x / z, y / z; fresh=false), "mouseup", mouse(l, x, y; button, buttons)))
+release!(l::Live, x, y; button=0, buttons=0) = begin
+  z = l.options.zoom
+  e = at(l, x / z, y / z; fresh=false)
+  if l.pressed !== nothing
+    l.pressed = nothing
+    l.dirty = true
+  end
+  init = mouse(l, x, y; button, buttons)
+  JS.fire!(l.scripts, e, "pointerup", init)
+  JS.fire!(l.scripts, e, "mouseup", init)
+end
 
 """
 The wheel or the trackpad scrolls by `(dx, dy)` px, as the page is drawn,
@@ -335,6 +473,9 @@ end
 "Send the form `form`, as the button `by` does, or the Return key with nothing"
 submit!(l::Live, form::Element, by::Union{Element,Nothing}=nothing) = JS.submit!(l.scripts, form, by)
 
+"Select the option `option` in the `<select>` `list`"
+select!(l::Live, list::Element, option::Element) = JS.select!(l.scripts, list, option)
+
 "A file that the page waited for has come: a picture, a sheet or a font. The page is laid out again with it."
 refresh!(l::Live) = (retry!(l.pictures); l.page = nothing; l)
 
@@ -362,4 +503,4 @@ end
 "Run `code` in the page, and give the value of its last statement. What the script throws is thrown here, as a `ScriptError`."
 evaluate(l::Live, code::AbstractString; kw...) = JS.evaluate(l.scripts, code; kw...)
 
-export Live, ScriptError, live, page!, step!, dark!, waiting, click!, move!, press!, release!, wheel!, locked, unlock!, scroll!, focus!, input!, key!, submit!, refresh!, fire!, evaluate
+export Live, ScriptError, live, page!, step!, dark!, waiting, click!, move!, press!, release!, wheel!, locked, unlock!, scroll!, focus!, input!, key!, submit!, select!, refresh!, fire!, evaluate

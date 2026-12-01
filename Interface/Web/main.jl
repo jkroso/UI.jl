@@ -363,7 +363,7 @@ page(doc::Document; dark=false, wide=700, zoom=1.0, load=src -> nothing, picture
         foreach(note, b.over)
       end
       note(root)
-      look, root, tall = make(sizes)
+      isempty(sizes) || ((look, root, tall) = make(sizes))
     end
     (root, tall, Paint.list(root, across, tall; pictures=find, base=from, at))
   end

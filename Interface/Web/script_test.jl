@@ -415,5 +415,189 @@ end
   @test js(l, "var img = new Image(); img.src = 'a.png'; img.tagName + img.getAttribute('src')") == "IMGa.png"
   # A frame's address is its tag's `src`, and a frame has no window of its own here
   @test js(l, "var f = document.createElement('iframe'); f.src = 'https://example.com/a'; f.width = 300; f.getAttribute('src') + ' ' + f.getAttribute('width') + ' ' + f.contentWindow") == "https://example.com/a 300 null"
+  # CSS.supports works for both two-argument and single-argument forms
+  @test js(l, "[CSS.supports('display', 'grid'), CSS.supports('display', 'bogus'), CSS.supports('-webkit-backdrop-filter', 'none'), CSS.supports('--x', '1'), CSS.supports('(display: flex)')].join()") == "true,false,true,true,true"
+  # Setting innerHTML on a <script> keeps raw text without HTML-parsing `<` as a tag
+  @test js(l, "var sc = document.createElement('script'); sc.innerHTML = 'for(var i=0;i<3;i++){}'; sc.textContent") == "for(var i=0;i<3;i++){}"
+  close(l)
+end
+
+@testset "streams and message channel" begin
+  l = running("<body></body>")
+  js(l, raw"""
+    globalThis.streamOut = '';
+    const rs = new ReadableStream({
+      start(c) { c.enqueue('he'); c.enqueue('llo'); c.close(); }
+    });
+    const ts = new TransformStream({
+      transform(chunk, c) { c.enqueue(chunk.toUpperCase()); }
+    });
+    const reader = rs.pipeThrough(ts).getReader();
+    (async () => {
+      while (true) {
+        const {value, done} = await reader.read();
+        if (done) break;
+        globalThis.streamOut += value;
+      }
+    })();
+
+    globalThis.msgOut = [];
+    const ch = new MessageChannel();
+    ch.port1.onmessage = e => globalThis.msgOut.push('1:' + e.data);
+    ch.port2.addEventListener('message', e => globalThis.msgOut.push('2:' + e.data));
+    ch.port2.postMessage('ping');
+    ch.port1.postMessage('pong');
+
+    globalThis.respOut = '';
+    new Response('abc').body.getReader().read().then(({value}) => {
+      globalThis.respOut = new TextDecoder().decode(value);
+    });
+  """)
+  Live.step!(l)
+  @test js(l, "globalThis.streamOut") == "HELLO"
+  @test js(l, "globalThis.msgOut.join(',')") == "1:ping,2:pong"
+  @test js(l, "globalThis.respOut") == "abc"
+  close(l)
+end
+
+@testset "pointer events, crossing, and CSS pseudo-states" begin
+  l = running("""
+    <style>
+      body { margin: 0 }
+      #outer { width: 200px; height: 200px; background: rgb(10, 10, 10); }
+      #btn { width: 100px; height: 50px; background: rgb(20, 20, 20); color: rgb(0, 0, 0); transform: translateX(10px); box-sizing: border-box; z-index: 5; border-radius: 8px; }
+      #btn:hover { color: rgb(200, 0, 0); }
+      #btn:active { background: rgb(0, 200, 0); }
+      #btn:focus { outline: 1px solid blue; color: rgb(0, 0, 200); }
+      #outer:focus-within { background: rgb(50, 50, 50); }
+    </style>
+    <body><div id=outer><button id=btn>Go</button></div></body>
+  """)
+  js(l, raw"""
+    globalThis.evLog = [];
+    const outer = document.getElementById('outer');
+    const btn = document.getElementById('btn');
+    for (const [name, el] of [['outer', outer], ['btn', btn]]) {
+      for (const t of ['pointerenter', 'mouseenter', 'pointerleave', 'mouseleave', 'pointerdown', 'pointerup']) {
+        el.addEventListener(t, e => globalThis.evLog.push(name + ':' + t + ':' + (e instanceof PointerEvent)));
+      }
+    }
+  """)
+  Live.page!(l)
+  # Hover over #btn at (20, 20)
+  Live.move!(l, 20.0, 20.0)
+  @test js(l, "getComputedStyle(document.getElementById('btn')).color") == "rgb(200, 0, 0)"
+  @test js(l, "getComputedStyle(document.getElementById('btn')).transform") == "matrix(1, 0, 0, 1, 10, 0)"
+  @test js(l, "getComputedStyle(document.getElementById('btn')).boxSizing") == "border-box"
+  @test js(l, "getComputedStyle(document.getElementById('btn')).zIndex") == "5"
+  @test js(l, "getComputedStyle(document.getElementById('btn')).borderRadius") == "8px"
+  # Entering #btn fires outer enter before btn enter
+  @test js(l, "globalThis.evLog.join(',')") == "outer:pointerenter:true,outer:mouseenter:false,btn:pointerenter:true,btn:mouseenter:false"
+  # Press activates :active and fires pointerdown
+  Live.press!(l, 20.0, 20.0)
+  @test js(l, "getComputedStyle(document.getElementById('btn')).backgroundColor") == "rgb(0, 200, 0)"
+  Live.release!(l, 20.0, 20.0)
+  @test js(l, "getComputedStyle(document.getElementById('btn')).backgroundColor") == "rgb(20, 20, 20)"
+  # Focus sets :focus on #btn and :focus-within on #outer
+  js(l, "document.getElementById('btn').focus()")
+  @test js(l, "getComputedStyle(document.getElementById('btn')).color") == "rgb(0, 0, 200)"
+  @test js(l, "getComputedStyle(document.getElementById('outer')).backgroundColor") == "rgb(50, 50, 50)"
+  # Moving out of #btn into #outer fires leave only on #btn
+  js(l, "globalThis.evLog.length = 0")
+  Live.move!(l, 150.0, 150.0)
+  @test js(l, "globalThis.evLog.join(',')") == "btn:pointerleave:true,btn:mouseleave:false"
+  close(l)
+end
+
+@testset "WAAPI animations and live observers" begin
+  l = running("""
+    <style>
+      body { margin: 0 }
+      #box { width: 100px; height: 50px; }
+      #below { margin-top: 1200px; width: 100px; height: 50px; }
+    </style>
+    <body><div id=box></div><div id=below></div></body>
+  """; high=400)
+  js(l, raw"""
+    globalThis.box = document.getElementById('box');
+    globalThis.below = document.getElementById('below');
+    // Framer Motion linear() easing feature test
+    globalThis.linOk = !!document.createElement('div').animate({opacity: 0}, {easing: 'linear(0, 1)'});
+    globalThis.animDone = false;
+    globalThis.anim = box.animate({opacity: [0, 1], transform: ['translateX(0px)', 'translateX(100px)']}, {duration: 200, fill: 'forwards', easing: 'linear'});
+    anim.onfinish = () => { globalThis.animDone = true; };
+
+    globalThis.resizes = [];
+    const ro = new ResizeObserver(entries => {
+      for (const e of entries) globalThis.resizes.push(Math.round(e.contentRect.width) + 'x' + Math.round(e.contentRect.height));
+    });
+    ro.observe(box);
+
+    globalThis.intersections = [];
+    const io = new IntersectionObserver(entries => {
+      for (const e of entries) globalThis.intersections.push(e.target.id + ':' + e.isIntersecting);
+    });
+    io.observe(box);
+    io.observe(below);
+  """)
+  @test js(l, "globalThis.linOk") == true
+  @test js(l, "document.getAnimations().length") == 1
+  @test js(l, "document.documentElement.getAnimations({subtree: true}).length") == 1
+  # Step halfway through animation (100ms)
+  l.scripts.started -= 0.1
+  Live.step!(l)
+  op = parse(Float64, js(l, "box.style.opacity"))
+  @test 0.4 <= op <= 0.65
+  @test js(l, "globalThis.resizes.join(',')") == "100x50"
+  @test js(l, "globalThis.intersections.join(',')") == "box:true,below:false"
+  # Finish animation (250ms total)
+  l.scripts.started -= 0.2
+  Live.step!(l)
+  @test js(l, "globalThis.animDone") == true
+  @test js(l, "box.style.opacity") == "1"
+  @test js(l, "box.style.transform") == "translateX(100px)"
+  # Resize box -> ResizeObserver fires again!
+  js(l, "box.style.width = '240px'")
+  Live.step!(l)
+  @test js(l, "globalThis.resizes.join(',')") == "100x50,240x50"
+  # Scroll down to #below -> IntersectionObserver fires!
+  Live.scroll!(l, 1100.0)
+  Live.step!(l)
+  @test occursin("below:true", js(l, "globalThis.intersections.join(',')"))
+  close(l)
+end
+
+@testset "compositor fast path and extra web APIs" begin
+  l = running("""
+    <style>
+      body { margin: 0 }
+      #card { width: 100px; height: 50px; background: rgb(100, 100, 100); opacity: 0.5; transform: translateX(10px); }
+      #gone { display: none; }
+    </style>
+    <body><div id=card></div><div id=gone></div></body>
+  """; wide=800, high=600)
+  p1 = Live.page!(l)
+  # Mutate only opacity and transform -> compositor fast path reuses `p1`!
+  js(l, "const c = document.getElementById('card'); c.style.opacity = '0.8'; c.style.transform = 'translateX(40px)';")
+  p2 = Live.page!(l)
+  @test p2 === p1
+  @test js(l, "getComputedStyle(document.getElementById('card')).opacity") == "0.8"
+  @test js(l, "getComputedStyle(document.getElementById('card')).transform") == "matrix(1, 0, 0, 1, 40, 0)"
+  # Reading getBoundingClientRect after composited transform flushes exact transformed position!
+  @test js(l, "Math.round(document.getElementById('card').getBoundingClientRect().left)") == 40
+  # Mutating a layout property triggers a full relayout
+  p3 = Live.page!(l)
+  js(l, "document.getElementById('card').style.width = '180px'")
+  p4 = Live.page!(l)
+  @test p4 !== p3
+  @test js(l, "Math.round(document.getElementById('card').getBoundingClientRect().width)") == 180
+  # Extra Web APIs: ShadowRoot, DOMRect, checkVisibility, clipboard, visualViewport
+  @test js(l, "var host = document.createElement('div'); var sr = host.attachShadow({mode: 'open'}); (sr instanceof ShadowRoot) && (sr instanceof DocumentFragment)") == true
+  @test js(l, "var r = document.getElementById('card').getBoundingClientRect(); (r instanceof DOMRect) && (new DOMRect(1, 2, 3, 4).right === 4)") == true
+  @test js(l, "document.getElementById('card').checkVisibility() && !document.getElementById('gone').checkVisibility()") == true
+  @test js(l, "visualViewport.width === 800 && visualViewport.height === 600 && visualViewport.scale === 1") == true
+  js(l, "globalThis.clip = ''; navigator.clipboard.writeText('hi').then(() => navigator.clipboard.readText()).then(t => { globalThis.clip = t })")
+  Live.step!(l)
+  @test js(l, "globalThis.clip") == "hi"
   close(l)
 end

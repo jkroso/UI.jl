@@ -33,7 +33,7 @@
 # any screen. One that says nothing stays light, as in a browser.
 
 @use "./dom" Element Text Document attr walk
-@use "./css" Declaration Rule Stylesheet Selector sheet read! declarations matches media container container_name pieces closing resolve selectors DARK
+@use "./css" Declaration Rule Stylesheet Selector sheet read! declarations matches media container container_name pieces closing resolve selectors DARK each_token element_bloom HOVERED ACTIVED FOCUSED STATE_HOVER STATE_ACTIVE STATE_FOCUS STATE_FOCUS_WITHIN has_descendant
 using Base.ScopedValues: ScopedValue, with
 @use "./text" => Fonts
 
@@ -807,9 +807,16 @@ lineheight(s::Style, normal) = s.lineheight[1] == :normal ? Float64(normal) : s.
 
 # --- what each property takes -------------------------------------------------------------
 
+const PARENT_DEP = Set(["box-shadow", "text-shadow", "filter", "tab-size", "font-size", "font-weight"])
+const STYLE_FIELDS = fieldnames(Style)
+const FIELD_IDS = Dict{Symbol,Int}(f => i for (i, f) in enumerate(STYLE_FIELDS))
+
 struct Prop
   field::Symbol
+  fid::Int           # 1..fieldcount(Style) for zero-dispatch binary-search field access
   side::Int          # which of the four sides, or 0 for the whole field
+  inherited::Bool    # true when `field in INHERITED`
+  parent_dep::Bool   # true when `read` depends on `parent::Style`
   read::Function     # (value in lower case, value, Context, parent's Style) → what the field takes, or nothing
   get::Function      # (Style) → what the field holds
   set::Function      # (Style, value) → gives the field the value
@@ -817,9 +824,9 @@ end
 
 const PROPS = Dict{String,Prop}()
 # A function for each field that reads it, and one that gives it a value: these are quicker than a field that's named when the page is read
-const GETTERS = Dict{Symbol,Function}(f => @eval(s::Style -> s.$f) for f in fieldnames(Style))
-const SETTERS = Dict{Symbol,Function}(f => @eval((s::Style, v) -> (s.$f = v)) for f in fieldnames(Style))
-prop!(read, name, field, side=0) = PROPS[name] = Prop(field, side, read, GETTERS[field], SETTERS[field])
+const GETTERS = Dict{Symbol,Function}(f => @eval(s::Style -> s.$f) for f in STYLE_FIELDS)
+const SETTERS = Dict{Symbol,Function}(f => @eval((s::Style, v) -> (s.$f = v)) for f in STYLE_FIELDS)
+prop!(read, name, field, side=0) = PROPS[name] = Prop(field, FIELD_IDS[field], side, field in INHERITED, name in PARENT_DEP, read, GETTERS[field], SETTERS[field])
 "A property that takes one of `words`. Each is the symbol of its name, or what it's paired with."
 words!(name, field, words...) = begin
   table = Dict{String,Any}(w isa Pair ? w : w => Symbol(replace(w, '-' => '_')) for w in words)
@@ -1801,8 +1808,37 @@ known(name, value) = begin
   m !== nothing && known(m[1], value)
 end
 
-get_side(s::Style, p::Prop) = p.side == 0 ? p.get(s) : p.get(s)[p.side]
-set_side!(s::Style, p::Prop, v) = (p.side == 0 ? p.set(s, v) : p.set(s, Base.setindex(p.get(s), v, p.side)); nothing)
+function _gen_get_side(lo::Int, hi::Int)
+  if lo == hi
+    f = STYLE_FIELDS[lo]
+    T = fieldtype(Style, lo)
+    return T <: Tuple ? :(return side == 0 ? s.$f : s.$f[side]) : :(return s.$f)
+  end
+  mid = (lo + hi) >> 1
+  :(if fid <= $mid; $(_gen_get_side(lo, mid)) else $(_gen_get_side(mid + 1, hi)) end)
+end
+
+function _gen_set_side(lo::Int, hi::Int)
+  if lo == hi
+    f = STYLE_FIELDS[lo]
+    T = fieldtype(Style, lo)
+    return T <: Tuple ? :(side == 0 ? (s.$f = v) : (s.$f = Base.setindex(s.$f, v, side)); return nothing) : :(s.$f = v; return nothing)
+  end
+  mid = (lo + hi) >> 1
+  :(if fid <= $mid; $(_gen_set_side(lo, mid)) else $(_gen_set_side(mid + 1, hi)) end)
+end
+
+@eval function get_side(s::Style, p::Prop)
+  fid = p.fid
+  side = p.side
+  $(_gen_get_side(1, length(STYLE_FIELDS)))
+end
+
+@eval function set_side!(s::Style, p::Prop, v)
+  fid = p.fid
+  side = p.side
+  $(_gen_set_side(1, length(STYLE_FIELDS)))
+end
 
 """
 `value` with each `var(--x)` as what the variable holds, and each `env(...)`
@@ -1835,15 +1871,70 @@ substitute(value::AbstractString, vars::Function, depth=0) = begin
   end
 end
 
+"Zero-allocation lowercase + strip when `s` is already trimmed lowercase ASCII"
+@inline function lower_strip(s::AbstractString)
+  b = codeunits(s)
+  n = length(b)
+  n == 0 && return s
+  @inbounds begin
+    if b[1] <= 0x20 || b[n] <= 0x20
+      return lowercase(strip(s))
+    end
+    for i in 1:n
+      c = b[i]
+      if (c >= 0x41 && c <= 0x5a) || c >= 0x80
+        return lowercase(strip(s))
+      end
+    end
+  end
+  s
+end
+
+const EXPAND_CACHE = Dict{Tuple{String,String},Union{Nothing,Vector{Pair{String,String}}}}()
+@inline function expand_cached(name::AbstractString, value::AbstractString)
+  key = (String(name), String(value))
+  res = get(EXPAND_CACHE, key, missing)
+  res !== missing && return res
+  got = expand(name, value)
+  length(EXPAND_CACHE) >= 4096 && empty!(EXPAND_CACHE)
+  EXPAND_CACHE[key] = got
+  got
+end
+
+const PROP_VALUE_CACHES = Dict{Tuple{Float64,Float64,Bool,Float64,Bool},Dict{Tuple{String,String},Any}}()
+prop_value_cache(c::Context) = begin
+  key = (c.wide, c.root, c.quirks, c.high, DARK_SCHEME[])
+  vc = get(PROP_VALUE_CACHES, key, nothing)
+  if vc === nothing
+    length(PROP_VALUE_CACHES) >= 16 && empty!(PROP_VALUE_CACHES)
+    vc = Dict{Tuple{String,String},Any}()
+    PROP_VALUE_CACHES[key] = vc
+  end
+  vc
+end
+
 "Give the style `s` what `name: value` declares. A value that the property can't take changes nothing."
-set!(s::Style, name::AbstractString, value::AbstractString, c::Context, parent::Style) = begin
+set!(s::Style, name::AbstractString, value::AbstractString, c::Context, parent::Style, vcache::Union{Dict{Tuple{String,String},Any},Nothing}=nothing) = begin
   startswith(name, "--") && return nothing
   if occursin("var(", value) || occursin("env(", value)
     vars = s.vars
     value = substitute(value, n -> get(vars, n, nothing))
     value === nothing && return nothing
   end
-  if name == "list-style-type" && occursin(r"^\s*[\"']", value)
+  # Direct zero-dispatch fast paths for ubiquitous Tailwind/reset declarations
+  if name == "box-sizing"
+    if value == "border-box"
+      s.borderbox = true; return nothing
+    elseif value == "content-box"
+      s.borderbox = false; return nothing
+    end
+  elseif name == "margin" && value == "0"
+    s.margin = sides(ZERO); return nothing
+  elseif name == "padding" && value == "0"
+    s.padding = sides(ZERO); return nothing
+  elseif name == "border" && value == "0 solid"
+    s.border = sides(ZERO); s.borderstyle = sides(:solid); s.bordercolor = sides(:current); return nothing
+  elseif name == "list-style-type" && occursin(r"^\s*[\"']", value)
     # The words that stand for the bullet
     s.listtype, s.listtext = :text, String(strip(strip(value), ['"', '\'']))
     return nothing
@@ -1852,50 +1943,67 @@ set!(s::Style, name::AbstractString, value::AbstractString, c::Context, parent::
   if p === nothing
     if name == "all"
       # Every property starts again, but the variables stay
-      v = lowercase(strip(value))
+      v = lower_strip(value)
       v in ("initial", "unset", "inherit") || return nothing
       from = v == "initial" ? DEFAULT : v == "unset" ? child(parent) : parent
       for f in fieldnames(Style)
         f in (:vars, :direction) || setfield!(s, f, getfield(from, f))
       end
       return nothing
+    elseif name in UNUSED
+      return nothing
     elseif name in ("overflow-x", "overflow-y")
       # What's cut off across or down is cut off: the other way then scrolls, which is cut off too
-      v = lowercase(strip(value))
+      v = lower_strip(value)
       v in ("hidden", "clip", "scroll", "auto", "overlay") ? (s.overflow = :hidden) : v == "inherit" ? (s.overflow = parent.overflow) : nothing
       return nothing
     elseif name == "text-wrap-mode"
-      v = lowercase(strip(value))
+      v = lower_strip(value)
       s.whitespace = v == "nowrap" ? (s.whitespace in (:pre, :pre_wrap) ? :pre : :nowrap) : v == "wrap" ? (s.whitespace == :nowrap ? :normal : s.whitespace == :pre ? :pre_wrap : s.whitespace) : s.whitespace
       return nothing
     elseif name in ("background-position-x", "background-position-y")
-      l = (w = lowercase(strip(first(pieces(value, ','))))) in ("left", "top") ? ZERO : w in ("right", "bottom") ? percent(1) : w == "center" ? percent(0.5) : len(w, c)
+      l = (w = lower_strip(first(pieces(value, ',')))) in ("left", "top") ? ZERO : w in ("right", "bottom") ? percent(1) : w == "center" ? percent(0.5) : len(w, c)
       (l === nothing || l.auto) && return nothing
       s.bgposition = [name[end] == 'x' ? (l, at[2]) : (at[1], l) for at in s.bgposition]
       return nothing
     end
-    longer = expand(name, value)
+    longer = expand_cached(name, value)
     if longer === nothing
       if name in SHAPE
         s.vars === parent.vars && (s.vars = copy(s.vars))
-        lowercase(strip(value)) == "inherit" ? (haskey(parent.vars, name) ? (s.vars[name] = parent.vars[name]) : delete!(s.vars, name)) : (s.vars[name] = String(strip(value)))
+        lower_strip(value) == "inherit" ? (haskey(parent.vars, name) ? (s.vars[name] = parent.vars[name]) : delete!(s.vars, name)) : (s.vars[name] = String(strip(value)))
         return nothing
       end
       # A name with a browser's own start, like -webkit-transform, is the name without it
-      m = match(r"^-(?:webkit|moz|ms|o)-(.+)$", name)
-      m === nothing || set!(s, m[1], value, c, parent)
+      startswith(name, '-') && (m = match(r"^-(?:webkit|moz|ms|o)-(.+)$", name)) !== nothing && set!(s, m[1], value, c, parent, vcache)
       return nothing
     end
     for (n, v) in longer
-      set!(s, n, v, c, parent)
+      set!(s, n, v, c, parent, vcache)
     end
     return nothing
   end
-  v = lowercase(strip(value))
+  v = lower_strip(value)
   # The words that every property takes all start with one of three letters
-  wide = !isempty(v) && v[1] in ('i', 'u', 'r')
-  got = wide && v == "inherit" ? get_side(parent, p) :
-        wide && v in ("initial", "unset", "revert", "revert-layer") ? get_side(p.field in INHERITED && v != "initial" ? parent : DEFAULT, p) : p.read(v, value, c, parent)
+  wide = !isempty(v) && (v[1] == 'i' || v[1] == 'u' || v[1] == 'r')
+  got = if wide && v == "inherit"
+    get_side(parent, p)
+  elseif wide && (v == "initial" || v == "unset" || v == "revert" || v == "revert-layer")
+    get_side(p.inherited && v != "initial" ? parent : DEFAULT, p)
+  elseif vcache !== nothing && !p.parent_dep
+    ck = (String(name), String(value))
+    hit = get(vcache, ck, missing)
+    if hit !== missing
+      hit
+    else
+      res = p.read(v, value, c, parent)
+      length(vcache) >= 8192 && empty!(vcache)
+      vcache[ck] = res
+      res
+    end
+  else
+    p.read(v, value, c, parent)
+  end
   got === nothing || set_side!(s, p, got)
   name == "font-size" && got !== nothing && ((s.sizeword, s.sizefixed) = size_kind(v, parent))
   nothing
@@ -2109,49 +2217,81 @@ url(v) = "url(\"" * replace(strip(v), '"' => "%22") * "\")"
 # The tags of an SVG drawing. What one says of how it's drawn (`fill="red"`) is a style that any CSS wins over.
 const SVG_TAGS = Set(["svg", "g", "path", "rect", "circle", "ellipse", "line", "polyline", "polygon", "text", "tspan", "textpath", "use", "defs", "symbol",
                       "lineargradient", "radialgradient", "stop", "clippath", "mask", "pattern", "image", "marker", "switch", "foreignobject"])
-const SVG_LOOKS = ("opacity", "display", "visibility", "color", "font-size", "font-family", "font-weight", "font-style", "letter-spacing", "word-spacing",
-                   "text-decoration", "clip-path", "mask", "filter")
+const SVG_LOOKS = Set(["opacity", "display", "visibility", "color", "font-size", "font-family", "font-weight", "font-style", "letter-spacing", "word-spacing",
+                       "text-decoration", "clip-path", "mask", "filter"])
+const ALIGN_TAGS = Set(["p", "div", "h1", "h2", "h3", "h4", "h5", "h6", "center"])
+const MEDIA_TAGS = Set(["video", "canvas", "iframe", "embed", "object"])
+const ROW_TAGS = Set(["tr", "thead", "tbody", "tfoot"])
+const LIST_TAGS = Set(["ul", "ol", "li"])
+const LIST_KINDS = Dict("1" => "decimal", "a" => "lower-alpha", "A" => "upper-alpha", "i" => "lower-roman", "I" => "upper-roman")
 
-"What the tag of `e` says about how it looks, as declarations, which any CSS for the element wins over"
-hints(e::Element) = begin
-  out = Pair{String,String}[]
+"Append what the tag of `e` says about how it looks to `out`, which any CSS for the element wins over"
+hints!(out::Vector{Pair{String,String}}, e::Element) = begin
+  empty!(out)
+  tag = e.tag
+  isempty(e.attrs) && tag != "textarea" && tag != "td" && tag != "th" && return out
   a(name) = strip(get(e.attrs, name, ""))
   has(name) = haskey(e.attrs, name)
   say(name, v) = v === nothing || isempty(v) || push!(out, name => v)
-  tag = e.tag
-  has("dir") && lowercase(a("dir")) in ("ltr", "rtl") && say("direction", lowercase(a("dir")))
-  if tag == "body"
-    say("background-color", a("bgcolor"))
-    say("color", a("text"))
+  if has("dir")
+    d = lower_strip(a("dir"))
+    (d == "ltr" || d == "rtl") && say("direction", d)
+  end
+  if tag in ALIGN_TAGS
+    if has("align")
+      al = lower_strip(a("align"))
+      haskey(ALIGNS, al) && say("text-align", ALIGNS[al])
+    end
+  elseif tag in SVG_TAGS
+    # A length of an SVG has px when it has no unit
+    lenient(v) = occursin(r"^[0-9.]+$", v) ? v * "px" : v
+    if tag == "svg"
+      has("width") && say("width", lenient(a("width")))
+      has("height") && say("height", lenient(a("height")))
+    end
+    for (name, v) in e.attrs
+      (name in SHAPE || name in SVG_LOOKS) && say(name, name == "font-size" ? lenient(strip(v)) : strip(v))
+    end
+  elseif tag == "body"
+    has("bgcolor") && say("background-color", a("bgcolor"))
+    has("text") && say("color", a("text"))
     has("background") && !isempty(a("background")) && say("background-image", url(a("background")))
     for (attr, sides) in (("marginwidth", ("left", "right")), ("leftmargin", ("left",)), ("rightmargin", ("right",)),
                           ("marginheight", ("top", "bottom")), ("topmargin", ("top",)), ("bottommargin", ("bottom",)))
       has(attr) && foreach(side -> say("margin-$side", measure(a(attr))), sides)
     end
   elseif tag == "table"
-    say("width", measure(a("width"); zero=false))
-    say("height", measure(a("height")))
-    say("background-color", a("bgcolor"))
+    has("width") && say("width", measure(a("width"); zero=false))
+    has("height") && say("height", measure(a("height")))
+    has("bgcolor") && say("background-color", a("bgcolor"))
     has("background") && !isempty(a("background")) && say("background-image", url(a("background")))
     if has("border")
       n = border_attr(e)
       say("border-width", "$(n)px")
       say("border-style", n > 0 ? "outset" : "none")
     end
-    say("border-color", a("bordercolor"))
+    has("bordercolor") && say("border-color", a("bordercolor"))
     has("cellspacing") && say("border-spacing", measure(a("cellspacing")))
-    align = lowercase(a("align"))
-    align in ("left", "right") && say("float", align)
-    align == "center" && (say("margin-left", "auto"); say("margin-right", "auto"))
+    if has("align")
+      align = lower_strip(a("align"))
+      align in ("left", "right") && say("float", align)
+      align == "center" && (say("margin-left", "auto"); say("margin-right", "auto"))
+    end
     has("hspace") && (say("margin-left", measure(a("hspace"))); say("margin-right", measure(a("hspace"))))
     has("vspace") && (say("margin-top", measure(a("vspace"))); say("margin-bottom", measure(a("vspace"))))
-  elseif tag in ("td", "th")
-    say("width", measure(a("width"); zero=false))
-    say("height", measure(a("height"); zero=false))
-    say("background-color", a("bgcolor"))
+  elseif tag == "td" || tag == "th"
+    has("width") && say("width", measure(a("width"); zero=false))
+    has("height") && say("height", measure(a("height"); zero=false))
+    has("bgcolor") && say("background-color", a("bgcolor"))
     has("background") && !isempty(a("background")) && say("background-image", url(a("background")))
-    haskey(ALIGNS, lowercase(a("align"))) && say("text-align", ALIGNS[lowercase(a("align"))])
-    lowercase(a("valign")) in ("top", "middle", "bottom", "baseline") && say("vertical-align", lowercase(a("valign")))
+    if has("align")
+      al = lower_strip(a("align"))
+      haskey(ALIGNS, al) && say("text-align", ALIGNS[al])
+    end
+    if has("valign")
+      va = lower_strip(a("valign"))
+      va in ("top", "middle", "bottom", "baseline") && say("vertical-align", va)
+    end
     has("nowrap") && say("white-space", "nowrap")
     table = table_of(e)
     if table !== nothing
@@ -2163,75 +2303,81 @@ hints(e::Element) = begin
         say("border-color", get(table.attrs, "bordercolor", "gray"))
       end
     end
-  elseif tag in ("tr", "thead", "tbody", "tfoot")
-    say("background-color", a("bgcolor"))
-    haskey(ALIGNS, lowercase(a("align"))) && say("text-align", ALIGNS[lowercase(a("align"))])
-    lowercase(a("valign")) in ("top", "middle", "bottom", "baseline") && say("vertical-align", lowercase(a("valign")))
-    tag == "tr" && say("height", measure(a("height"); zero=false))
-  elseif tag in ("col", "colgroup")
-    say("width", measure(a("width"); zero=false))
-  elseif tag == "img" || (tag == "input" && lowercase(a("type")) == "image")
-    say("width", measure(a("width")))
-    say("height", measure(a("height")))
+  elseif tag in ROW_TAGS
+    has("bgcolor") && say("background-color", a("bgcolor"))
+    if has("align")
+      al = lower_strip(a("align"))
+      haskey(ALIGNS, al) && say("text-align", ALIGNS[al])
+    end
+    if has("valign")
+      va = lower_strip(a("valign"))
+      va in ("top", "middle", "bottom", "baseline") && say("vertical-align", va)
+    end
+    tag == "tr" && has("height") && say("height", measure(a("height"); zero=false))
+  elseif tag == "col" || tag == "colgroup"
+    has("width") && say("width", measure(a("width"); zero=false))
+  elseif tag == "img" || (tag == "input" && has("type") && lower_strip(a("type")) == "image")
+    has("width") && say("width", measure(a("width")))
+    has("height") && say("height", measure(a("height")))
     if has("border") && (w = measure(a("border"))) !== nothing
       say("border-width", w)
       say("border-style", "solid")
     end
-    align = lowercase(a("align"))
-    align in ("left", "right") && say("float", align)
-    align in ("top", "middle", "bottom", "texttop") && say("vertical-align", align == "texttop" ? "text-top" : align)
-    align in ("absmiddle", "abscenter") && say("vertical-align", "middle")
+    if has("align")
+      align = lower_strip(a("align"))
+      align in ("left", "right") && say("float", align)
+      align in ("top", "middle", "bottom", "texttop") && say("vertical-align", align == "texttop" ? "text-top" : align)
+      align in ("absmiddle", "abscenter") && say("vertical-align", "middle")
+    end
     has("hspace") && (say("margin-left", measure(a("hspace"))); say("margin-right", measure(a("hspace"))))
     has("vspace") && (say("margin-top", measure(a("vspace"))); say("margin-bottom", measure(a("vspace"))))
-  elseif tag in ("video", "canvas", "iframe", "embed", "object")
-    say("width", measure(a("width")))
-    say("height", measure(a("height")))
-    tag == "iframe" && a("frameborder") in ("0", "no") && say("border-style", "none")
+  elseif tag in MEDIA_TAGS
+    has("width") && say("width", measure(a("width")))
+    has("height") && say("height", measure(a("height")))
+    tag == "iframe" && has("frameborder") && a("frameborder") in ("0", "no") && say("border-style", "none")
   elseif tag == "font"
-    say("color", a("color"))
-    say("font-family", a("face"))
-    if (m = match(r"^([+-]?)(\d+)", a("size"))) !== nothing
+    has("color") && say("color", a("color"))
+    has("face") && say("font-family", a("face"))
+    if has("size") && (m = match(r"^([+-]?)(\d+)", a("size"))) !== nothing
       n = Base.parse(Int, m[2])
       n = m[1] == "+" ? 3 + n : m[1] == "-" ? 3 - n : n
       say("font-size", FONT_SIZES[clamp(n, 1, 7)])
     end
-  elseif tag in ("p", "div", "h1", "h2", "h3", "h4", "h5", "h6", "center")
-    haskey(ALIGNS, lowercase(a("align"))) && say("text-align", ALIGNS[lowercase(a("align"))])
   elseif tag == "hr"
-    say("width", measure(a("width")))
+    has("width") && say("width", measure(a("width")))
     has("size") && say("height", measure(a("size")))
     if has("color")
       say("border-color", a("color"))
       say("background-color", a("color"))
       say("border-style", "solid")
     end
-    align = lowercase(a("align"))
-    align == "left" && (say("margin-left", "0"); say("margin-right", "auto"))
-    align == "right" && (say("margin-left", "auto"); say("margin-right", "0"))
-  elseif tag in ("ul", "ol", "li")
-    kind = a("type")
-    say("list-style-type", get(Dict("1" => "decimal", "a" => "lower-alpha", "A" => "upper-alpha", "i" => "lower-roman", "I" => "upper-roman"), kind, lowercase(kind)))
+    if has("align")
+      align = lower_strip(a("align"))
+      align == "left" && (say("margin-left", "0"); say("margin-right", "auto"))
+      align == "right" && (say("margin-left", "auto"); say("margin-right", "0"))
+    end
+  elseif tag in LIST_TAGS
+    if has("type")
+      kind = a("type")
+      say("list-style-type", get(LIST_KINDS, kind, lowercase(kind)))
+    end
   elseif tag == "br"
-    clear = lowercase(a("clear"))
-    say("clear", clear == "all" ? "both" : clear)
+    if has("clear")
+      clear = lower_strip(a("clear"))
+      say("clear", clear == "all" ? "both" : clear)
+    end
   elseif tag == "textarea"
-    cols = something(tryparse(Int, a("cols")), 20)
-    rows = something(tryparse(Int, a("rows")), 2)
+    cols = has("cols") ? something(tryparse(Int, a("cols")), 20) : 20
+    rows = has("rows") ? something(tryparse(Int, a("rows")), 2) : 2
     # As wide as so many letters and the bar that scrolls it, and as tall as so many lines
     say("width", "calc($(round(0.6 * cols, digits=2))em + 18px)")
     say("height", "$(round(rows * 13 / 11, digits=3))em")
   elseif tag == "input" && has("size") && (n = tryparse(Int, a("size"))) !== nothing && n > 0
     say("width", "$(round(0.55 * n + 0.6, digits=2))em")
-  elseif tag in SVG_TAGS
-    # A length of an SVG has px when it has no unit
-    lenient(v) = occursin(r"^[0-9.]+$", v) ? v * "px" : v
-    tag == "svg" && (say("width", lenient(a("width"))); say("height", lenient(a("height"))))
-    for (name, v) in e.attrs
-      (name in SHAPE || name in SVG_LOOKS) && say(name, name == "font-size" ? lenient(strip(v)) : strip(v))
-    end
   end
   out
 end
+hints(e::Element) = hints!(Pair{String,String}[], e)
 
 # --- the style of each element ------------------------------------------------------------
 
@@ -2240,30 +2386,79 @@ struct Index
   ids::Dict{String,Vector{Rule}}
   classes::Dict{String,Vector{Rule}}
   tags::Dict{String,Vector{Rule}}
+  attrs::Dict{String,Vector{Rule}}
+  roots::Vector{Rule}
+  universal::Vector{Rule}   # bare `*` / `*::before` / `*::after` rules (always match every element without calling `matches`)
   rest::Vector{Rule}
 end
 
 Index(rules) = begin
-  s = Index(Dict(), Dict(), Dict(), Rule[])
+  s = Index(Dict{String,Vector{Rule}}(), Dict{String,Vector{Rule}}(), Dict{String,Vector{Rule}}(), Dict{String,Vector{Rule}}(), Rule[], Rule[], Rule[])
   for r in rules
+    p = r.selector.pseudo
+    (p == :none || p == :before || p == :after || p == :marker) || continue
     part = r.selector.parts[1]
-    into = !isempty(part.id) ? get!(() -> Rule[], s.ids, part.id) : !isempty(part.classes) ? get!(() -> Rule[], s.classes, part.classes[1]) :
-           !isempty(part.tag) ? get!(() -> Rule[], s.tags, part.tag) : s.rest
+    any(x -> x[1] == :never, part.pseudos) && continue
+    into = !isempty(part.id) ? get!(() -> Rule[], s.ids, part.id) :
+           !isempty(part.classes) ? get!(() -> Rule[], s.classes, part.classes[1]) :
+           !isempty(part.tag) ? get!(() -> Rule[], s.tags, part.tag) :
+           !isempty(part.attrs) ? get!(() -> Rule[], s.attrs, part.attrs[1][1]) :
+           any(x -> x[1] == :root, part.pseudos) ? s.roots :
+           (length(r.selector.parts) == 1 && isempty(part.pseudos)) ? s.universal : s.rest
     push!(into, r)
   end
   s
 end
 
-"Call `f` with each rule of `s` that's for the element `e`, or for a part of it"
-each_rule(f, s::Index, e::Element) = begin
-  try_all(rules) = foreach(r -> matches(r.selector, e) && f(r), rules)
-  id = attr(e, "id")
-  isempty(id) || haskey(s.ids, id) && try_all(s.ids[id])
-  for k in split(attr(e, "class"))
-    haskey(s.classes, k) && try_all(s.classes[k])
+@inline function try_rules(f, rules::Vector{Rule}, e::Element, anc_bits::UInt64, parent_bits::UInt64, state_bits::UInt8)
+  @inbounds for r in rules
+    sel = r.selector
+    ((sel.state_mask & state_bits) == sel.state_mask) &&
+    ((sel.parent_mask & parent_bits) == sel.parent_mask) &&
+    ((sel.anc_mask & anc_bits) == sel.anc_mask) &&
+    matches(sel, e) && f(r)
   end
-  haskey(s.tags, e.tag) && try_all(s.tags[e.tag])
-  try_all(s.rest)
+  nothing
+end
+
+"Call `f` with each rule of `s` that's for the element `e`, or for a part of it"
+each_rule(f, s::Index, e::Element, anc_bits::UInt64=typemax(UInt64), parent_bits::UInt64=typemax(UInt64), state_bits::UInt8=UInt8(0x0f)) = begin
+  if !isempty(s.ids)
+    id = attr(e, "id")
+    if !isempty(id)
+      rules = get(s.ids, id, nothing)
+      rules === nothing || try_rules(f, rules, e, anc_bits, parent_bits, state_bits)
+    end
+  end
+  if !isempty(s.classes)
+    cls = attr(e, "class")
+    if !isempty(cls)
+      each_token(cls) do k
+        rules = get(s.classes, k, nothing)
+        rules === nothing || try_rules(f, rules, e, anc_bits, parent_bits, state_bits)
+      end
+    end
+  end
+  if !isempty(s.tags)
+    rules = get(s.tags, e.tag, nothing)
+    rules === nothing || try_rules(f, rules, e, anc_bits, parent_bits, state_bits)
+  end
+  if !isempty(s.attrs) && !isempty(e.attrs)
+    for k in keys(e.attrs)
+      rules = get(s.attrs, k, nothing)
+      rules === nothing || try_rules(f, rules, e, anc_bits, parent_bits, state_bits)
+    end
+  end
+  if e.parent === nothing && !isempty(s.roots)
+    try_rules(f, s.roots, e, anc_bits, parent_bits, state_bits)
+  end
+  if !isempty(s.universal)
+    @inbounds for r in s.universal
+      f(r)
+    end
+  end
+  !isempty(s.rest) && try_rules(f, s.rest, e, anc_bits, parent_bits, state_bits)
+  nothing
 end
 
 const BROWSER_INDEX = Index(BROWSER)
@@ -2794,6 +2989,12 @@ end
 
 same(a, b) = a === b || isequal(a, b)
 
+@eval function styles_equal(a::Style, b::Style)
+  a === b && return true
+  $((:(same(a.$f, b.$f) || return false) for f in fieldnames(Style) if f != :vars)...)
+  true
+end
+
 "The value of a change that's under way, `t` seconds after it started to move"
 value(r::Run, t) = t <= 0 ? r.from : r.field == :visible ? (r.from || r.to) : mix(r.from, r.to, eased(r.ease, t / r.long))
 
@@ -2820,7 +3021,21 @@ of the changes ends.
 change!(k::Clock, s::Style, parent::Style, found::Vector{Found}, who, moving, busy::Bool, at) = begin
   before = get(k.shown, who, nothing)
   runs = before === nothing ? NO_RUNS : before.runs
-  specs = any(x -> startswith(x[6], "transition") || startswith(x[6], "-webkit-transition"), found) ? glides(found, s.vars) : NO_GLIDES
+  # Fast path: when no transition is already running and the computed Style is identical to last frame, skip transition scanning completely!
+  if before !== nothing && isempty(runs) && styles_equal(before.style::Style, s)
+    going = busy ? EVERY : moving
+    k.nextshown[who] = Shown(s, NO_RUNS, busy)
+    return (going, 0.0)
+  end
+  has_trans = false
+  @inbounds for x in found
+    nm = x[6]
+    if ncodeunits(nm) >= 10 && ((codeunit(nm, 1) == UInt8('t') && startswith(nm, "transition")) || (codeunit(nm, 1) == UInt8('-') && startswith(nm, "-webkit-transition")))
+      has_trans = true
+      break
+    end
+  end
+  specs = has_trans ? glides(found, s.vars) : NO_GLIDES
   if before !== nothing && before.style !== s && !(isempty(specs) && isempty(runs))
     old = before.style::Style
     # What an animation changes is no change that takes time: not while it runs, and not at the layout that first sees it over
@@ -2992,189 +3207,453 @@ one, a style that changes takes the time that its `transition` says. With
 `commit=false`, the clock keeps nothing of these styles until `commit!` is
 called: for the styles of one layout that are worked out several times.
 """
-styles(doc::Document, wide; extra="", high=800, load=address -> nothing, base="", containers=nothing, at=nothing, clock=nothing, commit=true) = begin
-  clock === nothing || again!(clock)
+struct CachedSheet
+  css::Stylesheet
+  index::Index
+  contained::Bool
+  imports::Vector{Tuple{String,Any,UInt64}}
+end
+const SHEET_CACHE = Dict{Tuple{String,String,Float64,Float64,Bool,Vector{Tuple{String,String}}},CachedSheet}()
+
+"Look up or parse the page's stylesheets and build its media-filtered selector index"
+cached_sheet(doc::Document, wide::Float64, high::Float64, extra::AbstractString, from::AbstractString, load) = begin
+  key = (String(from), String(extra), wide, high, DARK[], doc.sheets)
+  entry = get(SHEET_CACHE, key, nothing)
+  if entry !== nothing
+    valid = true
+    for (addr, prev_ref, prev_h) in entry.imports
+      got = try load(addr) catch; nothing end
+      if got === prev_ref
+        continue
+      elseif got === nothing || prev_ref === nothing || hash(got) != prev_h
+        valid = false
+        break
+      end
+    end
+    valid && return entry
+  end
+  raw_imports = Tuple{String,Any,UInt64}[]
   text(address) = begin
     found = load(address)
+    push!(raw_imports, (address, found, found === nothing ? UInt64(0) : hash(found)))
     found === nothing ? nothing : found isa AbstractString ? String(found) : String(copy(found))
   end
   css = Stylesheet(load=text, supports=known)
   css.wide, css.high = wide, high
-  from = isempty(doc.base) ? base : resolve(base, doc.base)
   for (words, m) in doc.sheets
     read!(css, words; media=isempty(strip(m)) ? String[] : [m], base=from)
   end
   isempty(extra) || read!(css, extra)
-  rules = filter(r -> all(q -> media(q, wide, high), r.media), css.rules)
-  page = Index(rules)
-  look = Look(IdDict{Element,Style}(), IdDict{Element,Style}(), IdDict{Element,Style}(), IdDict{Element,Style}(), css, any(r -> !isempty(r.container), css.rules), 0.0)
-  quirks = doc.mode == :quirks
-  rootsize = Ref(16.0)
-  families = Dict{String,String}()
-  family(name) = get!(() -> web_family(css, name, address -> load(resolve(from, address))), families, name)
-  # A rule in a later layer wins. A rule in no layer wins over them all. With !important, it's the other way round.
-  rank(layer, important) = important ? (layer == 0 ? -typemax(Int) : -layer) : (layer == 0 ? typemax(Int) : layer)
-  # True when each @container round the rule `r` is so for the element `e`
-  inside(r::Rule, e::Element) = containers !== nothing && all(r.container) do q
+  media_ok = Dict{String,Bool}()
+  rules = filter(r -> isempty(r.media) || all(q -> get!(() -> media(q, wide, high), media_ok, q), r.media), css.rules)
+  idx = Index(rules)
+  contained = any(r -> !isempty(r.container), rules)
+  entry = CachedSheet(css, idx, contained, raw_imports)
+  length(SHEET_CACHE) >= 32 && empty!(SHEET_CACHE)
+  SHEET_CACHE[(String(from), String(extra), wide, high, DARK[], copy(doc.sheets))] = entry
+  entry
+end
+
+@inline function found_lt(a::Found, b::Found)
+  a[1] != b[1] && return a[1] < b[1]
+  a[2] != b[2] && return a[2] < b[2]
+  a[3] != b[3] && return a[3] < b[3]
+  a[4] != b[4] && return a[4] < b[4]
+  a[5] < b[5]
+end
+
+@inline rank_layer(layer::Int, important::Bool) = important ? (layer == 0 ? -typemax(Int) : -layer) : (layer == 0 ? typemax(Int) : layer)
+
+# Concrete environment for style resolution (avoids mutually-recursive closure `Core.Box` boxing)
+mutable struct StyleEnv{L,C,A,K}
+  wide::Float64
+  high::Float64
+  quirks::Bool
+  css::Stylesheet
+  page::Index
+  look::Look
+  containers::C
+  at::A
+  clock::K
+  timed::Bool
+  prefers::Bool
+  load::L
+  from::String
+  families::Dict{String,String}
+  rootsize::Float64
+  root_dark::Bool
+  animated::Bool
+  found::Vector{Found}
+  var_found::Vector{Found}
+  var_rules::Vector{Tuple{Rule,Int}}
+  pseudo_found::Vector{Found}
+  pseudo_vars::Vector{Found}
+  hints_buf::Vector{Pair{String,String}}
+  before_rules::Vector{Tuple{Rule,Int}}
+  after_rules::Vector{Tuple{Rule,Int}}
+  marker_rules::Vector{Tuple{Rule,Int}}
+  has_before_content::Bool
+  has_after_content::Bool
+  own_vars::Dict{String,String}
+  made_vars::Dict{String,Union{String,Nothing}}
+  busy_vars::Set{String}
+  rule_vars_noop::IdDict{Dict{String,String},IdDict{Rule,Bool}}
+end
+
+@inline function env_family(env::StyleEnv, name::String)
+  get!(env.families, name) do
+    web_family(env.css, name, address -> env.load(resolve(env.from, address)))
+  end
+end
+
+function env_inside(env::StyleEnv, r::Rule, e::Element)
+  containers = env.containers
+  containers === nothing && return false
+  for q in r.container
     name = container_name(q)
     p = e.parent
+    matched = false
     while p !== nothing
       box = get(containers, p, nothing)
-      box !== nothing && (isempty(name) || name in split(box[3])) && return container(q, box[1], box[2])
+      if box !== nothing && (isempty(name) || name in split(box[3]))
+        matched = container(q, box[1], box[2])
+        break
+      end
       p = p.parent
     end
-    false
+    matched || return false
   end
-  # Give `s` the declarations `found`: the ones that win come last. It gives whether the top and the bottom margin are the browser's own.
-  apply!(s::Style, found::Vector{Found}, c::Context, parent::Style, who) = begin
-    sort!(found; alg=MergeSort, by=x -> x[1:5])
-    start(name, over) = clock === nothing ? 0.0 : started!(clock, who, name, something(at, 0.0); over)
-    move() = begin
-      stops = move!(s, found, css.frames, c, parent, at, start)
-      look.until = max(look.until, stops)
-      at !== nothing && at < stops && (animated[] = true)
-      nothing
+  true
+end
+
+@inline function add_found!(into::Vector{Found}, origin::Int, layer::Int, weight::NTuple{3,Int}, order::Int, name::String, value::String, important::Bool)
+  push!(into, (important, origin, rank_layer(layer, important), weight, order, name, value))
+end
+
+function collect_rules!(env::StyleEnv, index::Index, origin::Int, e::Element, anc_bits::UInt64, parent_bits::UInt64, state_bits::UInt8)
+  each_rule(index, e, anc_bits, parent_bits, state_bits) do r
+    isempty(r.container) || env_inside(env, r, e) || return
+    p = r.selector.pseudo
+    if p == :none
+      w = r.selector.weight
+      ord = r.order
+      lay = r.layer
+      @inbounds for d in r.prop_decls
+        add_found!(env.found, origin, lay, w, ord, d.name, d.value, d.important)
+      end
+      if !isempty(r.var_decls)
+        push!(env.var_rules, (r, origin))
+      end
+    elseif p == :before
+      push!(env.before_rules, (r, origin))
+      r.has_content && (env.has_before_content = true)
+    elseif p == :after
+      push!(env.after_rules, (r, origin))
+      r.has_content && (env.has_after_content = true)
+    elseif p == :marker
+      push!(env.marker_rules, (r, origin))
     end
-    # `revert` takes away what the page says of a property, so that the browser's own stays
-    for name in unique(x[6] for x in found if lowercase(strip(x[7])) == "revert")
+  end
+end
+
+function is_rule_vars_noop(env::StyleEnv, before::Dict{String,String}, r::Rule)
+  inner = get!(env.rule_vars_noop, before) do
+    IdDict{Rule,Bool}()
+  end
+  hit = get(inner, r, nothing)
+  hit !== nothing && return hit::Bool
+  noop = true
+  @inbounds for d in r.var_decls
+    val = d.value
+    prev = get(before, d.name, nothing)
+    if val == "initial"
+      prev !== nothing && (noop = false; break)
+    elseif val == "inherit" || val == "unset" || val == "revert"
+      continue
+    elseif prev != val || occursin("var(", val) || (ncodeunits(val) <= 10 && lower_strip(val) in ("inherit", "unset", "revert", "initial"))
+      noop = false
+      break
+    end
+  end
+  inner[r] = noop
+  noop
+end
+
+function resolve_vars!(env::StyleEnv, s::Style, var_found::Vector{Found}, var_rules::Union{Vector{Tuple{Rule,Int}},Nothing}=nothing)
+  has_rules = var_rules !== nothing && !isempty(var_rules)
+  if !has_rules && isempty(var_found)
+    return nothing
+  end
+  before = s.vars
+  # Fast pointer-identity check when only a single rule with `--*` vars matched (e.g., Tailwind v4 `* { --tw-*: ... }`)
+  if has_rules && isempty(var_found) && length(var_rules) == 1 && is_rule_vars_noop(env, before, var_rules[1][1])
+    return nothing
+  end
+  if has_rules
+    @inbounds for (r, origin) in var_rules
+      w = r.selector.weight
+      ord = r.order
+      lay = r.layer
+      for d in r.var_decls
+        add_found!(var_found, origin, lay, w, ord, d.name, d.value, d.important)
+      end
+    end
+  end
+  vars_dirty = false
+  @inbounds for x in var_found
+    val = x[7]
+    prev = get(before, x[6], nothing)
+    if val == "initial"
+      prev !== nothing && (vars_dirty = true; break)
+    elseif val == "inherit" || val == "unset" || val == "revert"
+      continue
+    elseif prev != val || occursin("var(", val) || (ncodeunits(val) <= 10 && lower_strip(val) in ("inherit", "unset", "revert", "initial"))
+      vars_dirty = true
+      break
+    end
+  end
+  vars_dirty || return nothing
+  sort!(var_found; alg=length(var_found) <= 32 ? InsertionSort : MergeSort, lt=found_lt)
+  own_vars = env.own_vars
+  made_vars = env.made_vars
+  busy_vars = env.busy_vars
+  empty!(own_vars)
+  @inbounds for x in var_found
+    own_vars[x[6]] = x[7]
+  end
+  empty!(made_vars)
+  empty!(busy_vars)
+  value(name) = begin
+    haskey(own_vars, name) || return get(before, name, nothing)
+    haskey(made_vars, name) && return made_vars[name]
+    name in busy_vars && return nothing   # it needs itself
+    push!(busy_vars, name)
+    raw = own_vars[name]
+    lw = ncodeunits(raw) <= 10 ? lower_strip(raw) : ""
+    v = lw in ("inherit", "unset", "revert") ? get(before, name, nothing) : lw == "initial" ? nothing :
+        occursin("var(", raw) ? substitute(raw, value) : raw
+    delete!(busy_vars, name)
+    made_vars[name] = v
+  end
+  vars = before
+  for name in keys(own_vars)
+    v = value(name)
+    prev = get(before, name, nothing)
+    if v != prev
+      vars === before && (vars = copy(before))
+      v === nothing ? delete!(vars, name) : (vars[name] = v)
+    end
+  end
+  s.vars = vars
+  nothing
+end
+
+function run_move!(env::StyleEnv, s::Style, found::Vector{Found}, c::Context, parent::Style, who)
+  start(name, over) = env.clock === nothing ? 0.0 : started!(env.clock, who, name, something(env.at, 0.0); over)
+  stops = move!(s, found, env.css.frames, c, parent, env.at, start)
+  env.look.until = max(env.look.until, stops)
+  env.at !== nothing && env.at < stops && (env.animated = true)
+  nothing
+end
+
+function apply_style!(env::StyleEnv, s::Style, found::Vector{Found}, var_found::Vector{Found}, c::Context, parent::Style, who, var_rules::Union{Vector{Tuple{Rule,Int}},Nothing}=nothing)
+  sort!(found; alg=length(found) <= 32 ? InsertionSort : MergeSort, lt=found_lt)
+  # `revert` takes away what the page says of a property, so that the browser's own stays
+  has_revert = false
+  has_anim = false
+  has_frames = !isempty(env.css.frames)
+  @inbounds for x in found
+    name = x[6]
+    val = x[7]
+    if has_frames && !has_anim && (name == "animation" || name == "animation-name") && val != "none"
+      has_anim = true
+    end
+    if !has_revert && ncodeunits(val) >= 6 && (codeunit(val, 1) == UInt8('r') || codeunit(val, 1) == UInt8('R') || codeunit(val, 1) <= 0x20) && lower_strip(val) == "revert"
+      has_revert = true
+    end
+  end
+  if has_revert
+    for name in unique(x[6] for x in found if lower_strip(x[7]) == "revert")
       last = findlast(x -> x[6] == name, found)
-      lowercase(strip(found[last][7])) == "revert" && filter!(x -> !(x[6] == name && x[2] >= 2), found)
+      lower_strip(found[last][7]) == "revert" && filter!(x -> !(x[6] == name && x[2] >= 2), found)
     end
-    # The variables first, since the rest can use them. A variable's value is worked out here, where it's declared.
-    own = nothing
-    for x in found
-      startswith(x[6], "--") || continue
-      own === nothing && (own = Dict{String,String}())
-      own[x[6]] = x[7]
-    end
-    if own !== nothing
-      before = s.vars
-      made = Dict{String,Union{String,Nothing}}()
-      busy = Set{String}()
-      value(name) = begin
-        haskey(own, name) || return get(before, name, nothing)
-        haskey(made, name) && return made[name]
-        name in busy && return nothing   # it needs itself
-        push!(busy, name)
-        raw = own[name]
-        v = lowercase(strip(raw)) in ("inherit", "unset", "revert") ? get(before, name, nothing) : lowercase(strip(raw)) == "initial" ? nothing :
-            occursin("var(", raw) ? substitute(raw, value) : raw
-        delete!(busy, name)
-        made[name] = v
-      end
-      vars = copy(before)
-      for name in keys(own)
-        v = value(name)
-        v === nothing ? delete!(vars, name) : (vars[name] = v)
-      end
-      s.vars = vars
-    end
-    top = bottom = false
-    normal = true
-    for (i, (important, origin, _, _, _, name, value)) in enumerate(found)
-      # What an animation makes of the element goes over what isn't !important
-      if normal && important
-        normal = false
-        isempty(css.frames) || move()
-      end
-      # Whether the margins that win are the browser's own
-      if startswith(name, "margin")
-        name in ("margin", "margin-top", "margin-block", "margin-block-start") && (top = origin == 0)
-        name in ("margin", "margin-bottom", "margin-block", "margin-block-end") && (bottom = origin == 0)
-      end
-      # A tag's own lengths and colours are read more loosely than CSS
-      if origin == 1
-        value = name in ("background-color", "color", "border-color") && !(colour(value) isa UInt32) ?
-                ((x = colour(value; loose=true)) isa UInt32 ? "#" * string(x & 0x00ffffff, base=16, pad=6) : continue) : value
-      end
-      set!(s, name, value, c, parent)
-    end
-    normal && !isempty(css.frames) && move()
-    (top, bottom)
   end
-  found = Found[]
-  animated = Ref(false)   # an animation of the element whose style is being worked out runs
-  timed = clock !== nothing && at !== nothing
-  # Give the style `s` of `who` the changes of it that take time, and give the parts of it that are changing
-  glide(s, parent, declared, who, moving) = begin
-    going, stops = change!(clock, s, parent, declared, who, moving, animated[], at)
-    look.until = max(look.until, stops)
+  # Custom properties first, since regular properties can use `var(--x)`
+  resolve_vars!(env, s, var_found, var_rules)
+  top = bottom = false
+  normal = true
+  vcache = prop_value_cache(c)
+  @inbounds for (important, origin, _, _, _, name, value) in found
+    # What an animation makes of the element goes over what isn't !important
+    if normal && important
+      normal = false
+      has_anim && run_move!(env, s, found, c, parent, who)
+    end
+    # Whether the margins that win are the browser's own
+    if ncodeunits(name) >= 6 && codeunit(name, 1) == UInt8('m') && startswith(name, "margin")
+      (name == "margin" || name == "margin-top" || name == "margin-block" || name == "margin-block-start") && (top = origin == 0)
+      (name == "margin" || name == "margin-bottom" || name == "margin-block" || name == "margin-block-end") && (bottom = origin == 0)
+    end
+    # A tag's own lengths and colours are read more loosely than CSS
+    if origin == 1
+      if (name == "background-color" || name == "color" || name == "border-color") && !(colour(value) isa UInt32)
+        x = colour(value; loose=true)
+        x isa UInt32 || continue
+        value = "#" * string(x & 0x00ffffff, base=16, pad=6)
+      end
+    end
+    set!(s, name, value, c, parent, vcache)
+  end
+  normal && has_anim && run_move!(env, s, found, c, parent, who)
+  (top, bottom)
+end
+
+function apply_pseudo!(env::StyleEnv, part::Symbol, rules_list::Vector{Tuple{Rule,Int}}, e::Element, s::Style, c::Context, moving)
+  pf = env.pseudo_found
+  pv = env.pseudo_vars
+  empty!(pf)
+  empty!(pv)
+  @inbounds for (r, origin) in rules_list
+    w = r.selector.weight
+    ord = r.order
+    lay = r.layer
+    for d in r.prop_decls
+      add_found!(pf, origin, lay, w, ord, d.name, d.value, d.important)
+    end
+    if !isempty(r.var_decls)
+      for d in r.var_decls
+        add_found!(pv, origin, lay, w, ord, d.name, d.value, d.important)
+      end
+    end
+  end
+  ps = child(s)
+  env.animated = false
+  apply_style!(env, ps, pf, pv, c, s, (e, part))
+  settle!(ps, s)
+  isempty(env.css.faces) || ps.family === s.family || (ps.family = String[env_family(env, name) for name in ps.family])
+  if env.timed
+    _, stops = change!(env.clock, ps, s, pf, (e, part), moving, env.animated, env.at)
+    env.look.until = max(env.look.until, stops)
+  end
+  if part == :marker
+    env.look.marker[e] = ps
+  elseif !(lower_strip(ps.content) in ("", "none", "normal")) && ps.display != :none
+    (part == :before ? env.look.before : env.look.after)[e] = ps
+  end
+  nothing
+end
+
+@inline function elem_state_bits(e::Element, hov, act, foc)::UInt8
+  b = UInt8(0)
+  hov !== nothing && has_descendant(e, hov) && (b |= STATE_HOVER)
+  act !== nothing && has_descendant(e, act) && (b |= STATE_ACTIVE)
+  if foc !== nothing
+    e === foc && (b |= STATE_FOCUS | STATE_FOCUS_WITHIN)
+    (b & STATE_FOCUS_WITHIN) == 0 && has_descendant(e, foc) && (b |= STATE_FOCUS_WITHIN)
+  end
+  b
+end
+
+function finish_el!(env::StyleEnv, e::Element, s::Style, parent::Style, c::Context, moving_in, here::String, anc_bits::UInt64)
+  env.animated = false
+  top, bottom = apply_style!(env, s, env.found, env.var_found, c, parent, e, env.var_rules)
+  settle!(s, parent, e.tag)
+  e.tag in LOOSE && (s.loose = (top, bottom))
+  isempty(env.css.faces) || s.family === parent.family || (s.family = String[env_family(env, name) for name in s.family])
+  next_moving = if env.timed
+    going, stops = change!(env.clock, s, parent, env.found, e, moving_in, env.animated, env.at)
+    env.look.until = max(env.look.until, stops)
     going
+  else
+    moving_in
   end
-  prefers = DARK[]
-  root_dark = Ref(false)   # the colour scheme of the page's <html> is dark
-  visit(e::Element, parent::Style, moving=NOT_MOVING, scheme="normal") = begin
-    c = Context(wide, rootsize[], quirks, high)
-    s = child(parent)
-    empty!(found)
-    parts = nothing   # the declarations for each part of the element: `::before` and the like
-    add(into, origin, layer, weight, order, name, value, important) = push!(into, (important, origin, rank(layer, important), weight, order, name, value))
-    from_index(index, origin) = each_rule(index, e) do r
-      isempty(r.container) || inside(r, e) || return
-      into = found
-      if r.selector.pseudo != :none
-        r.selector.pseudo in (:before, :after, :marker) || return
-        parts === nothing && (parts = Dict{Symbol,Vector{Found}}())
-        into = get!(() -> Found[], parts, r.selector.pseudo)
-      end
-      for d in r.declarations
-        add(into, origin, r.layer, r.selector.weight, r.order, d.name, d.value, d.important)
-      end
+  e.parent === nothing && (env.rootsize = s.size)
+  env.look.styles[e] = s
+  env.has_before_content && apply_pseudo!(env, :before, env.before_rules, e, s, c, next_moving)
+  env.has_after_content && apply_pseudo!(env, :after, env.after_rules, e, s, c, next_moving)
+  isempty(env.marker_rules) || apply_pseudo!(env, :marker, env.marker_rules, e, s, c, next_moving)
+  if !isempty(e.children)
+    eb = element_bloom(e)
+    child_bits = anc_bits | eb
+    for k in e.children
+      k isa Element && visit_el!(env, k, s, next_moving, here, child_bits, eb)
     end
-    from_index(BROWSER_INDEX, 0)
-    quirks && from_index(QUIRKS_INDEX, 0)
-    for (i, (name, value)) in enumerate(hints(e))
-      add(found, 1, 0, (0, 0, 0), i, name, value, false)
-    end
-    from_index(page, 2)
-    for (i, d) in enumerate(declarations(attr(e, "style")))
-      add(found, 3, 0, (0, 0, 0), i, d.name, d.value, d.important)
-    end
-    if e.parent === nothing && !isempty(css.props)
-      # A variable that the page gives a first value has it from the top of the page down
-      s.vars = merge(css.props, s.vars)
-    end
-    # The element's colour scheme, which what's in it has too unless it says another
-    here = something(said_scheme(found), scheme)
-    dark = dark_scheme(here, prefers)
-    e.parent === nothing && (root_dark[] = dark)
-    finish(moving) = begin
-      animated[] = false
-      top, bottom = apply!(s, found, c, parent, e)
-      settle!(s, parent, e.tag)
-      e.tag in LOOSE && (s.loose = (top, bottom))
-      isempty(css.faces) || s.family === parent.family || (s.family = String[family(name) for name in s.family])
-      timed && (moving = glide(s, parent, found, e, moving))
-      e.parent === nothing && (rootsize[] = s.size)
-      look.styles[e] = s
-      if parts !== nothing
-        for (part, declared) in parts
-          ps = child(s)
-          animated[] = false
-          apply!(ps, declared, c, s, (e, part))
-          settle!(ps, s)
-          isempty(css.faces) || ps.family === s.family || (ps.family = String[family(name) for name in ps.family])
-          timed && glide(ps, s, declared, (e, part), moving)
-          if part == :marker
-            look.marker[e] = ps
-          elseif !(lowercase(ps.content) in ("", "none", "normal")) && ps.display != :none
-            (part == :before ? look.before : look.after)[e] = ps
-          end
-        end
-      end
-      for k in e.children
-        k isa Element && visit(k, s, moving, here)
-      end
-    end
-    dark == DARK_SCHEME[] ? finish(moving) : with(() -> finish(moving), DARK_SCHEME => dark)
   end
-  visit(doc.root, Style(), NOT_MOVING, page_scheme(doc))
+  nothing
+end
+
+function visit_el!(env::StyleEnv, e::Element, parent::Style, moving, scheme::String, anc_bits::UInt64, parent_bits::UInt64)
+  c = Context(env.wide, env.rootsize, env.quirks, env.high)
+  s = child(parent)
+  empty!(env.found)
+  empty!(env.var_found)
+  empty!(env.var_rules)
+  empty!(env.before_rules)
+  empty!(env.after_rules)
+  empty!(env.marker_rules)
+  env.has_before_content = false
+  env.has_after_content = false
+  hov, act, foc = HOVERED[], ACTIVED[], FOCUSED[]
+  state_bits = (hov === nothing && act === nothing && foc === nothing) ? UInt8(0) : elem_state_bits(e, hov, act, foc)
+  collect_rules!(env, BROWSER_INDEX, 0, e, anc_bits, parent_bits, state_bits)
+  env.quirks && collect_rules!(env, QUIRKS_INDEX, 0, e, anc_bits, parent_bits, state_bits)
+  hints!(env.hints_buf, e)
+  if !isempty(env.hints_buf)
+    @inbounds for (i, (name, value)) in enumerate(env.hints_buf)
+      add_found!(env.found, 1, 0, (0, 0, 0), i, name, value, false)
+    end
+  end
+  collect_rules!(env, env.page, 2, e, anc_bits, parent_bits, state_bits)
+  style_attr = attr(e, "style")
+  if !isempty(style_attr)
+    for (i, d) in enumerate(declarations(style_attr))
+      if startswith(d.name, "--")
+        add_found!(env.var_found, 3, 0, (0, 0, 0), i, d.name, d.value, d.important)
+      else
+        add_found!(env.found, 3, 0, (0, 0, 0), i, d.name, d.value, d.important)
+      end
+    end
+  end
+  if e.parent === nothing && !isempty(env.css.props)
+    # A variable that the page gives a first value has it from the top of the page down
+    s.vars = merge(env.css.props, s.vars)
+  end
+  # The element's colour scheme, which what's in it has too unless it says another
+  here = something(said_scheme(env.found), scheme)
+  dark = dark_scheme(here, env.prefers)
+  e.parent === nothing && (env.root_dark = dark)
+  if dark == DARK_SCHEME[]
+    finish_el!(env, e, s, parent, c, moving, here, anc_bits)
+  else
+    with(() -> finish_el!(env, e, s, parent, c, moving, here, anc_bits), DARK_SCHEME => dark)
+  end
+  nothing
+end
+
+styles(doc::Document, wide; extra="", high=800, load=address -> nothing, base="", containers=nothing, at=nothing, clock=nothing, commit=true) = begin
+  clock === nothing || again!(clock)
+  from = isempty(doc.base) ? String(base) : resolve(base, doc.base)
+  cached = cached_sheet(doc, Float64(wide), Float64(high), extra, from, load)
+  css = cached.css
+  page = cached.index
+  look = Look(IdDict{Element,Style}(), IdDict{Element,Style}(), IdDict{Element,Style}(), IdDict{Element,Style}(), css, cached.contained, 0.0)
+  env = StyleEnv(
+    Float64(wide), Float64(high), doc.mode == :quirks, css, page, look,
+    containers, at, clock, clock !== nothing && at !== nothing, DARK[],
+    load, from, Dict{String,String}(), 16.0, false, false,
+    Found[], Found[], Tuple{Rule,Int}[], Found[], Found[], Pair{String,String}[],
+    Tuple{Rule,Int}[], Tuple{Rule,Int}[], Tuple{Rule,Int}[],
+    false, false,
+    Dict{String,String}(), Dict{String,Union{String,Nothing}}(), Set{String}(),
+    IdDict{Dict{String,String},IdDict{Rule,Bool}}(),
+  )
+  visit_el!(env, doc.root, Style(), NOT_MOVING, page_scheme(doc), UInt64(0), UInt64(0))
   # What the page's <html> or <body> says of what overflows is for the window, which shows all of the page here
   top = look.styles[doc.root]
   top.overflow == :visible && haskey(look.styles, doc.body) && (look.styles[doc.body].overflow = :visible)
   top.overflow = :visible
   # Where a page whose colour scheme is dark gives no background, it's dark, as the window is in a browser
-  if root_dark[] && alpha(top.background) == 0 && isempty(top.image)
+  if env.root_dark && alpha(top.background) == 0 && isempty(top.image)
     body = get(look.styles, doc.body, nothing)
     (body === nothing || (alpha(body.background) == 0 && isempty(body.image))) && (top.background = DARK_CANVAS)
   end

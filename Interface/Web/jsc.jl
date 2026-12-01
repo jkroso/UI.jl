@@ -74,6 +74,8 @@ unprotect(c::Context, v::Handle) = ccall((:JSValueUnprotect, LIB), Cvoid, (Handl
 
 # Each open context by its JSGlobalContextRef, so that a call from a script finds its Julia functions
 const CONTEXTS = Dict{Handle,WeakRef}()
+const LAST_CTX_REF = Ref{Handle}(C_NULL)
+const LAST_CTX = Ref{WeakRef}(WeakRef(nothing))
 
 # Julia frees a context or an object that nothing holds in whichever task and thread its own memory manager runs, which
 # is no place to call JavaScriptCore from. So what's freed is only noted here: a context, with C_NULL, or a value of a
@@ -99,6 +101,7 @@ release_dropped() = begin
     haskey(CONTEXTS, context) || continue   # its context is closed already, and its values went with it
     if value == C_NULL
       delete!(CONTEXTS, context)
+      LAST_CTX_REF[] == context && (LAST_CTX_REF[] = C_NULL; LAST_CTX[] = WeakRef(nothing))
       ccall((:JSGlobalContextRelease, LIB), Cvoid, (Handle,), context)
     else
       ccall((:JSValueUnprotect, LIB), Cvoid, (Handle, Handle), context, value)
@@ -109,6 +112,10 @@ end
 # The pointers that JavaScriptCore calls Julia through: `called` for a script's call, and `stop` for a script that ran too long
 const CALLED = Ref{Ptr{Cvoid}}(C_NULL)
 const STOP = Ref{Ptr{Cvoid}}(C_NULL)
+const MAIN_LOW = Ref{UInt}(0)
+const MAIN_HIGH = Ref{UInt}(0)
+const EMPTY_STR = Ref{Handle}(C_NULL)
+const LENGTH_STR = Ref{Handle}(C_NULL)
 
 """
 A new world of JavaScript. A script in it that runs for longer than `limit`
@@ -136,6 +143,7 @@ Base.close(c::Context) = begin
   ref = c.ref
   c.ref = C_NULL
   delete!(CONTEXTS, ref)
+  LAST_CTX_REF[] == ref && (LAST_CTX_REF[] = C_NULL; LAST_CTX[] = WeakRef(nothing))
   empty!(c.natives)
   ccall((:JSGlobalContextRelease, LIB), Cvoid, (Handle,), ref)
   nothing
@@ -178,23 +186,38 @@ frame() = Base.llvmcall(("""
 
 "True when the code that's running is on the stack that its thread started with, which is where JavaScriptCore looks"
 athome() = begin
+  sp = frame()
+  MAIN_LOW[] <= sp < MAIN_HIGH[] && return true
   thread = ccall(:pthread_self, Ptr{Cvoid}, ())
   top = UInt(ccall(:pthread_get_stackaddr_np, Ptr{Cvoid}, (Ptr{Cvoid},), thread))
   size = ccall(:pthread_get_stacksize_np, Csize_t, (Ptr{Cvoid},), thread)
-  top - size <= frame() < top
+  top - size <= sp < top
 end
 
 "Stop with an error where JavaScriptCore can't be called from. Where it can, give it back what Julia has freed."
 guard() = begin
   athome() || error("JavaScript can run only in the main task of a thread, not in a task that @async or @spawn made")
-  release_dropped()
+  isempty(DROPPED) || release_dropped()
 end
 
 # --- strings ------------------------------------------------------------------------------
 
+"True when `s` is pure ASCII with no NUL bytes, so JSStringCreateWithUTF8CString can skip UTF-16 transcoding"
+function is_plain_ascii(s::String)
+  cu = codeunits(s)
+  @inbounds for i in 1:length(cu)
+    b = cu[i]
+    (b == 0x00 || b >= 0x80) && return false
+  end
+  true
+end
+
 "A JSStringRef of `s`, which the caller releases"
 jsstring(s::AbstractString) = begin
-  units = transcode(UInt16, String(s))
+  str = s isa String ? s : String(s)
+  isempty(str) && return ccall((:JSStringCreateWithUTF8CString, LIB), Handle, (Cstring,), "")
+  is_plain_ascii(str) && return ccall((:JSStringCreateWithUTF8CString, LIB), Handle, (Cstring,), str)
+  units = transcode(UInt16, str)
   ccall((:JSStringCreateWithCharacters, LIB), Handle, (Ptr{UInt16}, Csize_t), units, length(units))
 end
 
@@ -208,9 +231,24 @@ end
 
 "The text of a JSStringRef"
 text(s::Handle) = begin
-  n = ccall((:JSStringGetLength, LIB), Csize_t, (Handle,), s)
+  n = Int(ccall((:JSStringGetLength, LIB), Csize_t, (Handle,), s))
   n == 0 && return ""
-  transcode(String, unsafe_wrap(Array, ccall((:JSStringGetCharactersPtr, LIB), Ptr{UInt16}, (Handle,), s), n))
+  ptr = ccall((:JSStringGetCharactersPtr, LIB), Ptr{UInt16}, (Handle,), s)
+  ascii = true
+  @inbounds for i in 1:n
+    if unsafe_load(ptr, i) >= 0x0080
+      ascii = false
+      break
+    end
+  end
+  if ascii
+    buf = Base.StringVector(n)
+    @inbounds for i in 1:n
+      buf[i] = unsafe_load(ptr, i) % UInt8
+    end
+    return String(buf)
+  end
+  transcode(String, unsafe_wrap(Array, ptr, n))
 end
 
 "The text that a script's value is as a string, as `String(value)` in a script gives"
@@ -256,8 +294,18 @@ julia(c::Context, v::Handle) = begin
 end
 
 items(c::Context, array::Handle) = begin
-  n = Int(ccall((:JSValueToNumber, LIB), Cdouble, (Handle, Handle, Ptr{Handle}), c.ref, property(c, array, "length"), C_NULL))
-  Any[julia(c, ccall((:JSObjectGetPropertyAtIndex, LIB), Handle, (Handle, Handle, Cuint, Ptr{Handle}), c.ref, array, i, C_NULL)) for i in 0:n-1]
+  len_val = ccall((:JSObjectGetProperty, LIB), Handle, (Handle, Handle, Handle, Ptr{Handle}), c.ref, array, LENGTH_STR[], C_NULL)
+  n = Int(ccall((:JSValueToNumber, LIB), Cdouble, (Handle, Handle, Ptr{Handle}), c.ref, len_val, C_NULL))
+  out = Vector{Any}(undef, n)
+  @inbounds for i in 1:n
+    out[i] = julia(c, ccall((:JSObjectGetPropertyAtIndex, LIB), Handle, (Handle, Handle, Cuint, Ptr{Handle}), c.ref, array, Cuint(i - 1), C_NULL))
+  end
+  out
+end
+
+"A raw JSValueRef returned directly by a `Raw` function"
+struct Value
+  ref::Handle
 end
 
 "The script's value of a Julia value, as a JSValueRef"
@@ -265,8 +313,27 @@ value(c::Context, ::Nothing) = ccall((:JSValueMakeNull, LIB), Handle, (Handle,),
 value(c::Context, ::Missing) = ccall((:JSValueMakeUndefined, LIB), Handle, (Handle,), c.ref)
 value(c::Context, x::Bool) = ccall((:JSValueMakeBoolean, LIB), Handle, (Handle, Bool), c.ref, x)
 value(c::Context, x::Real) = ccall((:JSValueMakeNumber, LIB), Handle, (Handle, Cdouble), c.ref, Float64(x))
-value(c::Context, x::Union{AbstractString,Symbol,AbstractChar}) = with(s -> ccall((:JSValueMakeString, LIB), Handle, (Handle, Handle), c.ref, s), string(x))
+value(c::Context, x::Union{AbstractString,Symbol,AbstractChar}) = with(s -> ccall((:JSValueMakeString, LIB), Handle, (Handle, Handle), c.ref, s), x isa AbstractString ? x : string(x))
 value(c::Context, o::Object) = o.ref
+value(::Context, v::Value) = v.ref
+value(c::Context, xs::AbstractVector{<:Real}) = begin
+  n = length(xs)
+  exception = Ref{Handle}(C_NULL)
+  if n == 0
+    array = ccall((:JSObjectMakeArray, LIB), Handle, (Handle, Csize_t, Ptr{Handle}, Ptr{Handle}), c.ref, 0, C_NULL, exception)
+    check(c, exception)
+    array == C_NULL && throw(ScriptError("JavaScriptCore made no array", "", 0, ""))
+    return array
+  end
+  refs = Vector{Handle}(undef, n)
+  @inbounds for i in 1:n
+    refs[i] = ccall((:JSValueMakeNumber, LIB), Handle, (Handle, Cdouble), c.ref, Float64(xs[i]))
+  end
+  array = GC.@preserve refs ccall((:JSObjectMakeArray, LIB), Handle, (Handle, Csize_t, Ptr{Handle}, Ptr{Handle}), c.ref, Csize_t(n), pointer(refs), exception)
+  check(c, exception)
+  array == C_NULL && throw(ScriptError("JavaScriptCore made no array", "", 0, ""))
+  array
+end
 value(c::Context, xs::Union{AbstractVector,Tuple}) = begin
   # Once a script has run for longer than its limit, JavaScriptCore makes no array: it gives what stops the script.
   # That happens when a Julia function that the script calls uses up the time, as one that's compiled the first time can.
@@ -286,13 +353,31 @@ value(c::Context, d::Union{AbstractDict,NamedTuple}) = begin
   end
   object
 end
+
+"Zero-allocation view of the JSValueRef arguments passed to a `Raw` function"
+struct RawArgs <: AbstractVector{Handle}
+  ptr::Ptr{Handle}
+  len::Int
+end
+Base.size(a::RawArgs) = (a.len,)
+Base.length(a::RawArgs) = a.len
+@inline Base.getindex(a::RawArgs, i::Int) = unsafe_load(a.ptr, i)
+
 "A Julia function that a script calls with its values as they are: `f(c, args)`, where `args` holds a JSValueRef of each"
-struct Raw
-  f::Function
+struct Raw{F}
+  f::F
 end
 
+"A direct C callback (`@cfunction` with JSObjectCallAsFunctionCallback signature) that bypasses `called`"
+struct Native
+  ptr::Ptr{Cvoid}
+end
+
+value(c::Context, n::Native) =
+  ccall((:JSObjectMakeFunctionWithCallback, LIB), Handle, (Handle, Handle, Ptr{Cvoid}), c.ref, EMPTY_STR[], n.ptr)
+
 value(c::Context, f::Union{Function,Raw}) = begin
-  made = with(s -> ccall((:JSObjectMakeFunctionWithCallback, LIB), Handle, (Handle, Handle, Ptr{Cvoid}), c.ref, s, CALLED[]), "")
+  made = ccall((:JSObjectMakeFunctionWithCallback, LIB), Handle, (Handle, Handle, Ptr{Cvoid}), c.ref, EMPTY_STR[], CALLED[])
   # The function is kept for as long as the context is, since its Julia function is found by where it is
   protect(c, made)
   c.natives[made] = f
@@ -307,15 +392,43 @@ end
 
 # --- a script calls Julia -----------------------------------------------------------------
 
+@inline function lookup_context(ctx::Handle)::Context
+  gctx = ccall((:JSContextGetGlobalContext, LIB), Handle, (Handle,), ctx)
+  if gctx == LAST_CTX_REF[]
+    v = LAST_CTX[].value
+    v isa Context && return v
+  end
+  c = CONTEXTS[gctx].value::Context
+  LAST_CTX_REF[] = gctx
+  LAST_CTX[] = WeakRef(c)
+  c
+end
+
 # What JavaScriptCore calls when a script calls a function that `value(c, f)` made. Nothing that Julia throws may
 # pass through JavaScriptCore, so it's thrown in the script.
 called(ctx::Handle, fn::Handle, this::Handle, argc::Csize_t, argv::Ptr{Handle}, exception::Ptr{Handle})::Handle = begin
   c = nothing
   try
-    c = CONTEXTS[ccall((:JSContextGetGlobalContext, LIB), Handle, (Handle,), ctx)].value::Context
+    c = lookup_context(ctx)
     f = c.natives[fn]
-    f isa Raw && return value(c, f.f(c, unsafe_wrap(Array, argv, Int(argc))))
-    value(c, f((julia(c, unsafe_load(argv, i)) for i in 1:argc)...))
+    n = Int(argc)
+    if f isa Raw
+      return value(c, f.f(c, RawArgs(argv, n)))
+    end
+    r = if n == 0
+      f()
+    elseif n == 1
+      f(julia(c, unsafe_load(argv, 1)))
+    elseif n == 2
+      f(julia(c, unsafe_load(argv, 1)), julia(c, unsafe_load(argv, 2)))
+    elseif n == 3
+      f(julia(c, unsafe_load(argv, 1)), julia(c, unsafe_load(argv, 2)), julia(c, unsafe_load(argv, 3)))
+    elseif n == 4
+      f(julia(c, unsafe_load(argv, 1)), julia(c, unsafe_load(argv, 2)), julia(c, unsafe_load(argv, 3)), julia(c, unsafe_load(argv, 4)))
+    else
+      f(ntuple(i -> julia(c, unsafe_load(argv, i)), n)...)
+    end
+    value(c, r)
   catch e
     c === nothing && return C_NULL
     message = Ref(value(c, e isa ScriptError ? e.message : sprint(showerror, e)))
@@ -422,8 +535,15 @@ __init__() = begin
   # the script itself looks, each time round a loop, whether it has to stop. It has to be set before the first context
   # is made. A loop of 300 million steps took 0.37 s with it and 0.31 s without.
   get!(ENV, "JSC_usePollingTraps", "1")
+  thread = ccall(:pthread_self, Ptr{Cvoid}, ())
+  top = UInt(ccall(:pthread_get_stackaddr_np, Ptr{Cvoid}, (Ptr{Cvoid},), thread))
+  size = ccall(:pthread_get_stacksize_np, Csize_t, (Ptr{Cvoid},), thread)
+  MAIN_HIGH[] = top
+  MAIN_LOW[] = top - size
+  EMPTY_STR[] = ccall((:JSStringCreateWithUTF8CString, LIB), Handle, (Cstring,), "")
+  LENGTH_STR[] = ccall((:JSStringCreateWithUTF8CString, LIB), Handle, (Cstring,), "length")
   CALLED[] = @cfunction(called, Handle, (Handle, Handle, Handle, Csize_t, Ptr{Handle}, Ptr{Handle}))
   STOP[] = @cfunction(stop, Bool, (Handle, Ptr{Cvoid}))
 end
 
-export Context, Object, ScriptError, Raw, evaluate, call
+export Context, Object, ScriptError, Raw, Native, Value, evaluate, call

@@ -64,6 +64,9 @@ end
 # The OpenGL contexts that a page made, and the one that was current before a script first made one of them current
 const OURS = Set{Ptr{Cvoid}}()
 const BEFORE = Ref{Ptr{Cvoid}}(C_NULL)
+const ACTIVE = Ref{Ptr{Cvoid}}(C_NULL)
+const GL_LIB = Ref{Ptr{Cvoid}}(C_NULL)
+const GL_SYMS = Dict{Symbol,Ptr{Cvoid}}()
 # Each WebGL context by its number, which its script holds
 const SURFACES = Dict{Int,WeakRef}()
 const LAST = Ref(0)
@@ -71,20 +74,29 @@ const LAST = Ref(0)
 const GONE = Ptr{Cvoid}[]
 const GOING = Threads.SpinLock()
 
+glsym(name::Symbol) = get!(GL_SYMS, name) do
+  GL_LIB[] == C_NULL && (GL_LIB[] = Libc.Libdl.dlopen(GL))
+  Libc.Libdl.dlsym(GL_LIB[], name)
+end
+
 current() = ccall((:CGLGetCurrentContext, GL), Ptr{Cvoid}, ())
 setcurrent(c) = ccall((:CGLSetCurrentContext, GL), Int32, (Ptr{Cvoid},), c)
 
 "Make the OpenGL context of `s` the current one"
 use(s::Surface) = begin
+  ACTIVE[] == s.cgl && return nothing
   now = current()
-  now == s.cgl && return
-  now in OURS || (BEFORE[] = now)
-  setcurrent(s.cgl)
+  if now != s.cgl
+    now in OURS || (BEFORE[] = now)
+    setcurrent(s.cgl)
+  end
+  ACTIVE[] = s.cgl
   nothing
 end
 
 "Make current again the context that was current before a script's OpenGL context was, and destroy what's freed"
 giveback!() = begin
+  ACTIVE[] = C_NULL
   current() in OURS && (setcurrent(BEFORE[]); BEFORE[] = C_NULL)
   if !isempty(GONE)
     lock(GOING)
@@ -101,7 +113,7 @@ giveback!() = begin
 end
 
 "A new name of an OpenGL object, from `glGen...`"
-made(f::Symbol) = (n = Ref{UInt32}(0); ccall(Libc.Libdl.dlsym(Libc.Libdl.dlopen(GL), f), Cvoid, (Int32, Ref{UInt32}), 1, n); n[])
+made(f::Symbol) = (n = Ref{UInt32}(0); ccall(glsym(f), Cvoid, (Int32, Ref{UInt32}), 1, n); n[])
 
 "Bind a framebuffer, as OpenGL knows it, to `target`"
 bindfb(target, fb) = ccall((:glBindFramebuffer, GL), Cvoid, (UInt32, UInt32), target, fb)
@@ -275,6 +287,7 @@ present!(s::Surface) = begin
     s.drawn = false
   finally
     setcurrent(was)
+    ACTIVE[] = C_NULL
   end
   nothing
 end
@@ -401,11 +414,11 @@ end
 "The log of a shader or a program: `getiv` and `log` are OpenGL's functions for it"
 infolog(getiv, log, name) = begin
   n = Ref{Int32}(0)
-  ccall(Libc.Libdl.dlsym(Libc.Libdl.dlopen(GL), getiv), Cvoid, (UInt32, UInt32, Ref{Int32}), name, 0x8B84, n)   # INFO_LOG_LENGTH
+  ccall(glsym(getiv), Cvoid, (UInt32, UInt32, Ref{Int32}), name, 0x8B84, n)   # INFO_LOG_LENGTH
   n[] <= 1 && return ""
   buf = zeros(UInt8, n[])
   len = Ref{Int32}(0)
-  ccall(Libc.Libdl.dlsym(Libc.Libdl.dlopen(GL), log), Cvoid, (UInt32, Int32, Ref{Int32}, Ptr{UInt8}), name, n[], len, buf)
+  ccall(glsym(log), Cvoid, (UInt32, Int32, Ref{Int32}, Ptr{UInt8}), name, n[], len, buf)
   String(buf[1:len[]])
 end
 
@@ -569,7 +582,7 @@ natives(js::Context; node, picture, board) = begin
     elseif kind == "shader"
       ccall((:glDeleteShader, GL), Cvoid, (UInt32,), name)
     else
-      ccall(Libc.Libdl.dlsym(Libc.Libdl.dlopen(GL), DELETES[kind]), Cvoid, (Int32, Ref{UInt32}), 1, Ref(name))
+      ccall(glsym(DELETES[kind]), Cvoid, (Int32, Ref{UInt32}), 1, Ref(name))
     end
     # What was bound and is gone is the script's null, which is the drawing buffer and the vertex array that stands for its own
     if kind == "framebuffer"
@@ -641,7 +654,7 @@ natives(js::Context; node, picture, board) = begin
         x = arg(c, a, i)
         values[i-3] = T === Float32 ? Float32(x) : T === Int32 ? i32(x) : u32(x)
       end
-      ccall(Libc.Libdl.dlsym(Libc.Libdl.dlopen(GL), fn), Cvoid, (UInt32, Int32, Ptr{Cvoid}), u32(arg(c, a, 2)), i32(arg(c, a, 3)), values)
+      ccall(glsym(fn), Cvoid, (UInt32, Int32, Ptr{Cvoid}), u32(arg(c, a, 2)), i32(arg(c, a, 3)), values)
       s.drawn = true
       nothing
     end)
@@ -728,7 +741,7 @@ natives(js::Context; node, picture, board) = begin
     use(s)
     p = u32(arg(c, a, 3))
     v = Ref{Int32}(0)
-    ccall(Libc.Libdl.dlsym(Libc.Libdl.dlopen(GL), getiv), Cvoid, (UInt32, UInt32, Ref{Int32}), u32(arg(c, a, 2)), p, v)
+    ccall(glsym(getiv), Cvoid, (UInt32, UInt32, Ref{Int32}), u32(arg(c, a, 2)), p, v)
     # COMPILE_STATUS, LINK_STATUS, VALIDATE_STATUS and DELETE_STATUS are true or false, and the rest are numbers
     p in (0x8B81, 0x8B82, 0x8B83, 0x8B80) ? v[] != 0 : Float64(v[])
   end
@@ -741,7 +754,7 @@ natives(js::Context; node, picture, board) = begin
     s = surface(c, a)
     use(s)
     name = JS.text(c, a[3])
-    at = ccall(Libc.Libdl.dlsym(Libc.Libdl.dlopen(GL), fn), Int32, (UInt32, Cstring), u32(arg(c, a, 2)), name)
+    at = ccall(glsym(fn), Int32, (UInt32, Cstring), u32(arg(c, a, 2)), name)
     Float64(unsigned ? reinterpret(UInt32, at) : at)
   end
   raw("getAttribLocation", named(:glGetAttribLocation))
@@ -761,7 +774,7 @@ natives(js::Context; node, picture, board) = begin
     ccall((:glGetProgramiv, GL), Cvoid, (UInt32, UInt32, Ref{Int32}), program, count, n)
     i < n[] || return nothing
     buf, len, size, type = zeros(UInt8, 512), Ref{Int32}(0), Ref{Int32}(0), Ref{UInt32}(0)
-    ccall(Libc.Libdl.dlsym(Libc.Libdl.dlopen(GL), fn), Cvoid, (UInt32, UInt32, Int32, Ref{Int32}, Ref{Int32}, Ref{UInt32}, Ptr{UInt8}), program, i, 512, len, size, type, buf)
+    ccall(glsym(fn), Cvoid, (UInt32, UInt32, Int32, Ref{Int32}, Ref{Int32}, Ref{UInt32}, Ptr{UInt8}), program, i, 512, len, size, type, buf)
     Any[Float64(size[]), Float64(type[]), String(buf[1:len[]])]
   end
   raw("getActiveUniform", active(:glGetActiveUniform, 0x8B86))
@@ -1249,6 +1262,8 @@ function start(gl, key, canvas, attrs, two) {
   gl[TWO] = two
   gl[CANVAS] = canvas
   gl[ATTRS] = a
+  const flushDOM = global[Symbol.for('ladder.flush')]
+  if (flushDOM) flushDOM()
   gl[S] = native.make(canvas[ID], a.alpha, a.depth, a.stencil, a.antialias, a.premultipliedAlpha)
   gl[BOUND] = new Map()
   gl[BOUND].unit = C.TEXTURE0
@@ -1442,18 +1457,43 @@ const P = {
   beginTransformFeedback() {}, endTransformFeedback() {}, pauseTransformFeedback() {}, resumeTransformFeedback() {}, transformFeedbackVaryings() {},
   getTransformFeedbackVarying() { return null },
 }
-// The calls that only take numbers go straight to Julia
-for (const m of `blendColor blendEquation blendEquationSeparate blendFunc blendFuncSeparate blitFramebuffer clear clearColor clearDepth clearStencil colorMask
-    copyBufferSubData copyTexImage2D copyTexSubImage2D copyTexSubImage3D cullFace depthFunc depthMask depthRange disable disableVertexAttribArray drawArrays
-    drawArraysInstanced drawElements drawElementsInstanced drawRangeElements enable enableVertexAttribArray finish flush frontFace generateMipmap hint
-    lineWidth pixelStorei polygonOffset readBuffer renderbufferStorage renderbufferStorageMultisample sampleCoverage scissor stencilFunc
-    stencilFuncSeparate stencilMask stencilMaskSeparate stencilOp stencilOpSeparate texParameteri texParameterf texStorage2D texStorage3D vertexAttrib1f
-    vertexAttrib2f vertexAttrib3f vertexAttrib4f vertexAttribI4i vertexAttribI4ui vertexAttribDivisor vertexAttribPointer vertexAttribIPointer viewport
-    checkFramebufferStatus clearBufferfi`.trim().split(/\s+/))
-  P[m] = function (...a) { return native[m](this[S], ...a) }
+// The calls that only take numbers go straight to Julia (fixed-arity wrappers avoid rest-array allocations)
+for (const [m, arity] of [
+  ['finish', 0], ['flush', 0],
+  ['blendEquation', 1], ['checkFramebufferStatus', 1], ['clear', 1], ['clearDepth', 1], ['clearStencil', 1], ['cullFace', 1],
+  ['depthFunc', 1], ['depthMask', 1], ['disable', 1], ['disableVertexAttribArray', 1], ['enable', 1], ['enableVertexAttribArray', 1],
+  ['frontFace', 1], ['generateMipmap', 1], ['lineWidth', 1], ['readBuffer', 1], ['stencilMask', 1],
+  ['blendEquationSeparate', 2], ['blendFunc', 2], ['depthRange', 2], ['hint', 2], ['pixelStorei', 2], ['polygonOffset', 2],
+  ['sampleCoverage', 2], ['stencilMaskSeparate', 2], ['vertexAttrib1f', 2], ['vertexAttribDivisor', 2],
+  ['drawArrays', 3], ['stencilFunc', 3], ['stencilOp', 3], ['texParameteri', 3], ['texParameterf', 3], ['vertexAttrib2f', 3],
+  ['blendColor', 4], ['blendFuncSeparate', 4], ['clearBufferfi', 4], ['clearColor', 4], ['colorMask', 4],
+  ['drawArraysInstanced', 4], ['drawElements', 4], ['renderbufferStorage', 4], ['scissor', 4], ['stencilFuncSeparate', 4],
+  ['stencilOpSeparate', 4], ['vertexAttrib3f', 4], ['viewport', 4],
+  ['copyBufferSubData', 5], ['drawElementsInstanced', 5], ['renderbufferStorageMultisample', 5], ['texStorage2D', 5],
+  ['vertexAttrib4f', 5], ['vertexAttribI4i', 5], ['vertexAttribI4ui', 5], ['vertexAttribIPointer', 5],
+  ['drawRangeElements', 6], ['texStorage3D', 6], ['vertexAttribPointer', 6],
+  ['copyTexImage2D', 8], ['copyTexSubImage2D', 8], ['copyTexSubImage3D', 9], ['blitFramebuffer', 10],
+]) {
+  const fn = native[m]
+  P[m] = arity === 0 ? function () { return fn(this[S]) } :
+         arity === 1 ? function (a) { return fn(this[S], a) } :
+         arity === 2 ? function (a, b) { return fn(this[S], a, b) } :
+         arity === 3 ? function (a, b, c) { return fn(this[S], a, b, c) } :
+         arity === 4 ? function (a, b, c, d) { return fn(this[S], a, b, c, d) } :
+         arity === 5 ? function (a, b, c, d, e) { return fn(this[S], a, b, c, d, e) } :
+         arity === 6 ? function (a, b, c, d, e, f) { return fn(this[S], a, b, c, d, e, f) } :
+         arity === 8 ? function (a, b, c, d, e, f, g, h) { return fn(this[S], a, b, c, d, e, f, g, h) } :
+         arity === 9 ? function (a, b, c, d, e, f, g, h, i) { return fn(this[S], a, b, c, d, e, f, g, h, i) } :
+                       function (a, b, c, d, e, f, g, h, i, j) { return fn(this[S], a, b, c, d, e, f, g, h, i, j) }
+}
 // A uniform's location is an object, and a uniform with none is left alone
-for (const m of 'uniform1f uniform2f uniform3f uniform4f uniform1i uniform2i uniform3i uniform4i uniform1ui uniform2ui uniform3ui uniform4ui'.split(' '))
-  P[m] = function (at, ...a) { if (at) native[m](this[S], at[NAME], ...a) }
+for (const kind of ['f', 'i', 'ui']) {
+  const f1 = native[`uniform1${kind}`], f2 = native[`uniform2${kind}`], f3 = native[`uniform3${kind}`], f4 = native[`uniform4${kind}`]
+  P[`uniform1${kind}`] = function (at, a) { if (at) f1(this[S], at[NAME], a) }
+  P[`uniform2${kind}`] = function (at, a, b) { if (at) f2(this[S], at[NAME], a, b) }
+  P[`uniform3${kind}`] = function (at, a, b, c) { if (at) f3(this[S], at[NAME], a, b, c) }
+  P[`uniform4${kind}`] = function (at, a, b, c, d) { if (at) f4(this[S], at[NAME], a, b, c, d) }
+}
 for (const [m, Kind] of [['f', Float32Array], ['i', Int32Array], ['ui', Uint32Array]])
   for (const n of [1, 2, 3, 4])
     P[`uniform${n}${m}v`] = function (at, data, offset, length) { if (at) native[`uniform${n}${m}v`](this[S], at[NAME], typed(data, Kind, offset, length)) }
@@ -1483,6 +1523,8 @@ function element(gl, call, target, level, rest, from) {
   }
   const id = picture(from)
   if (id === undefined) throw new TypeError('A texture is made from pixels, an <img>, a <canvas>, a <video>, an ImageBitmap or ImageData')
+  const flushDOM = global[Symbol.for('ladder.flush')]
+  if (flushDOM) flushDOM()
   native[call](gl[S], target, level, ...rest, id)
 }
 

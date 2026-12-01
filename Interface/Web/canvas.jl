@@ -588,40 +588,65 @@ end
 "The part of the surface that's both on it and in the rectangle: its left, its top, its right and its bottom"
 onboard(b::Board, x, y, w, h) = (clamp(x, 0, b.wide), clamp(y, 0, b.high), clamp(x + w, 0, b.wide), clamp(y + h, 0, b.high))
 
-"""
-The pixels of a rectangle of the surface: four bytes for each, which are how
-red, how green, how blue and how solid it is. A pixel that's off the surface
-is four zeros.
-"""
-pixels(b::Board, x::Integer, y::Integer, w::Integer, h::Integer) = begin
-  out = zeros(UInt8, 4 * w * h)
+"Read the pixels of a rectangle of the surface into `out` (4*w*h bytes), zeroing pixels outside the surface"
+pixels!(out::AbstractVector{UInt8}, b::Board, x::Integer, y::Integer, w::Integer, h::Integer) = begin
+  length(out) >= 4 * w * h || error("There are too few bytes for a rectangle $w by $h")
+  fill!(out, 0x00)
   x0, y0, x1, y1 = onboard(b, x, y, w, h)
-  for row in y0:y1-1, col in x0:x1-1
-    i = 4 * (row * b.wide + col)
+  px = b.pixels
+  bw = b.wide
+  @inbounds for row in y0:y1-1, col in x0:x1-1
+    i = 4 * (row * bw + col)
     o = 4 * ((row - y) * w + (col - x))
-    a = b.pixels[i+4]
+    a = px[i+4]
     a == 0 && continue
-    # The surface keeps each colour made fainter by how solid the pixel is
-    for k in 1:3
-      out[o+k] = a == 0xff ? b.pixels[i+k] : UInt8(min(255, div(Int(b.pixels[i+k]) * 255 + a ÷ 2, a)))
+    if a == 0xff
+      out[o+1] = px[i+1]
+      out[o+2] = px[i+2]
+      out[o+3] = px[i+3]
+    else
+      half = a >>> 1
+      out[o+1] = UInt8(min(255, div(Int(px[i+1]) * 255 + half, a)))
+      out[o+2] = UInt8(min(255, div(Int(px[i+2]) * 255 + half, a)))
+      out[o+3] = UInt8(min(255, div(Int(px[i+3]) * 255 + half, a)))
     end
     out[o+4] = a
   end
   out
 end
 
+"""
+The pixels of a rectangle of the surface: four bytes for each, which are how
+red, how green, how blue and how solid it is. A pixel that's off the surface
+is four zeros.
+"""
+pixels(b::Board, x::Integer, y::Integer, w::Integer, h::Integer) =
+  pixels!(Vector{UInt8}(undef, 4 * w * h), b, x, y, w, h)
+
 "Put the pixels `data`, which `pixels` gives for a rectangle `w` by `h`, on the surface with their corner at `(x, y)`, in place of what's there"
 pixels!(b::Board, data::AbstractVector{UInt8}, x::Integer, y::Integer, w::Integer, h::Integer) = begin
   length(data) >= 4 * w * h || error("There are too few pixels for a rectangle $w by $h")
   x0, y0, x1, y1 = onboard(b, x, y, w, h)
-  for row in y0:y1-1, col in x0:x1-1
-    i = 4 * (row * b.wide + col)
+  px = b.pixels
+  bw = b.wide
+  @inbounds for row in y0:y1-1, col in x0:x1-1
+    i = 4 * (row * bw + col)
     o = 4 * ((row - y) * w + (col - x))
     a = data[o+4]
-    for k in 1:3
-      b.pixels[i+k] = a == 0xff ? data[o+k] : UInt8(div(Int(data[o+k]) * a + 127, 255))
+    if a == 0xff
+      px[i+1] = data[o+1]
+      px[i+2] = data[o+2]
+      px[i+3] = data[o+3]
+    elseif a == 0x00
+      px[i+1] = 0x00
+      px[i+2] = 0x00
+      px[i+3] = 0x00
+    else
+      px[i+1] = UInt8(div(Int(data[o+1]) * a + 127, 255))
+      px[i+2] = UInt8(div(Int(data[o+2]) * a + 127, 255))
+      px[i+3] = UInt8(div(Int(data[o+3]) * a + 127, 255))
     end
-    b.pixels[i+4] = a
+    px[i+4] = a
   end
   touch!(b)
 end
@@ -644,4 +669,136 @@ address(b::Board, kind::AbstractString="image/png", quality=0.92) = begin
   kind = lowercase(kind) in ("image/jpeg", "image/webp") ? lowercase(kind) : "image/png"
   bytes = encoded(b, kind, quality)
   isempty(bytes) ? "data:," : "data:$kind;base64," * base64encode(bytes)
+end
+
+# --- batched 2D command buffer replay -----------------------------------------------------
+
+const CMD_SAVE = 1
+const CMD_RESTORE = 2
+const CMD_TURN = 3
+const CMD_MATRIX = 4
+const CMD_CLEAR_RECT = 5
+const CMD_FILL_RECT = 6
+const CMD_STROKE_RECT = 7
+const CMD_BEGIN = 8
+const CMD_CLOSE = 9
+const CMD_MOVE = 10
+const CMD_LINE = 11
+const CMD_QUAD = 12
+const CMD_BEZIER = 13
+const CMD_ARC_TO = 14
+const CMD_RECT_PATH = 15
+const CMD_ARC = 16
+const CMD_ELLIPSE = 17
+const CMD_FILL = 18
+const CMD_STROKE = 19
+const CMD_CLIP = 20
+
+"Replay a batched Float64 command buffer from JS directly onto `b`"
+replay_commands!(b::Board, ptr::Ptr{Float64}, len::Int) = begin
+  i = 1
+  fill_paint = C_NULL
+  drawn = false
+  drop_paint() = (fill_paint == C_NULL || (Skia.sk_paint_delete(fill_paint); fill_paint = C_NULL))
+  try
+    @inbounds while i <= len
+      op = unsafe_trunc(Int, unsafe_load(ptr, i)); i += 1
+      if op == CMD_FILL_RECT
+        x = unsafe_load(ptr, i); y = unsafe_load(ptr, i + 1); w = unsafe_load(ptr, i + 2); h = unsafe_load(ptr, i + 3); i += 4
+        (isfinite(x) && isfinite(y) && isfinite(w) && isfinite(h) && w != 0 && h != 0) || continue
+        s = b.state
+        if s.fill isa UInt32 && ((s.shadow >> 24) == 0 || (s.blur <= 0 && s.dx == 0 && s.dy == 0))
+          if fill_paint == C_NULL
+            fill_paint = Skia.sk_paint_new()
+            Skia.sk_paint_set_antialias(fill_paint, true)
+            Skia.sk_paint_set_color(fill_paint, faint(s.fill::UInt32, s.alpha))
+            s.blend == 3 || Skia.sk_paint_set_blend_mode(fill_paint, Skia.sk_blend_mode_t(s.blend))
+          end
+          Skia.sk_canvas_draw_rect(b.canvas, box(x, y, w, h), fill_paint)
+          drawn = true
+        else
+          rect!(b, x, y, w, h; how=:fill)
+        end
+      elseif op == CMD_MOVE
+        x = unsafe_load(ptr, i); y = unsafe_load(ptr, i + 1); i += 2
+        if isfinite(x) && isfinite(y)
+          px, py = moved(b.state.m, x, y)
+          Skia.sk_path_move_to(b.shape.path, Float32(px), Float32(py))
+          b.shape.open = true
+        end
+      elseif op == CMD_LINE
+        x = unsafe_load(ptr, i); y = unsafe_load(ptr, i + 1); i += 2
+        if isfinite(x) && isfinite(y)
+          px, py = moved(b.state.m, x, y)
+          b.shape.open ? Skia.sk_path_line_to(b.shape.path, Float32(px), Float32(py)) : Skia.sk_path_move_to(b.shape.path, Float32(px), Float32(py))
+          b.shape.open = true
+        end
+      elseif op == CMD_QUAD
+        cx = unsafe_load(ptr, i); cy = unsafe_load(ptr, i + 1); x = unsafe_load(ptr, i + 2); y = unsafe_load(ptr, i + 3); i += 4
+        if isfinite(cx) && isfinite(cy) && isfinite(x) && isfinite(y)
+          m = b.state.m
+          pcx, pcy = moved(m, cx, cy)
+          px, py = moved(m, x, y)
+          b.shape.open || (Skia.sk_path_move_to(b.shape.path, Float32(pcx), Float32(pcy)); b.shape.open = true)
+          Skia.sk_path_quad_to(b.shape.path, Float32(pcx), Float32(pcy), Float32(px), Float32(py))
+        end
+      elseif op == CMD_BEZIER
+        ax = unsafe_load(ptr, i); ay = unsafe_load(ptr, i + 1); bx = unsafe_load(ptr, i + 2); by = unsafe_load(ptr, i + 3)
+        x = unsafe_load(ptr, i + 4); y = unsafe_load(ptr, i + 5); i += 6
+        if isfinite(ax) && isfinite(ay) && isfinite(bx) && isfinite(by) && isfinite(x) && isfinite(y)
+          m = b.state.m
+          pax, pay = moved(m, ax, ay)
+          pbx, pby = moved(m, bx, by)
+          px, py = moved(m, x, y)
+          b.shape.open || (Skia.sk_path_move_to(b.shape.path, Float32(pax), Float32(pay)); b.shape.open = true)
+          Skia.sk_path_cubic_to(b.shape.path, Float32(pax), Float32(pay), Float32(pbx), Float32(pby), Float32(px), Float32(py))
+        end
+      elseif op == CMD_CLOSE
+        b.shape.open && Skia.sk_path_close(b.shape.path)
+      elseif op == CMD_BEGIN
+        empty!(b.shape)
+      elseif op == CMD_STROKE_RECT
+        x = unsafe_load(ptr, i); y = unsafe_load(ptr, i + 1); w = unsafe_load(ptr, i + 2); h = unsafe_load(ptr, i + 3); i += 4
+        rect!(b, x, y, w, h; how=:stroke)
+      elseif op == CMD_CLEAR_RECT
+        x = unsafe_load(ptr, i); y = unsafe_load(ptr, i + 1); w = unsafe_load(ptr, i + 2); h = unsafe_load(ptr, i + 3); i += 4
+        rect!(b, x, y, w, h; how=:clear)
+      elseif op == CMD_SAVE
+        save!(b)
+      elseif op == CMD_RESTORE
+        drop_paint()
+        restore!(b)
+      elseif op == CMD_TURN
+        m = (unsafe_load(ptr, i), unsafe_load(ptr, i + 1), unsafe_load(ptr, i + 2), unsafe_load(ptr, i + 3), unsafe_load(ptr, i + 4), unsafe_load(ptr, i + 5)); i += 6
+        turn!(b, m)
+      elseif op == CMD_MATRIX
+        m = (unsafe_load(ptr, i), unsafe_load(ptr, i + 1), unsafe_load(ptr, i + 2), unsafe_load(ptr, i + 3), unsafe_load(ptr, i + 4), unsafe_load(ptr, i + 5)); i += 6
+        matrix!(b, m)
+      elseif op == CMD_RECT_PATH
+        a = (unsafe_load(ptr, i), unsafe_load(ptr, i + 1), unsafe_load(ptr, i + 2), unsafe_load(ptr, i + 3)); i += 4
+        add!(b.shape, b.state.m, "R", a)
+      elseif op == CMD_ARC_TO
+        a = (unsafe_load(ptr, i), unsafe_load(ptr, i + 1), unsafe_load(ptr, i + 2), unsafe_load(ptr, i + 3), unsafe_load(ptr, i + 4)); i += 5
+        add!(b.shape, b.state.m, "T", a)
+      elseif op == CMD_ARC
+        a = (unsafe_load(ptr, i), unsafe_load(ptr, i + 1), unsafe_load(ptr, i + 2), unsafe_load(ptr, i + 3), unsafe_load(ptr, i + 4), unsafe_load(ptr, i + 5)); i += 6
+        add!(b.shape, b.state.m, "A", a)
+      elseif op == CMD_ELLIPSE
+        a = (unsafe_load(ptr, i), unsafe_load(ptr, i + 1), unsafe_load(ptr, i + 2), unsafe_load(ptr, i + 3), unsafe_load(ptr, i + 4), unsafe_load(ptr, i + 5), unsafe_load(ptr, i + 6), unsafe_load(ptr, i + 7)); i += 8
+        add!(b.shape, b.state.m, "E", a)
+      elseif op == CMD_FILL
+        rule = unsafe_load(ptr, i) != 0 ? "evenodd" : "nonzero"; i += 1
+        paint!(b, :fill, b.shape; rule)
+      elseif op == CMD_STROKE
+        paint!(b, :stroke, b.shape)
+      elseif op == CMD_CLIP
+        rule = unsafe_load(ptr, i) != 0 ? "evenodd" : "nonzero"; i += 1
+        clip!(b, b.shape; rule)
+      end
+    end
+  finally
+    drop_paint()
+    drawn && touch!(b)
+  end
+  nothing
 end

@@ -65,8 +65,8 @@
   dark::Bool = false      # lay the page out for a screen in dark mode
 end
 
-# A page that moves is laid out again no sooner than this many seconds after the last time
-const FRAME = 1 / 30
+# A page that moves is laid out again no sooner than this many seconds after the last time (60 fps)
+const FRAME = 1 / 60
 
 "The page of `v`, laid out for its HTML, its width and its zoom as they are now"
 page!(v::View) = begin

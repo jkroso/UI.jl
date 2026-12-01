@@ -31,14 +31,78 @@ struct Converted
   imports::Vector{String}
 end
 
+# Zero-allocation byte comparisons for keyword checks in the hot lexer loop
+@inline function bytes_eq(s, from::Int, to::Int, w::String)
+  n = ncodeunits(w)
+  to - from + 1 == n || return false
+  @inbounds for k in 1:n
+    s[from + k - 1] == codeunit(w, k) || return false
+  end
+  true
+end
+
 # The names after which a / starts a pattern (a regular expression) and not a division
-const BEFORE_PATTERN = Set(["return", "typeof", "instanceof", "in", "of", "new", "delete", "void", "throw", "case", "do", "else", "yield", "await", "extends"])
+@inline function is_before_pattern(s, from::Int, to::Int)
+  n = to - from + 1
+  (n < 2 || n > 10) && return false
+  @inbounds c = s[from]
+  if n == 2
+    return (c == UInt8('i') && s[from+1] == UInt8('n')) ||
+           (c == UInt8('o') && s[from+1] == UInt8('f')) ||
+           (c == UInt8('d') && s[from+1] == UInt8('o'))
+  elseif n == 3
+    return c == UInt8('n') && bytes_eq(s, from, to, "new")
+  elseif n == 4
+    return (c == UInt8('v') && bytes_eq(s, from, to, "void")) ||
+           (c == UInt8('c') && bytes_eq(s, from, to, "case")) ||
+           (c == UInt8('e') && bytes_eq(s, from, to, "else"))
+  elseif n == 5
+    return (c == UInt8('t') && bytes_eq(s, from, to, "throw")) ||
+           (c == UInt8('y') && bytes_eq(s, from, to, "yield")) ||
+           (c == UInt8('a') && bytes_eq(s, from, to, "await"))
+  elseif n == 6
+    return (c == UInt8('r') && bytes_eq(s, from, to, "return")) ||
+           (c == UInt8('t') && bytes_eq(s, from, to, "typeof")) ||
+           (c == UInt8('d') && bytes_eq(s, from, to, "delete"))
+  elseif n == 7
+    return c == UInt8('e') && bytes_eq(s, from, to, "extends")
+  elseif n == 10
+    return c == UInt8('i') && bytes_eq(s, from, to, "instanceof")
+  end
+  false
+end
+
 # The names that start a statement: after a line break, the statement before has ended
-const STARTS = Set(["export", "import", "const", "let", "var", "function", "class", "if", "for", "while", "do", "return", "switch", "try", "throw", "async"])
+@inline function is_start_keyword(s, from::Int, to::Int)
+  n = to - from + 1
+  (n < 2 || n > 8) && return false
+  @inbounds c = s[from]
+  if n == 2
+    return (c == UInt8('i') && s[from+1] == UInt8('f')) || (c == UInt8('d') && s[from+1] == UInt8('o'))
+  elseif n == 3
+    return (c == UInt8('v') && bytes_eq(s, from, to, "var")) ||
+           (c == UInt8('l') && bytes_eq(s, from, to, "let")) ||
+           (c == UInt8('f') && bytes_eq(s, from, to, "for")) ||
+           (c == UInt8('t') && bytes_eq(s, from, to, "try"))
+  elseif n == 5
+    return (c == UInt8('c') && (bytes_eq(s, from, to, "const") || bytes_eq(s, from, to, "class"))) ||
+           (c == UInt8('w') && bytes_eq(s, from, to, "while")) ||
+           (c == UInt8('t') && bytes_eq(s, from, to, "throw")) ||
+           (c == UInt8('a') && bytes_eq(s, from, to, "async"))
+  elseif n == 6
+    return (c == UInt8('e') && bytes_eq(s, from, to, "export")) ||
+           (c == UInt8('i') && bytes_eq(s, from, to, "import")) ||
+           (c == UInt8('r') && bytes_eq(s, from, to, "return")) ||
+           (c == UInt8('s') && bytes_eq(s, from, to, "switch"))
+  elseif n == 8
+    return c == UInt8('f') && bytes_eq(s, from, to, "function")
+  end
+  false
+end
 
 "Where the reading of a module's code has got to"
 mutable struct Lexer
-  s::Vector{UInt8}
+  s::Base.CodeUnits{UInt8,String}
   i::Int                  # the next byte to read
   last::Symbol            # what the last token was: :none, :name, :keyword (one of BEFORE_PATTERN), :value, :close (a ) or a ]) or :open
   dot::Bool               # the last token was a `.`, so a name after it is a property
@@ -47,7 +111,7 @@ mutable struct Lexer
   depth::Int              # how many (, [ and { are open
   templates::Vector{Int}  # the depth at which each value of a template that's open was started, with \${
 end
-Lexer(s) = Lexer(s, 1, :none, false, false, false, 0, Int[])
+Lexer(s::Base.CodeUnits{UInt8,String}) = Lexer(s, 1, :none, false, false, false, 0, Int[])
 
 "A token: what kind it is, and its first and last byte"
 struct Token
@@ -62,8 +126,8 @@ isdigitbyte(c::UInt8) = UInt8('0') <= c <= UInt8('9')
 
 "The text of a token"
 word(l::Lexer, t::Token) = String(l.s[t.from:t.to])
-is(l::Lexer, t::Token, w::AbstractString) = t.kind == :name && t.to - t.from + 1 == ncodeunits(w) && all(k -> l.s[t.from+k-1] == codeunit(w, k), 1:ncodeunits(w))
-ispunct(t::Token, l::Lexer, c::Char) = t.kind == :punct && t.from == t.to && l.s[t.from] == UInt8(c)
+@inline is(l::Lexer, t::Token, w::String) = t.kind == :name && bytes_eq(l.s, t.from, t.to, w)
+@inline ispunct(t::Token, l::Lexer, c::Char) = t.kind == :punct && t.from == t.to && @inbounds l.s[t.from] == UInt8(c)
 
 "Skip the spaces, the line breaks and the comments from byte `i`. Gives the next byte to read."
 blank!(l::Lexer, i) = begin
@@ -152,7 +216,7 @@ next!(l::Lexer) = begin
     after = l.dot
     l.dot = false
     l.prop = after
-    l.last = !after && word(l, t) in BEFORE_PATTERN ? :keyword : :name
+    l.last = !after && is_before_pattern(s, i, j - 1) ? :keyword : :name
     return t
   elseif isdigitbyte(c) || (c == UInt8('.') && i < n && isdigitbyte(s[i+1]))
     j = i + 1
@@ -199,9 +263,11 @@ end
 
 "What `next!` would read, without reading it. `l.newline` then says whether a line break comes before it."
 peek(l::Lexer) = begin
-  i, last, dot, prop, depth, templates = l.i, l.last, l.dot, l.prop, l.depth, copy(l.templates)
+  i, last, dot, prop, depth = l.i, l.last, l.dot, l.prop, l.depth
+  templates = isempty(l.templates) ? nothing : copy(l.templates)
   t = next!(l)
-  l.i, l.last, l.dot, l.prop, l.depth, l.templates = i, last, dot, prop, depth, templates
+  l.i, l.last, l.dot, l.prop, l.depth = i, last, dot, prop, depth
+  templates === nothing ? empty!(l.templates) : (l.templates = templates)
   t
 end
 
@@ -216,12 +282,18 @@ key(l::Lexer, t::Token) = t.kind == :string ? repr(unquoted(l, t)) : word(l, t)
 "The name that a key is, as a string of JavaScript"
 quoted(name::AbstractString) = repr(String(name))
 
+const MODULE_CACHE = Dict{UInt64,Pair{String,Converted}}()
+
 """
 The module of JavaScript `code` as a function. `async` makes it an async
 function, which a module with an `await` outside any function needs.
 """
 script_of(code::AbstractString) = begin
-  src = Vector{UInt8}(codeunits(String(code)))
+  str = code isa String ? code : String(code)
+  h = hash(str)
+  cached = get(MODULE_CACHE, h, nothing)
+  cached !== nothing && cached.first == str && return cached.second
+  src = codeunits(str)
   l = Lexer(src)
   imports = String[]
   slot(spec) = (k = findfirst(==(spec), imports); k === nothing ? (push!(imports, spec); length(imports) - 1) : k - 1)
@@ -240,7 +312,7 @@ script_of(code::AbstractString) = begin
       return true
     elseif src[after] == UInt8('.')
       m = blank!(l, after + 1)
-      if m + 3 <= length(src) && String(src[m:m+3]) == "meta" && (m + 4 > length(src) || !ispart(src[m+4]))
+      if m + 3 <= length(src) && bytes_eq(src, m, m + 3, "meta") && (m + 4 > length(src) || !ispart(src[m+4]))
         push!(edits, (t.from, m + 3, "__lm_meta"))
         l.i, l.last, l.dot = m + 4, :name, false
         return true
@@ -317,8 +389,8 @@ script_of(code::AbstractString) = begin
       end
       l.depth == base && ispunct(t, l, ';') && break
       # Where a line break ends the statement
-      l.depth == base && l.newline && l.last in (:name, :value, :close) && (t.kind in (:string, :number, :template) || (t.kind == :name && !(word(l, t) in ("in", "instanceof", "of")))) && break
-      l.depth == base && l.newline && t.kind == :name && word(l, t) in STARTS && break
+      l.depth == base && l.newline && l.last in (:name, :value, :close) && (t.kind in (:string, :number, :template) || (t.kind == :name && !(is(l, t, "in") || is(l, t, "instanceof") || is(l, t, "of")))) && break
+      l.depth == base && l.newline && t.kind == :name && is_start_keyword(src, t.from, t.to) && break
       l.depth < base && break
       next!(l)
       t.kind == :name && is(l, t, "import") && dynamic!(t)
@@ -446,7 +518,10 @@ script_of(code::AbstractString) = begin
   for k in stars
     head *= " __lm_x.star(__lm_i($k));"
   end
-  Converted(head * String(take!(out)), imports)
+  result = Converted(head * String(take!(out)), imports)
+  length(MODULE_CACHE) >= 256 && empty!(MODULE_CACHE)
+  MODULE_CACHE[h] = str => result
+  result
 end
 
 """

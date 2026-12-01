@@ -48,12 +48,88 @@ struct Compound
   pseudos::Vector{Tuple{Symbol,Any}}
 end
 
+@inline function bloom_bit(kind::UInt8, s::AbstractString)
+  h = UInt64(0xcbf29ce484222325) ⊻ UInt64(kind)
+  h *= UInt64(0x100000001b3)
+  @inbounds for b in codeunits(s)
+    h = (h ⊻ UInt64(b)) * UInt64(0x100000001b3)
+  end
+  (UInt64(1) << (h & 63)) | (UInt64(1) << ((h >> 6) & 63))
+end
+
+const STATE_HOVER = UInt8(1)
+const STATE_ACTIVE = UInt8(2)
+const STATE_FOCUS = UInt8(4)
+const STATE_FOCUS_WITHIN = UInt8(8)
+
+function compound_bloom(p::Compound)
+  m = UInt64(0)
+  isempty(p.tag) || (m |= bloom_bit(0x01, p.tag))
+  isempty(p.id) || (m |= bloom_bit(0x02, p.id))
+  for c in p.classes
+    m |= bloom_bit(0x03, c)
+  end
+  for a in p.attrs
+    m |= bloom_bit(0x04, a[1])
+  end
+  m
+end
+
+function selector_anc_mask(parts::Vector{Compound}, links::Vector{Char})
+  m = UInt64(0)
+  for i in eachindex(links)
+    (links[i] == ' ' || links[i] == '>') || continue
+    m |= compound_bloom(parts[i + 1])
+  end
+  m
+end
+
+function selector_parent_mask(parts::Vector{Compound}, links::Vector{Char})
+  (!isempty(links) && links[1] == '>') ? compound_bloom(parts[2]) : UInt64(0)
+end
+
+function selector_state_mask(parts::Vector{Compound})
+  s = UInt8(0)
+  for (kind, _) in parts[1].pseudos
+    kind == :hover && (s |= STATE_HOVER)
+    kind == :active && (s |= STATE_ACTIVE)
+    (kind == :focus || kind == :focus_visible) && (s |= STATE_FOCUS)
+    kind == :focus_within && (s |= STATE_FOCUS_WITHIN)
+  end
+  s
+end
+
+"64-bit bloom filter mask of `e`'s tag, id, classes, and attribute names for fast ancestor rejection"
+function element_bloom(e::Element)
+  m = bloom_bit(0x01, e.tag)
+  if !isempty(e.attrs)
+    for (k, v) in e.attrs
+      m |= bloom_bit(0x04, k)
+      if k == "id" && !isempty(v)
+        m |= bloom_bit(0x02, v)
+      elseif k == "class" && !isempty(v)
+        each_token(v) do tok
+          m |= bloom_bit(0x03, tok)
+        end
+      end
+    end
+  end
+  m
+end
+
 struct Selector
   parts::Vector{Compound}   # from the element that the rule is for, back to the left
   links::Vector{Char}       # what's between each part and the next: ' ', '>', '+' or '~'
   weight::NTuple{3,Int}
   pseudo::Symbol            # the part of the element that the rule is for (:before, :after, :marker ...), or :none for the element
+  anc_mask::UInt64          # 64-bit bloom mask of required ancestor tags/ids/classes/attrs
+  parent_mask::UInt64       # 64-bit bloom mask of required immediate parent (when links[1] == '>')
+  state_mask::UInt8         # required interactive pseudo-class state on parts[1]
 end
+Selector(parts::Vector{Compound}, links::Vector{Char}, weight::NTuple{3,Int}, pseudo::Symbol) =
+  Selector(parts, links, weight, pseudo, selector_anc_mask(parts, links), selector_parent_mask(parts, links), selector_state_mask(parts))
+
+const NO_DECLS = Declaration[]
 
 struct Rule
   selector::Selector
@@ -62,6 +138,27 @@ struct Rule
   order::Int
   layer::Int                # which of the sheet's layers it's in, or 0 for none
   container::Vector{String} # what each @container round the rule asks of the box that the element is in
+  has_content::Bool         # true when any declaration sets `content` (fast skip for ::before/::after)
+  prop_decls::Vector{Declaration}  # non-`--*` declarations (shares `declarations` when there are no `--*` vars)
+  var_decls::Vector{Declaration}   # `--*` custom property declarations
+end
+Rule(selector::Selector, declarations::Vector{Declaration}, media::Vector{String}, order::Int, layer::Int, container::Vector{String}) = begin
+  has_c = false
+  has_v = false
+  for d in declarations
+    d.name == "content" && (has_c = true)
+    startswith(d.name, "--") && (has_v = true)
+  end
+  if !has_v
+    Rule(selector, declarations, media, order, layer, container, has_c, declarations, NO_DECLS)
+  else
+    props = Declaration[]
+    vars = Declaration[]
+    for d in declarations
+      startswith(d.name, "--") ? push!(vars, d) : push!(props, d)
+    end
+    Rule(selector, declarations, media, order, layer, container, has_c, props, vars)
+  end
 end
 
 "All that a page's CSS says"
@@ -76,9 +173,10 @@ mutable struct Stylesheet
   count::Int                                                          # how many rules have been read
   wide::Float64                                                       # how big the page's window is, or NaN: a sheet that's for no such window isn't fetched
   high::Float64
+  imports::Vector{Tuple{String,Any}}                                  # (resolved address, loaded value or nothing) for cache validation
 end
 Stylesheet(; load=address -> nothing, supports=(name, value) -> true) =
-  Stylesheet(Rule[], Dict{String,String}[], Dict{String,Vector{Tuple{Float64,Vector{Declaration}}}}(), Dict{String,String}(), String[], load, supports, 0, NaN, NaN)
+  Stylesheet(Rule[], Dict{String,String}[], Dict{String,Vector{Tuple{Float64,Vector{Declaration}}}}(), Dict{String,String}(), String[], load, supports, 0, NaN, NaN, Tuple{String,Any}[])
 
 "Where a piece of CSS is: what's round it"
 struct Scope
@@ -365,6 +463,7 @@ statement!(sheet::Stylesheet, before, at::Scope) = begin
     # A sheet for a printer, or for a window of another size, isn't asked for
     isnan(sheet.wide) || all(q -> media(q, sheet.wide, sheet.high), isempty(rest) ? at.media : [at.media; rest]) || return
     text = try sheet.load(address) catch; nothing end
+    push!(sheet.imports, (address, text))
     text === nothing && return
     read!(sheet, clean(text isa AbstractString ? text : String(copy(text))), Scope(isempty(rest) ? at.media : [at.media; rest], at.container, layer, "", address, at.depth + 1))
   end
@@ -376,8 +475,13 @@ end
 const NAME = r"^(?:[-_a-zA-Z0-9]|[^\x00-\x7f]|\\[0-9a-fA-F]{1,6}\s?|\\.)+"
 unescape(s) = replace(s, r"\\([0-9a-fA-F]{1,6})\s?" => (x -> string(Char(Base.parse(UInt32, strip(x[2:end]), base=16)))), r"\\(.)" => s"\1")
 const ATTR = r"^\[\s*(?:[-_a-zA-Z0-9*]*\|)?((?:[-_a-zA-Z0-9:]|\\.)+)\s*(?:([~|^$*]?=)\s*(?:\"([^\"]*)\"|'([^']*)'|([^\]\s]*))\s*(?:([iIsS])\s*)?)?\]"
-# These are true of no element of a page that's drawn: there's no mouse, no keyboard, and nothing has been visited
-const NEVER = Set(["hover", "active", "focus", "focus-visible", "focus-within", "visited", "target", "target-within", "indeterminate", "default",
+# Interactive pseudo-class state, bound via ScopedValues during live page layout
+const HOVERED = ScopedValue{Union{Element,Nothing}}(nothing)
+const ACTIVED = ScopedValue{Union{Element,Nothing}}(nothing)
+const FOCUSED = ScopedValue{Union{Element,Nothing}}(nothing)
+
+# These are true of no element of a page that's drawn: nothing has been visited
+const NEVER = Set(["visited", "target", "target-within", "indeterminate", "default",
                    "selection", "backdrop", "fullscreen", "modal", "popover-open", "picture-in-picture", "playing", "paused", "seeking",
                    "buffering", "stalled", "muted", "volume-locked", "current", "past", "future", "user-valid", "user-invalid", "valid", "invalid",
                    "in-range", "out-of-range", "autofill", "host", "host-context", "state", "local-link", "target-current", "blank",
@@ -386,7 +490,8 @@ const NEVER = Set(["hover", "active", "focus", "focus-visible", "focus-within", 
 const ELEMENTS = Dict("before" => :before, "after" => :after, "marker" => :marker, "placeholder" => :placeholder, "first-letter" => :first_letter,
                       "first-line" => :first_line)
 const PLAIN = Set(["first-child", "last-child", "only-child", "root", "empty", "first-of-type", "last-of-type", "only-of-type", "checked", "disabled",
-                   "enabled", "required", "optional", "read-only", "read-write", "placeholder-shown", "open"])
+                   "enabled", "required", "optional", "read-only", "read-write", "placeholder-shown", "open",
+                   "hover", "active", "focus", "focus-visible", "focus-within"])
 
 "`a` and `b` of an+b, as :nth-child writes them, or nothing"
 nth(s) = begin
@@ -550,9 +655,64 @@ before(e::Element) = begin
   i > 1 ? all[i-1] : nothing
 end
 
+@inline is_css_space(b::UInt8) = b == 0x20 || b == 0x09 || b == 0x0a || b == 0x0c || b == 0x0d
+
+"Zero-allocation check whether whitespace-separated `s` contains the exact token `tok`"
+function has_token(s::AbstractString, tok::AbstractString)
+  sb = codeunits(s)
+  tb = codeunits(tok)
+  sn = length(sb)
+  tn = length(tb)
+  (tn == 0 || tn > sn) && return false
+  i = 1
+  @inbounds while i <= sn
+    while i <= sn && is_css_space(sb[i])
+      i += 1
+    end
+    i > sn && return false
+    j = i
+    while j <= sn && !is_css_space(sb[j])
+      j += 1
+    end
+    if j - i == tn
+      same = true
+      for k in 1:tn
+        if sb[i + k - 1] != tb[k]
+          same = false
+          break
+        end
+      end
+      same && return true
+    end
+    i = j
+  end
+  false
+end
+
+"Call `f` with each whitespace-separated SubString token in `s` without allocating a Vector"
+@inline function each_token(f, s::String)
+  sb = codeunits(s)
+  sn = length(sb)
+  i = 1
+  @inbounds while i <= sn
+    while i <= sn && is_css_space(sb[i])
+      i += 1
+    end
+    i > sn && return nothing
+    j = i
+    while j <= sn && !is_css_space(sb[j])
+      j += 1
+    end
+    stop = sb[j - 1] < 0x80 ? j - 1 : prevind(s, j)
+    f(SubString(s, i, stop))
+    i = j
+  end
+  nothing
+end
+
 compare(how, has, wants, exact=true) = begin
   exact || ((has, wants) = (lowercase(has), lowercase(wants)))
-  how == "" ? true : how == "=" ? has == wants : how == "~=" ? wants in split(has) : how == "|=" ? has == wants || startswith(has, wants * "-") :
+  how == "" ? true : how == "=" ? has == wants : how == "~=" ? has_token(has, wants) : how == "|=" ? has == wants || startswith(has, wants * "-") :
   isempty(wants) ? false : how == "^=" ? startswith(has, wants) : how == "\$=" ? endswith(has, wants) : occursin(wants, has)
 end
 
@@ -581,13 +741,25 @@ holds(e::Element, link::Char, s::Selector) =
     link == '+' ? i < length(all) && matches(s, all[i+1]) : any(c -> matches(s, c), @view all[i+1:end])
   end
 
+"True when `anc` is `desc` or an ancestor of `desc`"
+@inline function has_descendant(anc::Element, desc::Union{Element,Nothing})
+  while desc !== nothing
+    desc === anc && return true
+    desc = desc.parent
+  end
+  false
+end
+
 "True when the part `c` of a selector is for the element `e`"
 matches(c::Compound, e::Element) = begin
   isempty(c.tag) || c.tag == e.tag || return false
   isempty(c.id) || attr(e, "id") == c.id || return false
   if !isempty(c.classes)
-    has = split(attr(e, "class"))
-    all(k -> k in has, c.classes) || return false
+    cls = attr(e, "class")
+    isempty(cls) && return false
+    for k in c.classes
+      has_token(cls, k) || return false
+    end
   end
   for (name, how, wants, exact) in c.attrs
     haskey(e.attrs, name) && compare(how, e.attrs[name], wants, exact) || return false
@@ -595,6 +767,14 @@ matches(c::Compound, e::Element) = begin
   for (kind, arg) in c.pseudos
     ok = if kind == :never
       false
+    elseif kind == :hover
+      has_descendant(e, HOVERED[])
+    elseif kind == :active
+      has_descendant(e, ACTIVED[])
+    elseif kind == :focus || kind == :focus_visible
+      e === FOCUSED[]
+    elseif kind == :focus_within
+      has_descendant(e, FOCUSED[])
     elseif kind == :link
       e.tag in ("a", "area") && haskey(e.attrs, "href")
     elseif kind == :root

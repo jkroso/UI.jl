@@ -19,14 +19,20 @@
 # finds the element again.
 
 const WINDOW = raw"""
-(function (native) {
+(function (native, initial) {
 'use strict'
 
-const ID = Symbol('id'), KIDS = Symbol('kids'), LISTENERS = Symbol('listeners'), HANDLERS = Symbol('handlers')
+const ID = Symbol('id'), LISTENERS = Symbol('listeners'), HANDLERS = Symbol('handlers')
 const STOP = Symbol('stop'), PATH = Symbol('path'), NOTE = Symbol('note')
+const TAG = Symbol('tag'), TAG_UPPER = Symbol('tagUpper'), ATTRS = Symbol('attrs'), DATA = Symbol('data')
+const PARENT = Symbol('parent'), FIRST = Symbol('first'), LAST = Symbol('last'), PREV = Symbol('prev'), NEXT = Symbol('next')
+const CONNECTED = Symbol('connected'), CONTENT = Symbol('content')
+const STYLE_MAP = Symbol('styleMap'), STYLE_RAW = Symbol('styleRaw'), STYLE_DIRTY = Symbol('styleDirty'), STYLE_LAYOUT = Symbol('styleLayout')
 const ROOT = native.root()
+const QUIRKS = native.quirks()
 const global = globalThis
 const wrappers = new Map()      // the object of each node that a script has met, by the node's number
+const idMap = new Map()         // connected element(s) by id attribute for O(1) getElementById
 const classes = Object.create(null)   // the class of the objects of each tag
 const observers = new Set()     // the MutationObservers that watch something
 // The elements that the page defines with customElements.define: each name's class and the attributes that it watches
@@ -34,6 +40,73 @@ const defined = new Map(), NAMES = new Map()
 const MADE = Symbol('made'), INSIDE = Symbol('inside'), SHADOW = Symbol('shadow')
 let upgrading = null            // the element that a defined class is being made for, while it's made
 let document = null
+let rootEl = null
+let nextId = 0                  // JS-created nodes get negative IDs (-1, -2, ...)
+
+// --- batched mutation buffer (JS -> Julia) ------------------------------------------------
+const OP_CREATE_EL = 1, OP_CREATE_TEXT = 2, OP_CREATE_COMMENT = 3, OP_CREATE_FRAG = 4
+const OP_INSERT = 5, OP_REMOVE = 6, OP_SET_ATTR = 7, OP_REMOVE_ATTR = 8
+const OP_SET_DATA = 9, OP_SET_TEXT = 10, OP_SET_CONTENT = 11
+
+let ops = new Int32Array(2048)
+let opLen = 0
+const strs = []
+const dirtyStyles = new Set()
+let domVersion = 0
+
+function ensureOps(need) {
+  if (opLen + need <= ops.length) return
+  let cap = ops.length
+  while (cap < opLen + need) cap *= 2
+  const next = new Int32Array(cap)
+  next.set(ops.subarray(0, opLen))
+  ops = next
+}
+function emit1(op, a) { ensureOps(2); ops[opLen++] = op; ops[opLen++] = a; domVersion++ }
+function emit2(op, a, b) { ensureOps(3); ops[opLen++] = op; ops[opLen++] = a; ops[opLen++] = b; domVersion++ }
+function emit3(op, a, b, c) { ensureOps(4); ops[opLen++] = op; ops[opLen++] = a; ops[opLen++] = b; ops[opLen++] = c; domVersion++ }
+function emit1s(op, a, s) { ensureOps(2); ops[opLen++] = op; ops[opLen++] = a; strs.push(s); domVersion++ }
+function emit1s2(op, a, s1, s2) { ensureOps(2); ops[opLen++] = op; ops[opLen++] = a; strs.push(s1, s2); domVersion++ }
+function emit1s2Quiet(op, a, s1, s2) { ensureOps(2); ops[opLen++] = op; ops[opLen++] = a; strs.push(s1, s2) }
+function emit2s(op, a, b, s) { ensureOps(3); ops[opLen++] = op; ops[opLen++] = a; ops[opLen++] = b; strs.push(s); domVersion++ }
+
+function syncStyle(el) {
+  if (!el[STYLE_DIRTY]) return
+  const layoutDirty = !!el[STYLE_LAYOUT]
+  el[STYLE_DIRTY] = false
+  el[STYLE_LAYOUT] = false
+  dirtyStyles.delete(el)
+  const found = el[STYLE_MAP]
+  let text = ''
+  if (found && found.size) {
+    const parts = []
+    for (const [k, v] of found) parts.push(`${k}: ${v[0]}${v[1] ? ' !important' : ''}`)
+    text = parts.join('; ') + ';'
+  }
+  el[STYLE_RAW] = text
+  if (text) {
+    el[ATTRS].set('style', text)
+    layoutDirty ? emit1s2(OP_SET_ATTR, el[ID], 'style', text) : emit1s2Quiet(OP_SET_ATTR, el[ID], 'style', text)
+  } else {
+    if (el[ATTRS].delete('style')) emit1s(OP_REMOVE_ATTR, el[ID], 'style')
+  }
+}
+
+const flushHooks = []
+function flush() {
+  if (dirtyStyles.size) {
+    for (const el of dirtyStyles) syncStyle(el)
+  }
+  if (opLen) {
+    const n = opLen
+    opLen = 0
+    native.flush(ops, n, strs)
+    strs.length = 0
+  }
+  for (let i = 0; i < flushHooks.length; i++) flushHooks[i]()
+}
+global[Symbol.for('ladder.flush')] = flush
+global[Symbol.for('ladder.onflush')] = fn => flushHooks.push(fn)
 
 const microtask = typeof global.queueMicrotask === 'function' ? global.queueMicrotask.bind(global) : f => { Promise.resolve().then(f) }
 
@@ -101,7 +174,21 @@ class MouseEvent extends UIEvent {
   getModifierState() { return false }
 }
 class PointerEvent extends MouseEvent {
-  constructor(type, init = {}) { super(type, init); this.pointerId = init.pointerId ?? 1; this.pointerType = init.pointerType ?? 'mouse'; this.isPrimary = init.isPrimary ?? true }
+  constructor(type, init = {}) {
+    super(type, init)
+    this.pointerId = init.pointerId ?? 1
+    this.width = Number(init.width ?? 1)
+    this.height = Number(init.height ?? 1)
+    this.pressure = Number(init.pressure ?? (this.buttons ? 0.5 : 0))
+    this.tangentialPressure = Number(init.tangentialPressure ?? 0)
+    this.tiltX = Number(init.tiltX ?? 0)
+    this.tiltY = Number(init.tiltY ?? 0)
+    this.twist = Number(init.twist ?? 0)
+    this.pointerType = String(init.pointerType ?? 'mouse')
+    this.isPrimary = init.isPrimary ?? true
+  }
+  getCoalescedEvents() { return [] }
+  getPredictedEvents() { return [] }
 }
 class WheelEvent extends MouseEvent {
   constructor(type, init = {}) { super(type, init); for (const k of ['deltaX', 'deltaY', 'deltaZ', 'deltaMode']) this[k] = Number(init[k] ?? 0) }
@@ -127,10 +214,21 @@ class InputEvent extends UIEvent {
 class ErrorEvent extends Event {
   constructor(type, init = {}) { super(type, init); this.message = init.message ?? ''; this.error = init.error ?? null; this.filename = init.filename ?? ''; this.lineno = init.lineno ?? 0; this.colno = init.colno ?? 0 }
 }
+class MessageEvent extends Event {
+  constructor(type, init = {}) {
+    super(type, init)
+    this.data = init.data ?? null
+    this.origin = String(init.origin ?? '')
+    this.lastEventId = String(init.lastEventId ?? '')
+    this.source = init.source ?? null
+    this.ports = init.ports ? [...init.ports] : []
+  }
+}
 
 // The names that a handler can have as a property (`el.onclick = f`) or in a tag (`<a onclick="...">`)
 const HANDLED = ['abort', 'blur', 'change', 'click', 'contextmenu', 'dblclick', 'error', 'focus', 'focusin', 'focusout', 'input', 'keydown', 'keypress',
   'keyup', 'load', 'mousedown', 'mouseenter', 'mouseleave', 'mousemove', 'mouseout', 'mouseover', 'mouseup', 'pointerdown', 'pointermove', 'pointerup',
+  'pointerover', 'pointerout', 'pointerenter', 'pointerleave', 'pointercancel', 'gotpointercapture', 'lostpointercapture',
   'readystatechange', 'reset', 'resize', 'scroll', 'select', 'submit', 'toggle', 'touchend', 'touchmove', 'touchstart', 'transitionend', 'animationend',
   'wheel', 'DOMContentLoaded', 'hashchange', 'popstate', 'unload', 'beforeunload', 'message', 'visibilitychange', 'pointerlockchange', 'pointerlockerror']
 
@@ -166,7 +264,7 @@ function handler(target, type) {
   const set = target[HANDLERS]
   if (set && type in set) return set[type]
   if (!(target instanceof Element)) return null
-  const code = native.attr(target[ID], 'on' + type.toLowerCase())
+  const code = target[ATTRS].get('on' + type.toLowerCase())
   if (code == null) return null
   let made = null
   try { made = new Function('event', code) } catch (e) { report(e) }
@@ -233,30 +331,256 @@ function dispatch(target, event) {
   return !event.defaultPrevented
 }
 
-// --- the object of a node -----------------------------------------------------------------
+// --- the object of a node (JS-owned DOM tree + batched flush to Julia) --------------------
 
-const hold = (parent, child) => { (parent[KIDS] || (parent[KIDS] = new Set())).add(child) }
+function addId(id, el) {
+  if (!id) return
+  const cur = idMap.get(id)
+  if (!cur) idMap.set(id, el)
+  else if (cur instanceof Set) cur.add(el)
+  else if (cur !== el) idMap.set(id, new Set([cur, el]))
+}
+function removeId(id, el) {
+  if (!id) return
+  const cur = idMap.get(id)
+  if (cur === el) idMap.delete(id)
+  else if (cur instanceof Set) {
+    cur.delete(el)
+    if (cur.size === 0) idMap.delete(id)
+    else if (cur.size === 1) idMap.set(id, cur.values().next().value)
+  }
+}
+function setConnected(n, conn) {
+  if (n[CONNECTED] === conn) return
+  n[CONNECTED] = conn
+  if (n.nodeType === 1) {
+    const id = n[ATTRS].get('id')
+    if (id) conn ? addId(id, n) : removeId(id, n)
+  }
+  for (let c = n[FIRST]; c; c = c[NEXT]) setConnected(c, conn)
+}
 
-function adopt(w, id) {
+function initNode(w, id, kind, tag, data) {
   w[ID] = id
+  w[PARENT] = null
+  w[FIRST] = null
+  w[LAST] = null
+  w[PREV] = null
+  w[NEXT] = null
+  w[CONNECTED] = false
+  if (kind === 1) {
+    w[TAG] = tag
+    w[TAG_UPPER] = tag.toUpperCase()
+    w[ATTRS] = new Map()
+  } else if (kind === 3 || kind === 8) {
+    w[DATA] = data
+  }
   wrappers.set(id, new WeakRef(w))
-  const p = native.parent(id)
-  if (p) hold(wrap(p), w)
-  else if (id === ROOT) hold(document, w)
   return w
+}
+
+function makeNode(kind, tag, data) {
+  const id = --nextId
+  const C = kind === 1 ? classes[tag] || HTMLElement : kind === 3 ? Text : kind === 8 ? Comment : DocumentFragment
+  const w = initNode(Object.create(C.prototype), id, kind, tag, data)
+  if (kind === 1) {
+    emit1s(OP_CREATE_EL, id, tag)
+    if (defined.has(tag)) upgrade(w)
+  } else if (kind === 3) {
+    emit1s(OP_CREATE_TEXT, id, data)
+  } else if (kind === 8) {
+    emit1s(OP_CREATE_COMMENT, id, data)
+  } else {
+    emit1(OP_CREATE_FRAG, id)
+  }
+  return w
+}
+
+function link(parent, child, before) {
+  child[PARENT] = parent
+  if (!before) {
+    const last = parent[LAST]
+    child[PREV] = last
+    child[NEXT] = null
+    if (last) last[NEXT] = child
+    else parent[FIRST] = child
+    parent[LAST] = child
+  } else {
+    const prev = before[PREV]
+    child[PREV] = prev
+    child[NEXT] = before
+    before[PREV] = child
+    if (prev) prev[NEXT] = child
+    else parent[FIRST] = child
+  }
+  if (parent[CONNECTED]) setConnected(child, true)
+}
+
+function unlink(child) {
+  const parent = child[PARENT]
+  if (!parent) return
+  const prev = child[PREV], next = child[NEXT]
+  if (prev) prev[NEXT] = next
+  else parent[FIRST] = next
+  if (next) next[PREV] = prev
+  else parent[LAST] = prev
+  child[PARENT] = null
+  child[PREV] = null
+  child[NEXT] = null
+  if (child[CONNECTED]) setConnected(child, false)
+}
+
+function clearChildrenJS(parent) {
+  for (let c = parent[FIRST]; c; ) {
+    const next = c[NEXT]
+    c[PARENT] = null
+    c[PREV] = null
+    c[NEXT] = null
+    if (c[CONNECTED]) setConnected(c, false)
+    c = next
+  }
+  parent[FIRST] = null
+  parent[LAST] = null
+}
+
+// Hydrate a `[nums, strs]` snapshot from Julia into JS node wrappers.
+// If `attachTo` is provided, top-level nodes (parentId === 0) are linked as children of `attachTo`.
+function hydrate(nums, strs, attachTo = null) {
+  let ni = 0, si = 0
+  let first = null
+  const pendingTemplates = []
+  const byId = new Map()
+  while (ni < nums.length) {
+    const id = nums[ni++], kind = nums[ni++], pid = nums[ni++]
+    let w
+    if (kind === 1) {
+      const nattrs = nums[ni++], cid = nums[ni++]
+      const tag = strs[si++]
+      const C = classes[tag] || HTMLElement
+      w = initNode(Object.create(C.prototype), id, 1, tag, '')
+      for (let k = 0; k < nattrs; k++) w[ATTRS].set(strs[si++], strs[si++])
+      if (cid) pendingTemplates.push([w, cid])
+    } else if (kind === 3) {
+      w = initNode(Object.create(Text.prototype), id, 3, '', strs[si++])
+    } else if (kind === 8) {
+      w = initNode(Object.create(Comment.prototype), id, 8, '', strs[si++])
+    } else {
+      w = initNode(Object.create(DocumentFragment.prototype), id, 11, '', '')
+    }
+    byId.set(id, w)
+    if (!first) first = w
+    if (pid) {
+      const p = byId.get(pid) || wrap(pid)
+      if (p) link(p, w, null)
+    } else if (attachTo) {
+      // Do not attach a <template>'s detached content fragment to `attachTo`
+      let isTemplateContent = false
+      for (let t = 0; t < pendingTemplates.length; t++) {
+        if (pendingTemplates[t][1] === id) { isTemplateContent = true; break }
+      }
+      if (!isTemplateContent) link(attachTo, w, null)
+    }
+  }
+  for (const [tpl, cid] of pendingTemplates) tpl[CONTENT] = byId.get(cid) || wrap(cid)
+  if (defined.size) {
+    for (const w of byId.values()) if (w.nodeType === 1 && defined.has(w[TAG])) upgrade(w)
+  }
+  return first
 }
 
 function wrap(id) {
   if (!id) return null
   const ref = wrappers.get(id)
-  let w = ref && ref.deref()
-  if (w) return w
-  const kind = native.kind(id)
-  const tag = kind === 1 ? native.tag(id) : ''
-  const C = kind === 1 ? classes[tag] || HTMLElement : kind === 3 ? Text : kind === 8 ? Comment : DocumentFragment
-  w = adopt(Object.create(C.prototype), id)
-  if (defined.has(tag)) upgrade(w)
-  return w
+  return ref ? ref.deref() ?? null : null
+}
+
+function collectText(n) {
+  let out = ''
+  for (let c = n[FIRST]; c; c = c[NEXT]) {
+    if (c.nodeType === 3) out += c[DATA]
+    else if (c.nodeType === 1 || c.nodeType === 11) out += collectText(c)
+  }
+  return out
+}
+
+function cloneNodeJS(n, deep) {
+  let copy
+  if (n.nodeType === 3) {
+    copy = makeNode(3, '', n[DATA])
+  } else if (n.nodeType === 8) {
+    copy = makeNode(8, '', n[DATA])
+  } else if (n.nodeType === 11) {
+    copy = makeNode(11, '', '')
+  } else {
+    copy = makeNode(1, n[TAG], '')
+    syncStyle(n)
+    for (const [k, v] of n[ATTRS]) {
+      copy[ATTRS].set(k, v)
+      emit1s2(OP_SET_ATTR, copy[ID], k, v)
+    }
+    if (deep && n[CONTENT]) {
+      const fc = cloneNodeJS(n[CONTENT], true)
+      copy[CONTENT] = fc
+      emit2(OP_SET_CONTENT, copy[ID], fc[ID])
+    }
+  }
+  if (deep) {
+    for (let c = n[FIRST]; c; c = c[NEXT]) {
+      const k = cloneNodeJS(c, true)
+      link(copy, k, null)
+      emit3(OP_INSERT, copy[ID], k[ID], 0)
+    }
+  }
+  return copy
+}
+
+function treeOrder(a, b) {
+  const ta = [], tb = []
+  let ra = a, rb = b
+  while (ra[PARENT] && ra[PARENT] !== document) {
+    let idx = 0
+    for (let p = ra[PREV]; p; p = p[PREV]) idx++
+    ta.push(idx)
+    ra = ra[PARENT]
+  }
+  while (rb[PARENT] && rb[PARENT] !== document) {
+    let idx = 0
+    for (let p = rb[PREV]; p; p = p[PREV]) idx++
+    tb.push(idx)
+    rb = rb[PARENT]
+  }
+  if (ra !== rb) return 0
+  let i = ta.length - 1, j = tb.length - 1
+  while (i >= 0 && j >= 0) {
+    if (ta[i] !== tb[j]) return ta[i] < tb[j] ? -1 : 1
+    i--; j--
+  }
+  return ta.length - tb.length
+}
+
+function collectByTag(root, tag, self, out) {
+  if (self && root.nodeType === 1 && (tag === '*' || root[TAG] === tag)) out.push(root)
+  for (let c = root[FIRST]; c; c = c[NEXT]) {
+    if (c.nodeType !== 1) continue
+    if (tag === '*' || c[TAG] === tag) out.push(c)
+    if (c[FIRST]) collectByTag(c, tag, false, out)
+  }
+  return out
+}
+
+function collectByClass(root, words, out) {
+  for (let c = root[FIRST]; c; c = c[NEXT]) {
+    if (c.nodeType !== 1) continue
+    const cls = c[ATTRS].get('class')
+    if (cls) {
+      const tokens = cls.split(/\s+/)
+      let ok = true
+      for (let i = 0; i < words.length; i++) if (!tokens.includes(words[i])) { ok = false; break }
+      if (ok) out.push(c)
+    }
+    if (c[FIRST]) collectByClass(c, words, out)
+  }
+  return out
 }
 
 class NodeList extends Array {
@@ -265,7 +589,11 @@ class NodeList extends Array {
   namedItem(name) { return this.find(e => e.id === name || (e.getAttribute && e.getAttribute('name') === name)) ?? null }
 }
 const HTMLCollection = NodeList
-const list = ids => NodeList.from(ids, wrap)
+const list = ids => {
+  const out = new NodeList()
+  for (let i = 0; i < ids.length; i++) { const w = wrap(ids[i]); if (w) out.push(w) }
+  return out
+}
 const scope = n => n instanceof Document ? 0 : n[ID]
 const node = x => x instanceof Node ? x : document.createTextNode(String(x))
 
@@ -277,31 +605,31 @@ function record(target, type, details) {
 function place(parent, child, before) {
   if (!(child instanceof Node)) throw new TypeError('The node to add is not a Node')
   if (parent instanceof Document || child instanceof Document || (parent.nodeType !== 1 && parent.nodeType !== 11)) throw wrong('HierarchyRequestError', 'The operation would yield an incorrect node tree.')
-  if (before && before.parentNode !== parent) throw wrong('NotFoundError', 'The object can not be found here.')
+  if (before && before[PARENT] !== parent) throw wrong('NotFoundError', 'The object can not be found here.')
   if (child instanceof DocumentFragment) {
-    for (const k of child.childNodes) place(parent, k, before)
+    while (child[FIRST]) place(parent, child[FIRST], before)
     return child
   }
   if (child.contains(parent)) throw wrong('HierarchyRequestError', 'The operation would yield an incorrect node tree.')
-  if (before === child) before = child.nextSibling
-  const old = child.parentNode
+  if (before === child) before = child[NEXT]
+  const old = child[PARENT]
   if (old) unplace(child)
-  native.insert(parent[ID], child[ID], before ? before[ID] : 0)
-  hold(parent, child)
-  if (observers.size) record(parent, 'childList', {addedNodes: [child], previousSibling: child.previousSibling, nextSibling: child.nextSibling})
-  if (defined.size && child.nodeType === 1 && native.connected(child[ID])) arrived(child)
+  link(parent, child, before)
+  emit3(OP_INSERT, parent[ID], child[ID], before ? before[ID] : 0)
+  if (observers.size) record(parent, 'childList', {addedNodes: [child], previousSibling: child[PREV], nextSibling: child[NEXT]})
+  if (defined.size && child.nodeType === 1 && child[CONNECTED]) arrived(child)
   // A <script> that a script adds to the page runs
-  if (child instanceof HTMLScriptElement && native.connected(child[ID])) native.run(child[ID])
+  if (child instanceof HTMLScriptElement && child[CONNECTED]) { flush(); native.run(child[ID]) }
   return child
 }
 
 function unplace(child) {
-  const parent = child.parentNode
+  const parent = child[PARENT]
   if (!parent || parent === document) return child
-  if (observers.size) record(parent, 'childList', {removedNodes: [child], previousSibling: child.previousSibling, nextSibling: child.nextSibling})
-  const was = defined.size && child.nodeType === 1 && native.connected(child[ID])
-  native.remove(child[ID])
-  if (parent[KIDS]) parent[KIDS].delete(child)
+  if (observers.size) record(parent, 'childList', {removedNodes: [child], previousSibling: child[PREV], nextSibling: child[NEXT]})
+  const was = defined.size && child.nodeType === 1 && child[CONNECTED]
+  unlink(child)
+  emit1(OP_REMOVE, child[ID])
   if (was) left(child)
   return child
 }
@@ -309,12 +637,11 @@ function unplace(child) {
 // Put new things in `parent` in place of all that's in it, as `change` does
 function refill(parent, change) {
   const removed = observers.size ? [...parent.childNodes] : null
-  const gone = defined.size && native.connected(parent[ID]) ? sorts(parent) : null
+  const gone = defined.size && parent[CONNECTED] ? sorts(parent) : null
   change()
-  if (parent[KIDS]) parent[KIDS].clear()
   if (removed) record(parent, 'childList', {removedNodes: removed, addedNodes: [...parent.childNodes]})
   if (gone) {
-    for (const e of gone) if (!e.isConnected) disconnect(e)
+    for (const e of gone) if (!e[CONNECTED]) disconnect(e)
     arrived(parent, false)
   }
 }
@@ -323,38 +650,55 @@ class Node extends EventTarget {
   get nodeName() { return '' }
   get nodeValue() { return null }
   set nodeValue(v) {}
-  get parentNode() { const p = native.parent(this[ID]); return p ? wrap(p) : this[ID] === ROOT ? document : null }
-  get parentElement() { return wrap(native.parent(this[ID])) }
-  get childNodes() { return list(native.children(this[ID])) }
-  get firstChild() { return wrap(native.child(this[ID], 0)) }
-  get lastChild() { return wrap(native.child(this[ID], -1)) }
-  get nextSibling() { return wrap(native.sibling(this[ID], 1)) }
-  get previousSibling() { return wrap(native.sibling(this[ID], -1)) }
-  get textContent() { return native.text(this[ID]) }
-  set textContent(v) { refill(this, () => native.setText(this[ID], v == null ? '' : String(v))) }
+  get parentNode() { return this[PARENT] }
+  get parentElement() { const p = this[PARENT]; return p && p.nodeType === 1 ? p : null }
+  get childNodes() {
+    const out = new NodeList()
+    for (let c = this[FIRST]; c; c = c[NEXT]) out.push(c)
+    return out
+  }
+  get firstChild() { return this[FIRST] }
+  get lastChild() { return this[LAST] }
+  get nextSibling() { return this[NEXT] }
+  get previousSibling() { return this[PREV] }
+  get textContent() { return collectText(this) }
+  set textContent(v) {
+    const s = v == null ? '' : String(v)
+    refill(this, () => {
+      clearChildrenJS(this)
+      if (s.length) {
+        const tid = --nextId
+        const t = initNode(Object.create(Text.prototype), tid, 3, '', s)
+        link(this, t, null)
+        emit2s(OP_SET_TEXT, this[ID], tid, s)
+      } else {
+        emit2(OP_SET_TEXT, this[ID], 0)
+      }
+    })
+  }
   get ownerDocument() { return document }
-  get isConnected() { return native.connected(this[ID]) }
+  get isConnected() { return this[CONNECTED] }
   get baseURI() { return native.resolve('') }
-  hasChildNodes() { return native.child(this[ID], 0) !== 0 }
+  hasChildNodes() { return this[FIRST] !== null }
   appendChild(child) { return place(this, child, null) }
   insertBefore(child, before) { return place(this, child, before ?? null) }
   removeChild(child) {
-    if (!(child instanceof Node) || child.parentNode !== this) throw wrong('NotFoundError', 'The object can not be found here.')
+    if (!(child instanceof Node) || child[PARENT] !== this) throw wrong('NotFoundError', 'The object can not be found here.')
     return unplace(child)
   }
   replaceChild(child, old) {
-    if (!(old instanceof Node) || old.parentNode !== this) throw wrong('NotFoundError', 'The object can not be found here.')
+    if (!(old instanceof Node) || old[PARENT] !== this) throw wrong('NotFoundError', 'The object can not be found here.')
     if (child === old) return old
     place(this, child, old)
     unplace(old)
     return old
   }
-  cloneNode(deep = false) { return wrap(native.clone(this[ID], !!deep)) }
+  cloneNode(deep = false) { return cloneNodeJS(this, !!deep) }
   contains(other) {
-    for (let n = other; n instanceof Node; n = n.parentNode) if (n === this) return true
+    for (let n = other; n instanceof Node; n = n[PARENT]) if (n === this) return true
     return false
   }
-  getRootNode() { let n = this; while (n.parentNode) n = n.parentNode; return n }
+  getRootNode() { let n = this; while (n[PARENT]) n = n[PARENT]; return n }
   isSameNode(other) { return other === this }
   isEqualNode(other) {
     if (other === this) return true
@@ -365,7 +709,7 @@ class Node extends EventTarget {
     if (other === this) return 0
     if (this.contains(other)) return 20
     if (other.contains(this)) return 10
-    const order = other instanceof Document || this instanceof Document ? 0 : native.order(this[ID], other[ID])
+    const order = other instanceof Document || this instanceof Document ? 0 : treeOrder(this, other)
     return order === 0 ? 35 : order < 0 ? 4 : 2
   }
   normalize() {}
@@ -381,85 +725,129 @@ Object.assign(Node.prototype, KINDS)
 // What an element, a document and a fragment share: the elements in them
 function parental(proto) {
   Object.defineProperties(proto, Object.getOwnPropertyDescriptors({
-    get children() { return NodeList.from(this.childNodes.filter(n => n.nodeType === 1)) },
-    get childElementCount() { return this.children.length },
-    get firstElementChild() { return this.children[0] ?? null },
-    get lastElementChild() { return this.children.at(-1) ?? null },
-    querySelector(selector) { return wrap(native.query(scope(this), String(selector), false)[0]) },
-    querySelectorAll(selector) { return list(native.query(scope(this), String(selector), true)) },
+    get children() {
+      const out = new NodeList()
+      for (let c = this[FIRST]; c; c = c[NEXT]) if (c.nodeType === 1) out.push(c)
+      return out
+    },
+    get childElementCount() {
+      let n = 0
+      for (let c = this[FIRST]; c; c = c[NEXT]) if (c.nodeType === 1) n++
+      return n
+    },
+    get firstElementChild() {
+      for (let c = this[FIRST]; c; c = c[NEXT]) if (c.nodeType === 1) return c
+      return null
+    },
+    get lastElementChild() {
+      for (let c = this[LAST]; c; c = c[PREV]) if (c.nodeType === 1) return c
+      return null
+    },
+    querySelector(selector) { flush(); return wrap(native.query(scope(this), String(selector), false)[0]) },
+    querySelectorAll(selector) { flush(); return list(native.query(scope(this), String(selector), true)) },
     append(...nodes) { for (const n of nodes) this.appendChild(node(n)) },
-    prepend(...nodes) { const first = this.firstChild; for (const n of nodes) this.insertBefore(node(n), first) },
-    replaceChildren(...nodes) { for (const n of this.childNodes) unplace(n); this.append(...nodes) },
+    prepend(...nodes) { const first = this[FIRST]; for (const n of nodes) this.insertBefore(node(n), first) },
+    replaceChildren(...nodes) { while (this[FIRST]) unplace(this[FIRST]); this.append(...nodes) },
   }))
 }
 
 // What an element and a run of text share: the nodes beside them
 function sibling(proto) {
   Object.defineProperties(proto, Object.getOwnPropertyDescriptors({
-    get nextElementSibling() { let n = this.nextSibling; while (n && n.nodeType !== 1) n = n.nextSibling; return n },
-    get previousElementSibling() { let n = this.previousSibling; while (n && n.nodeType !== 1) n = n.previousSibling; return n },
-    before(...nodes) { const p = this.parentNode; if (p) for (const n of nodes) p.insertBefore(node(n), this) },
-    after(...nodes) { const p = this.parentNode; if (!p) return; const next = this.nextSibling; for (const n of nodes) p.insertBefore(node(n), next) },
-    replaceWith(...nodes) { const p = this.parentNode; if (!p) return; const next = this.nextSibling; unplace(this); for (const n of nodes) p.insertBefore(node(n), next) },
+    get nextElementSibling() { let n = this[NEXT]; while (n && n.nodeType !== 1) n = n[NEXT]; return n },
+    get previousElementSibling() { let n = this[PREV]; while (n && n.nodeType !== 1) n = n[PREV]; return n },
+    before(...nodes) { const p = this[PARENT]; if (p) for (const n of nodes) p.insertBefore(node(n), this) },
+    after(...nodes) { const p = this[PARENT]; if (!p) return; const next = this[NEXT]; for (const n of nodes) p.insertBefore(node(n), next) },
+    replaceWith(...nodes) { const p = this[PARENT]; if (!p) return; const next = this[NEXT]; unplace(this); for (const n of nodes) p.insertBefore(node(n), next) },
     remove() { unplace(this) },
   }))
 }
 
 class CharacterData extends Node {
-  get data() { return native.data(this[ID]) }
+  get data() { return this[DATA] }
   set data(v) {
-    const old = observers.size ? this.data : null
-    native.setData(this[ID], v == null ? '' : String(v))
+    const old = observers.size ? this[DATA] : null
+    const s = v == null ? '' : String(v)
+    this[DATA] = s
+    emit1s(OP_SET_DATA, this[ID], s)
     if (observers.size) record(this, 'characterData', {oldValue: old})
   }
-  get nodeValue() { return this.data }
+  get nodeValue() { return this[DATA] }
   set nodeValue(v) { this.data = v }
-  get textContent() { return this.data }
+  get textContent() { return this[DATA] }
   set textContent(v) { this.data = v }
-  get length() { return this.data.length }
+  get length() { return this[DATA].length }
   appendData(s) { this.data += String(s) }
-  substringData(from, count) { return this.data.substr(from, count) }
-  deleteData(from, count) { const d = this.data; this.data = d.slice(0, from) + d.slice(from + count) }
-  insertData(at, s) { const d = this.data; this.data = d.slice(0, at) + String(s) + d.slice(at) }
-  replaceData(from, count, s) { const d = this.data; this.data = d.slice(0, from) + String(s) + d.slice(from + count) }
+  substringData(from, count) { return this[DATA].substr(from, count) }
+  deleteData(from, count) { const d = this[DATA]; this.data = d.slice(0, from) + d.slice(from + count) }
+  insertData(at, s) { const d = this[DATA]; this.data = d.slice(0, at) + String(s) + d.slice(at) }
+  replaceData(from, count, s) { const d = this[DATA]; this.data = d.slice(0, from) + String(s) + d.slice(from + count) }
 }
 sibling(CharacterData.prototype)
 
 class Text extends CharacterData {
-  constructor(data = '') { super(); adopt(this, native.createText(String(data))) }
+  constructor(data = '') {
+    super()
+    const s = String(data)
+    initNode(this, --nextId, 3, '', s)
+    emit1s(OP_CREATE_TEXT, this[ID], s)
+  }
   get nodeType() { return 3 }
   get nodeName() { return '#text' }
-  get wholeText() { return this.data }
+  get wholeText() { return this[DATA] }
   splitText(at) {
-    const d = this.data, rest = document.createTextNode(d.slice(at))
+    const d = this[DATA], rest = document.createTextNode(d.slice(at))
     this.data = d.slice(0, at)
-    if (this.parentNode) this.parentNode.insertBefore(rest, this.nextSibling)
+    if (this[PARENT]) this[PARENT].insertBefore(rest, this[NEXT])
     return rest
   }
 }
 
 class Comment extends CharacterData {
-  constructor(data = '') { super(); adopt(this, native.createComment(String(data))) }
+  constructor(data = '') {
+    super()
+    const s = String(data)
+    initNode(this, --nextId, 8, '', s)
+    emit1s(OP_CREATE_COMMENT, this[ID], s)
+  }
   get nodeType() { return 8 }
   get nodeName() { return '#comment' }
 }
 
 class DocumentFragment extends Node {
-  constructor() { super(); adopt(this, native.createFragment()) }
+  constructor() {
+    super()
+    initNode(this, --nextId, 11, '', '')
+    emit1(OP_CREATE_FRAG, this[ID])
+  }
   get nodeType() { return 11 }
   get nodeName() { return '#document-fragment' }
   getElementById(id) { return this.querySelector('#' + CSS.escape(id)) }
 }
 parental(DocumentFragment.prototype)
 
+class ShadowRoot extends DocumentFragment {}
+
 // --- what an element's tag says -----------------------------------------------------------
 
 // The words of an attribute, like the classes of `class="a b"`
 class DOMTokenList {
-  #element; #name
+  #element; #name; #raw = null; #list = []
   constructor(element, name) { this.#element = element; this.#name = name }
-  #words() { return (this.#element.getAttribute(this.#name) || '').split(/\s+/).filter(Boolean) }
-  #write(words) { this.#element.setAttribute(this.#name, words.join(' ')) }
+  #words() {
+    const cur = this.#element.getAttribute(this.#name) || ''
+    if (cur !== this.#raw) {
+      this.#raw = cur
+      this.#list = cur ? cur.split(/\s+/).filter(Boolean) : []
+    }
+    return this.#list
+  }
+  #write(words) {
+    this.#list = words
+    const text = words.join(' ')
+    this.#raw = text
+    this.#element.setAttribute(this.#name, text)
+  }
   get value() { return this.#element.getAttribute(this.#name) || '' }
   set value(v) { this.#element.setAttribute(this.#name, String(v)) }
   get length() { return this.#words().length }
@@ -468,8 +856,14 @@ class DOMTokenList {
   add(...words) { const all = this.#words(); for (const w of words) if (!all.includes(String(w))) all.push(String(w)); this.#write(all) }
   remove(...words) { const drop = words.map(String); this.#write(this.#words().filter(w => !drop.includes(w))) }
   toggle(word, force) {
-    const has = this.contains(word), want = force === undefined ? !has : !!force
-    if (want !== has) want ? this.add(word) : this.remove(word)
+    word = String(word)
+    const all = this.#words(), idx = all.indexOf(word), has = idx >= 0
+    const want = force === undefined ? !has : !!force
+    if (want !== has) {
+      if (want) all.push(word)
+      else all.splice(idx, 1)
+      this.#write(all)
+    }
     return want
   }
   replace(old, word) {
@@ -491,6 +885,7 @@ class DOMTokenList {
 // The declarations that `style="..."` writes, in order: each name with its value and whether it's !important
 function declarations(text) {
   const found = new Map()
+  if (!text) return found
   let depth = 0, quote = '', from = 0
   const take = to => {
     const piece = text.slice(from, to), colon = piece.indexOf(':')
@@ -513,17 +908,48 @@ function declarations(text) {
   return found
 }
 
-// `backgroundColor` as CSS writes it: `background-color`
-const dashed = name => name.startsWith('--') ? name : name === 'cssFloat' ? 'float' :
-  name.replace(/^(webkit|moz|ms|o)(?=[A-Z])/, '-$1').replace(/[A-Z]/g, c => '-' + c.toLowerCase())
+// `backgroundColor` as CSS writes it: `background-color` (memoized)
+const DASHED_CACHE = new Map()
+const dashed = name => {
+  let d = DASHED_CACHE.get(name)
+  if (d !== undefined) return d
+  d = name.startsWith('--') ? name : name === 'cssFloat' ? 'float' :
+    name.replace(/^(webkit|moz|ms|o)(?=[A-Z])/, '-$1').replace(/[A-Z]/g, c => '-' + c.toLowerCase())
+  DASHED_CACHE.set(name, d)
+  return d
+}
 
-// `element.style`: the declarations of the element's `style`, which a script reads and writes by name
+// `element.style`: the declarations of the element's `style`, cached in a Map and flushed lazily
 function style(element) {
-  const id = element[ID]
-  const read = () => declarations(native.attr(id, 'style') || '')
-  const write = found => {
-    const text = [...found].map(([name, [value, important]]) => `${name}: ${value}${important ? ' !important' : ''}`).join('; ')
-    text ? element.setAttribute('style', text + ';') : element.removeAttribute('style')
+  const read = () => {
+    if (!element[STYLE_DIRTY]) {
+      const cur = element[ATTRS].get('style') || ''
+      if (!element[STYLE_MAP] || cur !== element[STYLE_RAW]) {
+        element[STYLE_RAW] = cur
+        element[STYLE_MAP] = declarations(cur)
+      }
+    }
+    return element[STYLE_MAP]
+  }
+  const write = (found, layoutProp = true) => {
+    element[STYLE_MAP] = found
+    if (observers.size || element[MADE]) {
+      element[STYLE_DIRTY] = false
+      element[STYLE_LAYOUT] = false
+      dirtyStyles.delete(element)
+      let text = ''
+      if (found.size) {
+        const parts = []
+        for (const [k, v] of found) parts.push(`${k}: ${v[0]}${v[1] ? ' !important' : ''}`)
+        text = parts.join('; ') + ';'
+      }
+      element[STYLE_RAW] = text
+      text ? element.setAttribute('style', text) : element.removeAttribute('style')
+    } else {
+      element[STYLE_DIRTY] = true
+      if (layoutProp) { element[STYLE_LAYOUT] = true; domVersion++ }
+      dirtyStyles.add(element)
+    }
   }
   const lower = name => { name = String(name).trim(); return name.startsWith('--') ? name : name.toLowerCase() }
   const methods = {
@@ -532,13 +958,14 @@ function style(element) {
     setProperty(name, value, priority = '') {
       const found = read()
       name = lower(name)
+      const isLayout = name !== 'opacity' && name !== 'transform'
       if (value == null || String(value).trim() === '') found.delete(name)
       else found.set(name, [String(value).trim(), String(priority).toLowerCase() === 'important'])
-      write(found)
+      write(found, isLayout)
     },
     removeProperty(name) {
-      const found = read(), d = found.get(lower(name))
-      if (d) { found.delete(lower(name)); write(found) }
+      const found = read(), k = lower(name), d = found.get(k)
+      if (d) { found.delete(k); write(found, true) }
       return d ? d[0] : ''
     },
     item(i) { return [...read().keys()][i] ?? '' },
@@ -546,15 +973,19 @@ function style(element) {
   return new Proxy(methods, {
     get(target, name) {
       if (typeof name === 'symbol' || name in target) return target[name]
-      if (name === 'cssText') return native.attr(id, 'style') || ''
+      if (name === 'cssText') { syncStyle(element); return element[ATTRS].get('style') || '' }
       if (name === 'length') return read().size
       if (/^\d+$/.test(name)) return target.item(Number(name))
       return target.getPropertyValue(dashed(name))
     },
     set(target, name, value) {
       if (typeof name === 'symbol') return false
-      if (name === 'cssText') value ? element.setAttribute('style', String(value)) : element.removeAttribute('style')
-      else target.setProperty(dashed(name), value)
+      if (name === 'cssText') {
+        element[STYLE_DIRTY] = false
+        dirtyStyles.delete(element)
+        element[STYLE_MAP] = null
+        value ? element.setAttribute('style', String(value)) : element.removeAttribute('style')
+      } else target.setProperty(dashed(name), value)
       return true
     },
     has(target, name) { return typeof name === 'string' },
@@ -563,10 +994,22 @@ function style(element) {
 }
 
 // `getComputedStyle(element)`: what the page's CSS gives the element. It knows the few things that script.jl says, and for the
-// rest what the element's own `style` says.
+// rest what the element's own `style` says, falling back to CSS initial values for commonly queried properties.
+const COMPUTED_DEFAULTS = {
+  'animation-name': 'none', 'animation-duration': '0s', 'animation-delay': '0s',
+  'transition-property': 'all', 'transition-duration': '0s', 'transition-delay': '0s',
+  'pointer-events': 'auto', 'user-select': 'auto', 'cursor': 'auto', 'will-change': 'auto',
+  'transform': 'none', 'filter': 'none', 'backdrop-filter': 'none', 'clip-path': 'none',
+}
 function computed(element) {
-  const own = style(element)
-  const value = name => native.computed(element[ID], name) ?? own.getPropertyValue(name)
+  const own = element.style
+  const value = name => {
+    flush()
+    const got = native.computed(element[ID], name)
+    if (got != null) return got
+    const inline = own.getPropertyValue(name)
+    return inline || COMPUTED_DEFAULTS[name] || ''
+  }
   return new Proxy({getPropertyValue: name => value(String(name).trim().toLowerCase()), getPropertyPriority: () => '', item: () => '', length: 0}, {
     get(target, name) { return typeof name === 'symbol' || name in target ? target[name] : name === 'cssText' ? '' : value(dashed(name)) },
     has(target, name) { return typeof name === 'string' },
@@ -587,105 +1030,163 @@ function dataset(element) {
   })
 }
 
-const rectangle = (x, y, width, height) => ({x, y, width, height, left: x, top: y, right: x + width, bottom: y + height,
-  toJSON() { return {x, y, width, height, left: x, top: y, right: x + width, bottom: y + height} }})
+class DOMRectReadOnly {
+  constructor(x = 0, y = 0, width = 0, height = 0) {
+    this.x = Number(x) || 0
+    this.y = Number(y) || 0
+    this.width = Number(width) || 0
+    this.height = Number(height) || 0
+  }
+  get top() { return Math.min(this.y, this.y + this.height) }
+  get right() { return Math.max(this.x, this.x + this.width) }
+  get bottom() { return Math.max(this.y, this.y + this.height) }
+  get left() { return Math.min(this.x, this.x + this.width) }
+  toJSON() { return {x: this.x, y: this.y, width: this.width, height: this.height, left: this.left, top: this.top, right: this.right, bottom: this.bottom} }
+  static fromRect(r = {}) { return new this(r.x, r.y, r.width, r.height) }
+}
+class DOMRect extends DOMRectReadOnly {}
+const rectangle = (x, y, width, height) => new DOMRect(x, y, width, height)
 
 // --- elements -----------------------------------------------------------------------------
 
-const STYLE = Symbol('style'), CLASSES = Symbol('classes'), DATA = Symbol('data')
+const STYLE = Symbol('style'), CLASSES = Symbol('classes'), DATASET = Symbol('dataset')
 
 class Element extends Node {
   get nodeType() { return 1 }
-  get localName() { return native.tag(this[ID]) }
-  get tagName() { return this.localName.toUpperCase() }
-  get nodeName() { return this.tagName }
+  get localName() { return this[TAG] }
+  get tagName() { return this[TAG_UPPER] }
+  get nodeName() { return this[TAG_UPPER] }
   get namespaceURI() { return 'http://www.w3.org/1999/xhtml' }
   get prefix() { return null }
 
-  getAttribute(name) { return native.attr(this[ID], String(name).toLowerCase()) }
+  getAttribute(name) {
+    name = String(name).toLowerCase()
+    if (name === 'style') syncStyle(this)
+    const v = this[ATTRS].get(name)
+    return v === undefined ? null : v
+  }
   setAttribute(name, value) {
     name = String(name).toLowerCase()
-    const old = observers.size || this[MADE] ? native.attr(this[ID], name) : null
-    native.setAttr(this[ID], name, String(value))
+    value = String(value)
+    if (name === 'style') {
+      this[STYLE_DIRTY] = false
+      dirtyStyles.delete(this)
+      this[STYLE_MAP] = null
+      this[STYLE_RAW] = value
+    }
+    const old = observers.size || this[MADE] || (name === 'id' && this[CONNECTED]) ? (this[ATTRS].get(name) ?? null) : null
+    if (name === 'id' && this[CONNECTED] && old !== value) {
+      if (old) removeId(old, this)
+      if (value) addId(value, this)
+    }
+    this[ATTRS].set(name, value)
+    emit1s2(OP_SET_ATTR, this[ID], name, value)
     if (name.startsWith('on') && this[HANDLERS]) delete this[HANDLERS][name.slice(2)]
     if (observers.size) record(this, 'attributes', {attributeName: name, oldValue: old})
-    if (this[MADE]) changed(this, name, old, String(value))
+    if (this[MADE]) changed(this, name, old, value)
   }
   removeAttribute(name) {
     name = String(name).toLowerCase()
-    const old = native.attr(this[ID], name)
-    if (old == null) return
-    native.removeAttr(this[ID], name)
+    if (name === 'style') syncStyle(this)
+    const old = this[ATTRS].get(name)
+    if (old === undefined) return
+    if (name === 'style') {
+      this[STYLE_MAP] = null
+      this[STYLE_RAW] = ''
+    }
+    if (name === 'id' && this[CONNECTED]) removeId(old, this)
+    this[ATTRS].delete(name)
+    emit1s(OP_REMOVE_ATTR, this[ID], name)
     if (name.startsWith('on') && this[HANDLERS]) delete this[HANDLERS][name.slice(2)]
     if (observers.size) record(this, 'attributes', {attributeName: name, oldValue: old})
     if (this[MADE]) changed(this, name, old, null)
   }
-  hasAttribute(name) { return native.attr(this[ID], String(name).toLowerCase()) != null }
+  hasAttribute(name) {
+    name = String(name).toLowerCase()
+    if (name === 'style') syncStyle(this)
+    return this[ATTRS].has(name)
+  }
   toggleAttribute(name, force) {
     const has = this.hasAttribute(name), want = force === undefined ? !has : !!force
     if (want !== has) want ? this.setAttribute(name, '') : this.removeAttribute(name)
     return want
   }
-  getAttributeNames() { return native.attrs(this[ID]).filter((_, i) => i % 2 === 0) }
-  hasAttributes() { return native.attrs(this[ID]).length > 0 }
+  getAttributeNames() { syncStyle(this); return [...this[ATTRS].keys()] }
+  hasAttributes() { syncStyle(this); return this[ATTRS].size > 0 }
   getAttributeNS(ns, name) { return this.getAttribute(name) }
   setAttributeNS(ns, name, value) { this.setAttribute(String(name).replace(/^.*:/, ''), value) }
   removeAttributeNS(ns, name) { this.removeAttribute(name) }
   hasAttributeNS(ns, name) { return this.hasAttribute(name) }
   getAttributeNode(name) { const value = this.getAttribute(name); return value == null ? null : {name: String(name).toLowerCase(), value, ownerElement: this, specified: true} }
   get attributes() {
-    const flat = native.attrs(this[ID]), all = []
-    for (let i = 0; i < flat.length; i += 2) {
-      const a = {name: flat[i], localName: flat[i], nodeName: flat[i], value: flat[i + 1], nodeValue: flat[i + 1], ownerElement: this, specified: true}
+    syncStyle(this)
+    const all = []
+    for (const [k, v] of this[ATTRS]) {
+      const a = {name: k, localName: k, nodeName: k, value: v, nodeValue: v, ownerElement: this, specified: true}
       all.push(a)
-      if (!(flat[i] in all)) all[flat[i]] = a
+      if (!(k in all)) all[k] = a
     }
     all.getNamedItem = name => all.find(a => a.name === String(name).toLowerCase()) ?? null
     all.item = i => all[i] ?? null
     return all
   }
 
-  get id() { return this.getAttribute('id') ?? '' }
+  get id() { return this[ATTRS].get('id') ?? '' }
   set id(v) { this.setAttribute('id', v) }
-  get className() { return this.getAttribute('class') ?? '' }
+  get className() { return this[ATTRS].get('class') ?? '' }
   set className(v) { this.setAttribute('class', v) }
   get classList() { return this[CLASSES] || (this[CLASSES] = new DOMTokenList(this, 'class')) }
   set classList(v) { this.setAttribute('class', v) }
-  get slot() { return this.getAttribute('slot') ?? '' }
+  get slot() { return this[ATTRS].get('slot') ?? '' }
 
-  get innerHTML() { return native.html(this[ID]) }
-  set innerHTML(v) { refill(this, () => native.setHTML(this[ID], v == null ? '' : String(v))) }
-  get outerHTML() { return native.outer(this[ID]) }
+  get innerHTML() { flush(); return native.html(this[ID]) }
+  set innerHTML(v) {
+    refill(this, () => {
+      flush()
+      clearChildrenJS(this)
+      const snap = native.setHTML(this[ID], v == null ? '' : String(v))
+      hydrate(snap[0], snap[1], this)
+    })
+  }
+  get outerHTML() { flush(); return native.outer(this[ID]) }
   set outerHTML(v) {
-    const p = this.parentNode
+    const p = this[PARENT]
     if (!p || p === document) throw wrong('NoModificationAllowedError', 'The object can not be modified.')
-    p.insertBefore(wrap(native.parse(p[ID], String(v))), this)
+    flush()
+    const snap = native.parse(p[ID], String(v))
+    p.insertBefore(hydrate(snap[0], snap[1]), this)
     unplace(this)
   }
   insertAdjacentElement(where, element) {
     where = String(where).toLowerCase()
-    const p = this.parentNode
+    const p = this[PARENT]
     if (where === 'beforebegin') { if (!p) return null; p.insertBefore(element, this) }
-    else if (where === 'afterbegin') this.insertBefore(element, this.firstChild)
+    else if (where === 'afterbegin') this.insertBefore(element, this[FIRST])
     else if (where === 'beforeend') this.appendChild(element)
-    else if (where === 'afterend') { if (!p) return null; p.insertBefore(element, this.nextSibling) }
+    else if (where === 'afterend') { if (!p) return null; p.insertBefore(element, this[NEXT]) }
     else throw wrong('SyntaxError', 'The string did not match the expected pattern.')
     return element
   }
   insertAdjacentHTML(where, html) {
-    const inside = /^(afterbegin|beforeend)$/i.test(where) ? this : this.parentNode
+    const inside = /^(afterbegin|beforeend)$/i.test(where) ? this : this[PARENT]
     if (!inside || inside === document) throw wrong('NoModificationAllowedError', 'The object can not be modified.')
-    this.insertAdjacentElement(where, wrap(native.parse(inside[ID], String(html))))
+    flush()
+    const snap = native.parse(inside[ID], String(html))
+    this.insertAdjacentElement(where, hydrate(snap[0], snap[1]))
   }
   insertAdjacentText(where, text) { this.insertAdjacentElement(where, document.createTextNode(String(text))) }
 
-  matches(selector) { return native.matches(this[ID], String(selector)) }
-  closest(selector) { return wrap(native.closest(this[ID], String(selector))) }
-  getElementsByTagName(tag) { tag = String(tag).toLowerCase(); return tag === '*' ? this.querySelectorAll('*') : list(native.tagged(scope(this), tag)) }
-  getElementsByClassName(names) { const words = String(names).split(/\s+/).filter(Boolean); return words.length ? this.querySelectorAll(words.map(w => '.' + CSS.escape(w)).join('')) : new NodeList() }
+  matches(selector) { flush(); return native.matches(this[ID], String(selector)) }
+  closest(selector) { flush(); return wrap(native.closest(this[ID], String(selector))) }
+  getElementsByTagName(tag) { return collectByTag(this, String(tag).toLowerCase(), false, new NodeList()) }
+  getElementsByClassName(names) {
+    const words = String(names).split(/\s+/).filter(Boolean)
+    return words.length ? collectByClass(this, words, new NodeList()) : new NodeList()
+  }
 
   // An element's rectangle is from the corner of the window, so it's higher by as far as the page is scrolled
   getClientRects() {
+    flush()
     const flat = native.rects(this[ID]), all = [], scrolled = native.scroll()
     for (let i = 0; i < flat.length; i += 4) all.push(rectangle(flat[i], flat[i + 1] - scrolled, flat[i + 2], flat[i + 3]))
     return all
@@ -711,10 +1212,29 @@ class Element extends Node {
   scrollTo(x, y) { if (this[ID] === ROOT || this === document.body) scrollTo(x, y) }
   scroll(x, y) { this.scrollTo(x, y) }
   scrollBy(x, y) { if (this[ID] === ROOT || this === document.body) scrollBy(x, y) }
-  getAnimations() { return [] }
-  setPointerCapture() {}
-  releasePointerCapture() {}
-  hasPointerCapture() { return false }
+  checkVisibility(options = {}) {
+    if (!this.isConnected) return false
+    const cs = computed(this)
+    if (cs.display === 'none') return false
+    if (options && options.checkVisibilityCSS && cs.visibility === 'hidden') return false
+    if (options && options.checkOpacity && Number(cs.opacity) === 0) return false
+    return true
+  }
+  animate(keyframes, options) { return animateElement(this, keyframes, options) }
+  getAnimations(options = {}) { return getElementAnimations(this, !!(options && options.subtree)) }
+  setPointerCapture(pointerId) {
+    pointerId = Number(pointerId)
+    captured.set(pointerId, this)
+    dispatch(this, new PointerEvent('gotpointercapture', {bubbles: true, pointerId}))
+  }
+  releasePointerCapture(pointerId) {
+    pointerId = Number(pointerId)
+    if (captured.get(pointerId) === this) {
+      captured.delete(pointerId)
+      dispatch(this, new PointerEvent('lostpointercapture', {bubbles: true, pointerId}))
+    }
+  }
+  hasPointerCapture(pointerId) { return captured.get(Number(pointerId)) === this }
   // The element has the mouse to itself: see "the mouse to itself" below
   requestPointerLock() {
     if (!this.isConnected) {
@@ -760,13 +1280,14 @@ class HTMLElement extends Element {
     if (upgrading) { const e = upgrading; upgrading = null; return e }
     const name = NAMES.get(new.target)
     if (name === undefined) throw new TypeError('Illegal constructor')
-    const e = adopt(Object.create(new.target.prototype), native.create(name))
+    const e = initNode(Object.create(new.target.prototype), --nextId, 1, name, '')
+    emit1s(OP_CREATE_EL, e[ID], name)
     e[MADE] = true
     return e
   }
   get style() { return this[STYLE] || (this[STYLE] = style(this)) }
   set style(v) { this.setAttribute('style', String(v)) }
-  get dataset() { return this[DATA] || (this[DATA] = dataset(this)) }
+  get dataset() { return this[DATASET] || (this[DATASET] = dataset(this)) }
   get innerText() { return this.textContent }
   set innerText(v) { this.textContent = v }
   get outerText() { return this.textContent }
@@ -784,6 +1305,7 @@ class HTMLElement extends Element {
     if (old === this) return
     if (old && old !== document.body) old.blur()
     focused = this
+    flush()
     native.focused(this[ID])
     dispatch(this, new FocusEvent('focus', {relatedTarget: old}))
     dispatch(this, new FocusEvent('focusin', {bubbles: true, relatedTarget: old}))
@@ -799,10 +1321,20 @@ class HTMLElement extends Element {
   // A shadow tree is kept, and the scripts can fill it and read it, but it isn't drawn: the element shows what's in its tag
   attachShadow(init = {}) {
     if (this[SHADOW]) throw wrong('NotSupportedError', 'The element already has a shadow tree.')
-    const root = new DocumentFragment()
+    const root = new ShadowRoot()
     Object.defineProperties(root, {
       host: {value: this}, mode: {value: init.mode === 'closed' ? 'closed' : 'open'}, delegatesFocus: {value: !!init.delegatesFocus},
-      innerHTML: {get() { return native.html(root[ID]) }, set(v) { refill(root, () => native.setHTML(root[ID], v == null ? '' : String(v))) }},
+      innerHTML: {
+        get() { flush(); return native.html(root[ID]) },
+        set(v) {
+          refill(root, () => {
+            flush()
+            clearChildrenJS(root)
+            const snap = native.setHTML(root[ID], v == null ? '' : String(v))
+            hydrate(snap[0], snap[1], root)
+          })
+        },
+      },
       adoptedStyleSheets: {value: [], writable: true},
       activeElement: {get: () => null},
     })
@@ -817,9 +1349,9 @@ handlers(HTMLElement.prototype)
 
 class SVGElement extends Element {
   get namespaceURI() { return 'http://www.w3.org/2000/svg' }
-  get tagName() { return this.localName }
+  get tagName() { return this[TAG] }
   get style() { return this[STYLE] || (this[STYLE] = style(this)) }
-  get dataset() { return this[DATA] || (this[DATA] = dataset(this)) }
+  get dataset() { return this[DATASET] || (this[DATASET] = dataset(this)) }
   get ownerSVGElement() { return this.localName === 'svg' ? null : this.closest('svg') }
   focus() {}
   blur() {}
@@ -905,7 +1437,7 @@ reflect(HTMLLinkElement, ['href'], 'address')
 const HTMLFormElement = tags('HTMLFormElement', ['form'], HTMLElement, {
   get elements() { return this.querySelectorAll('input, select, textarea, button') },
   get length() { return this.elements.length },
-  submit() { native.send(this[ID], 0) },
+  submit() { flush(); native.send(this[ID], 0) },
   requestSubmit(by) { submit(this, by ?? null) },
   reset() { dispatch(this, new Event('reset', {bubbles: true, cancelable: true})) },
   checkValidity() { return true },
@@ -1001,9 +1533,24 @@ reflect(classes.canvas, ['width', 'height'], 'number')
 
 tags('HTMLTemplateElement', ['template'], HTMLElement, {
   // What's in a <template> is a fragment that's kept apart from the page
-  get content() { const f = wrap(native.content(this[ID])); hold(this, f); return f },
-  get innerHTML() { return native.html(this.content[ID]) },
-  set innerHTML(v) { const f = this.content; refill(f, () => native.setHTML(f[ID], v == null ? '' : String(v))) },
+  get content() {
+    if (!this[CONTENT]) {
+      const f = makeNode(11, '', '')
+      this[CONTENT] = f
+      emit2(OP_SET_CONTENT, this[ID], f[ID])
+    }
+    return this[CONTENT]
+  },
+  get innerHTML() { flush(); return native.html(this.content[ID]) },
+  set innerHTML(v) {
+    const f = this.content
+    refill(f, () => {
+      flush()
+      clearChildrenJS(f)
+      const snap = native.setHTML(f[ID], v == null ? '' : String(v))
+      hydrate(snap[0], snap[1], f)
+    })
+  },
 })
 
 tags('HTMLDetailsElement', ['details'])
@@ -1038,7 +1585,8 @@ function unlock() {
   microtask(() => dispatch(document, new Event('pointerlockchange', {bubbles: true})))
 }
 // The events that go to the element that has the mouse to itself, and the ones that it has none of then
-const MOUSING = /^(mouse|wheel|click|dblclick|contextmenu)/, CROSSING = /^mouse(over|out|enter|leave)$/
+const MOUSING = /^(mouse|pointer|wheel|click|dblclick|contextmenu)/, CROSSING = /^(mouse|pointer)(over|out|enter|leave)$/
+const captured = new Map()      // pointerId -> Element holding pointer capture
 
 class Document extends Node {
   get nodeType() { return 9 }
@@ -1059,11 +1607,11 @@ class Document extends Node {
   cloneNode() { throw wrong('NotSupportedError', 'A document can not be copied here.') }
   removeChild() { throw wrong('NotSupportedError', 'The <html> element can not be taken out of the page.') }
 
-  get documentElement() { return wrap(ROOT) }
-  get head() { return this.documentElement.children.find(e => e.localName === 'head') ?? null }
-  get body() { return this.documentElement.children.find(e => e.localName === 'body' || e.localName === 'frameset') ?? null }
+  get documentElement() { return rootEl }
+  get head() { for (let c = rootEl[FIRST]; c; c = c[NEXT]) if (c.nodeType === 1 && c[TAG] === 'head') return c; return null }
+  get body() { for (let c = rootEl[FIRST]; c; c = c[NEXT]) if (c.nodeType === 1 && (c[TAG] === 'body' || c[TAG] === 'frameset')) return c; return null }
   set body(v) { const old = this.body; old ? this.documentElement.replaceChild(v, old) : this.documentElement.appendChild(v) }
-  get scrollingElement() { return this.documentElement }
+  get scrollingElement() { return rootEl }
   get title() { const t = this.querySelector('title'); return t ? t.textContent.trim().replace(/\s+/g, ' ') : '' }
   set title(v) {
     let t = this.querySelector('title')
@@ -1086,14 +1634,14 @@ class Document extends Node {
   get characterSet() { return 'UTF-8' }
   get charset() { return 'UTF-8' }
   get contentType() { return 'text/html' }
-  get compatMode() { return native.quirks() ? 'BackCompat' : 'CSS1Compat' }
+  get compatMode() { return QUIRKS ? 'BackCompat' : 'CSS1Compat' }
   get doctype() { return null }
   get hidden() { return false }
   get visibilityState() { return 'visible' }
   get fullscreenElement() { return null }
   get pointerLockElement() { return holder() }
   get designMode() { return 'off' }
-  get dir() { return this.documentElement.dir }
+  get dir() { return rootEl.dir }
   get styleSheets() { return [] }
   get adoptedStyleSheets() { return adoptions }
   set adoptedStyleSheets(v) { adoptions = taking([...v]); adopted() }
@@ -1106,15 +1654,27 @@ class Document extends Node {
   get embeds() { return this.querySelectorAll('embed') }
   hasFocus() { return true }
 
-  getElementById(id) { return wrap(native.byId(String(id))) }
-  getElementsByTagName(tag) { tag = String(tag).toLowerCase(); return tag === '*' ? this.querySelectorAll('*') : list(native.tagged(0, tag)) }
-  getElementsByClassName(names) { return Element.prototype.getElementsByClassName.call(this, names) }
+  getElementById(id) {
+    id = String(id)
+    if (!id) return null
+    const cur = idMap.get(id)
+    if (!cur) return null
+    if (!(cur instanceof Set)) return cur
+    let first = null
+    for (const el of cur) if (!first || treeOrder(el, first) < 0) first = el
+    return first
+  }
+  getElementsByTagName(tag) { return collectByTag(rootEl, String(tag).toLowerCase(), true, new NodeList()) }
+  getElementsByClassName(names) {
+    const words = String(names).split(/\s+/).filter(Boolean)
+    return words.length ? collectByClass(rootEl, words, new NodeList()) : new NodeList()
+  }
   getElementsByName(name) { return this.querySelectorAll(`[name="${CSS.escape(String(name))}"]`) }
-  elementFromPoint(x, y) { return wrap(native.hit(Number(x), Number(y) + native.scroll())) }
+  elementFromPoint(x, y) { flush(); return wrap(native.hit(Number(x), Number(y) + native.scroll())) }
   elementsFromPoint(x, y) { const all = []; for (let e = this.elementFromPoint(x, y); e; e = e.parentElement) all.push(e); return all }
 
-  createElement(tag) { return wrap(native.create(String(tag).toLowerCase())) }
-  createElementNS(ns, tag) { return wrap(native.create(String(tag).replace(/^.*:/, '').toLowerCase())) }
+  createElement(tag) { return makeNode(1, String(tag).toLowerCase(), '') }
+  createElementNS(ns, tag) { return makeNode(1, String(tag).replace(/^.*:/, '').toLowerCase(), '') }
   createTextNode(data) { return new Text(String(data)) }
   createComment(data) { return new Comment(String(data)) }
   createDocumentFragment() { return new DocumentFragment() }
@@ -1136,6 +1696,7 @@ class Document extends Node {
   close() {}
   exitFullscreen() { return Promise.resolve() }
   exitPointerLock() { unlock() }
+  getAnimations() { return [...animations].filter(a => a.effect.target && a.effect.target.isConnected) }
 }
 parental(Document.prototype)
 handlers(Document.prototype)
@@ -1193,7 +1754,9 @@ class Range {
   collapse() {}
   createContextualFragment(html) {
     const inside = this.startContainer instanceof Element ? this.startContainer : document.body
-    return wrap(native.parse(inside[ID], String(html)))
+    flush()
+    const snap = native.parse(inside[ID], String(html))
+    return hydrate(snap[0], snap[1])
   }
   getBoundingClientRect() { return this.startContainer instanceof Element ? this.startContainer.getBoundingClientRect() : rectangle(0, 0, 0, 0) }
   getClientRects() { return [] }
@@ -1237,33 +1800,459 @@ class MutationObserver {
   }
 }
 
-// The whole page is laid out, so each thing that's watched is in view: the script is told so once
-class IntersectionObserver {
-  #callback
-  constructor(callback, options = {}) { this.#callback = callback; this.root = options.root ?? null; this.rootMargin = options.rootMargin ?? '0px'; this.thresholds = [].concat(options.threshold ?? 0) }
-  observe(target) {
-    setTimeout(() => {
-      const r = target.getBoundingClientRect()
-      this.#callback.call(this, [{target, isIntersecting: true, intersectionRatio: 1, boundingClientRect: r, intersectionRect: r, rootBounds: null, time: native.now()}], this)
-    }, 0)
-  }
-  unobserve() {}
-  disconnect() {}
-  takeRecords() { return [] }
+const intersectionObservers = new Set()
+const resizeObservers = new Set()
+let obsDomVersion = -1, obsScroll = NaN, obsW = -1, obsH = -1
+
+function parseRootMargin(margin) {
+  const parts = String(margin || '0px').trim().split(/\s+/).map(s => {
+    const m = /^([+-]?(?:\d+\.?\d*|\.\d+))(px|%)?$/i.exec(s)
+    return m ? [Number(m[1]), m[2] === '%'] : [0, false]
+  })
+  const [a = [0, false], b = a, c = a, d = b] = parts
+  return [a, b, c, d]
 }
 
-// A script is told the size of what it watches once. It isn't told when the size changes.
-class ResizeObserver {
-  #callback
-  constructor(callback) { this.#callback = callback }
-  observe(target) {
-    setTimeout(() => {
-      const r = target.getBoundingClientRect(), size = [{inlineSize: r.width, blockSize: r.height}]
-      this.#callback.call(this, [{target, contentRect: r, borderBoxSize: size, contentBoxSize: size, devicePixelContentBoxSize: size}], this)
-    }, 0)
+function measureIntersection(obs, target) {
+  const r = target.isConnected ? target.getBoundingClientRect() : rectangle(0, 0, 0, 0)
+  let rb
+  if (obs.root instanceof Element) {
+    rb = obs.root.isConnected ? obs.root.getBoundingClientRect() : rectangle(0, 0, 0, 0)
+  } else {
+    const [w, h] = native.window()
+    rb = rectangle(0, 0, w, h)
   }
-  unobserve() {}
-  disconnect() {}
+  const m = parseRootMargin(obs.rootMargin)
+  const pxm = ([v, pct], base) => pct ? v * base / 100 : v
+  const rl = rb.left - pxm(m[3], rb.width), rt = rb.top - pxm(m[0], rb.height)
+  const rr = rb.right + pxm(m[1], rb.width), rbot = rb.bottom + pxm(m[2], rb.height)
+  const rootBounds = rectangle(rl, rt, Math.max(0, rr - rl), Math.max(0, rbot - rt))
+  const ix1 = Math.max(r.left, rl), iy1 = Math.max(r.top, rt)
+  const ix2 = Math.min(r.right, rr), iy2 = Math.min(r.bottom, rbot)
+  const isIntersecting = target.isConnected && ix2 >= ix1 && iy2 >= iy1 && (r.width > 0 || r.height > 0 || (r.left >= rl && r.left <= rr && r.top >= rt && r.top <= rbot))
+  const iw = isIntersecting ? Math.max(0, ix2 - ix1) : 0
+  const ih = isIntersecting ? Math.max(0, iy2 - iy1) : 0
+  const intersectionRect = rectangle(isIntersecting ? ix1 : 0, isIntersecting ? iy1 : 0, iw, ih)
+  const area = r.width * r.height
+  const intersectionRatio = !isIntersecting ? 0 : area > 0 ? Math.min(1, Math.max(0, (iw * ih) / area)) : 1
+  return {target, isIntersecting, intersectionRatio, boundingClientRect: r, intersectionRect, rootBounds, time: native.now()}
+}
+
+class IntersectionObserver {
+  #callback; #targets = new Map(); #pending = []
+  constructor(callback, options = {}) {
+    this.#callback = callback
+    this.root = options.root ?? null
+    this.rootMargin = options.rootMargin ?? '0px'
+    this.thresholds = [].concat(options.threshold ?? 0).map(Number).sort((a, b) => a - b)
+  }
+  #bucket(isIntersecting, ratio) {
+    if (!isIntersecting) return -1
+    let b = 0
+    for (const t of this.thresholds) if (ratio >= t) b++
+    return b
+  }
+  _check(onlyNew = false) {
+    if (!this.#targets.size) return
+    const entries = []
+    for (const [target, prev] of this.#targets) {
+      if (onlyNew && prev !== null) continue
+      const entry = measureIntersection(this, target)
+      const bucket = this.#bucket(entry.isIntersecting, entry.intersectionRatio)
+      if (!prev || prev.isIntersecting !== entry.isIntersecting || prev.bucket !== bucket) {
+        this.#targets.set(target, {isIntersecting: entry.isIntersecting, bucket})
+        entries.push(entry)
+      }
+    }
+    if (entries.length) {
+      try { this.#callback.call(this, entries, this) } catch (e) { report(e) }
+    }
+  }
+  observe(target) {
+    if (!(target instanceof Element) || this.#targets.has(target)) return
+    this.#targets.set(target, null)
+    intersectionObservers.add(this)
+    setTimeout(() => this._check(true), 0)
+  }
+  unobserve(target) {
+    this.#targets.delete(target)
+    if (!this.#targets.size) intersectionObservers.delete(this)
+  }
+  disconnect() {
+    this.#targets.clear()
+    this.#pending.length = 0
+    intersectionObservers.delete(this)
+  }
+  takeRecords() { const p = this.#pending; this.#pending = []; return p }
+}
+
+class ResizeObserver {
+  #callback; #targets = new Map()
+  constructor(callback) { this.#callback = callback }
+  _check(onlyNew = false) {
+    if (!this.#targets.size) return
+    const entries = []
+    for (const [target, prev] of this.#targets) {
+      if (onlyNew && prev !== null) continue
+      if (!target.isConnected) continue
+      const r = target.getBoundingClientRect()
+      if (!prev || prev.width !== r.width || prev.height !== r.height) {
+        this.#targets.set(target, {width: r.width, height: r.height})
+        const size = [{inlineSize: r.width, blockSize: r.height}]
+        entries.push({target, contentRect: r, borderBoxSize: size, contentBoxSize: size, devicePixelContentBoxSize: size})
+      }
+    }
+    if (entries.length) {
+      try { this.#callback.call(this, entries, this) } catch (e) { report(e) }
+    }
+  }
+  observe(target) {
+    if (!(target instanceof Element) || this.#targets.has(target)) return
+    this.#targets.set(target, null)
+    resizeObservers.add(this)
+    setTimeout(() => this._check(true), 0)
+  }
+  unobserve(target) {
+    this.#targets.delete(target)
+    if (!this.#targets.size) resizeObservers.delete(this)
+  }
+  disconnect() {
+    this.#targets.clear()
+    resizeObservers.delete(this)
+  }
+}
+
+function checkObservers() {
+  if (!resizeObservers.size && !intersectionObservers.size) return
+  flush()
+  const [w, h] = native.window(), sc = native.scroll()
+  if (domVersion === obsDomVersion && sc === obsScroll && w === obsW && h === obsH) return
+  obsDomVersion = domVersion; obsScroll = sc; obsW = w; obsH = h
+  for (const obs of [...resizeObservers]) obs._check(false)
+  for (const obs of [...intersectionObservers]) obs._check(false)
+}
+
+// --- Web Animations API (Element.prototype.animate / getAnimations) -----------------------
+
+const animations = new Set()
+
+function cubicBezier(x1, y1, x2, y2) {
+  const cx = 3 * x1, bx = 3 * (x2 - x1) - cx, ax = 1 - cx - bx
+  const cy = 3 * y1, by = 3 * (y2 - y1) - cy, ay = 1 - cy - by
+  const sx = t => ((ax * t + bx) * t + cx) * t
+  const sy = t => ((ay * t + by) * t + cy) * t
+  const dx = t => (3 * ax * t + 2 * bx) * t + cx
+  return x => {
+    if (x <= 0) return 0
+    if (x >= 1) return 1
+    let t = x
+    for (let i = 0; i < 6; i++) {
+      const err = sx(t) - x
+      if (Math.abs(err) < 1e-5) break
+      const d = dx(t)
+      if (Math.abs(d) < 1e-6) break
+      t -= err / d
+    }
+    return sy(Math.max(0, Math.min(1, t)))
+  }
+}
+
+function parseEasing(expr) {
+  const s = String(expr || 'linear').trim().toLowerCase()
+  if (s === 'linear') return t => t
+  if (s === 'ease') return cubicBezier(0.25, 0.1, 0.25, 1)
+  if (s === 'ease-in') return cubicBezier(0.42, 0, 1, 1)
+  if (s === 'ease-out') return cubicBezier(0, 0, 0.58, 1)
+  if (s === 'ease-in-out') return cubicBezier(0.42, 0, 0.58, 1)
+  const cb = /^cubic-bezier\(\s*([^,]+),\s*([^,]+),\s*([^,]+),\s*([^)]+)\s*\)$/.exec(s)
+  if (cb) return cubicBezier(Number(cb[1]), Number(cb[2]), Number(cb[3]), Number(cb[4]))
+  const lin = /^linear\((.+)\)$/.exec(s)
+  if (lin) {
+    const pts = lin[1].split(',').map(part => {
+      const toks = part.trim().split(/\s+/)
+      return [Number(toks[0]), toks[1] && toks[1].endsWith('%') ? parseFloat(toks[1]) / 100 : null]
+    })
+    if (pts.length >= 2) {
+      if (pts[0][1] === null) pts[0][1] = 0
+      if (pts[pts.length - 1][1] === null) pts[pts.length - 1][1] = 1
+      for (let i = 1; i < pts.length - 1; i++) {
+        if (pts[i][1] === null) {
+          let j = i + 1
+          while (j < pts.length && pts[j][1] === null) j++
+          const start = pts[i - 1][1], end = pts[j][1], span = j - (i - 1)
+          for (let k = i; k < j; k++) pts[k][1] = start + ((end - start) * (k - (i - 1))) / span
+        }
+      }
+      return t => {
+        if (t <= pts[0][1]) return pts[0][0]
+        if (t >= pts[pts.length - 1][1]) return pts[pts.length - 1][0]
+        for (let i = 1; i < pts.length; i++) {
+          if (t <= pts[i][1]) {
+            const d = pts[i][1] - pts[i - 1][1]
+            const f = d > 0 ? (t - pts[i - 1][1]) / d : 1
+            return pts[i - 1][0] + (pts[i][0] - pts[i - 1][0]) * f
+          }
+        }
+        return pts[pts.length - 1][0]
+      }
+    }
+  }
+  const st = /^steps\(\s*(\d+)(?:\s*,\s*([a-z-]+))?\s*\)$/.exec(s)
+  if (st) {
+    const n = Math.max(1, Number(st[1])), dir = st[2] || 'end'
+    return t => {
+      if (t <= 0) return 0
+      if (t >= 1) return 1
+      return dir.includes('start') ? Math.ceil(t * n) / n : Math.floor(t * n) / n
+    }
+  }
+  return t => t
+}
+
+function normalizeKeyframes(kf) {
+  if (!kf) return []
+  const meta = new Set(['offset', 'easing', 'composite'])
+  if (Array.isArray(kf)) {
+    const n = kf.length
+    return kf.map((frame, i) => {
+      const out = {offset: frame.offset != null ? Number(frame.offset) : n === 1 ? 1 : i / (n - 1), easing: frame.easing || null, props: {}}
+      for (const k of Object.keys(frame)) if (!meta.has(k) && frame[k] !== undefined) out.props[dashed(k)] = String(frame[k])
+      return out
+    }).sort((a, b) => a.offset - b.offset)
+  }
+  // Property-indexed keyframes: {opacity: [0, 1], transform: ['scale(0.9)', 'scale(1)']}
+  const byOffset = new Map()
+  const add = (off, prop, val) => {
+    const key = Math.round(off * 1e6) / 1e6
+    let entry = byOffset.get(key)
+    if (!entry) byOffset.set(key, entry = {offset: off, easing: null, props: {}})
+    entry.props[prop] = String(val)
+  }
+  const offsets = Array.isArray(kf.offset) ? kf.offset.map(Number) : null
+  for (const k of Object.keys(kf)) {
+    if (meta.has(k)) continue
+    const v = kf[k]
+    if (v === undefined) continue
+    const arr = Array.isArray(v) ? v : [v]
+    const prop = dashed(k)
+    for (let i = 0; i < arr.length; i++) {
+      const off = offsets && offsets[i] != null ? offsets[i] : arr.length === 1 ? 1 : i / (arr.length - 1)
+      add(off, prop, arr[i])
+    }
+  }
+  return [...byOffset.values()].sort((a, b) => a.offset - b.offset)
+}
+
+const NUM_RE = /[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?/gi
+function interpolateValue(a, b, p) {
+  if (p <= 0) return a
+  if (p >= 1) return b
+  if (a === b) return b
+  const na = Number(a), nb = Number(b)
+  if (!Number.isNaN(na) && !Number.isNaN(nb) && a.trim() !== '' && b.trim() !== '') {
+    return String(Math.round((na + (nb - na) * p) * 1e5) / 1e5)
+  }
+  // Interpolate matching numeric tokens when non-numeric template matches (handles lengths, transforms, rgb/rgba)
+  const ta = a.replace(NUM_RE, '#'), tb = b.replace(NUM_RE, '#')
+  if (ta === tb) {
+    const numsA = a.match(NUM_RE), numsB = b.match(NUM_RE)
+    if (numsA && numsB && numsA.length === numsB.length) {
+      let i = 0
+      return a.replace(NUM_RE, () => {
+        const va = Number(numsA[i]), vb = Number(numsB[i++])
+        return String(Math.round((va + (vb - va) * p) * 1e4) / 1e4)
+      })
+    }
+  }
+  return p < 0.5 ? a : b
+}
+
+class Animation extends EventTarget {
+  #frames; #timing; #ease; #applied = new Set(); #finished = null; #resFin = null; #rejFin = null; #settled = false
+  #startTime = null; #currentTime = 0
+  constructor(target, keyframes, options = {}) {
+    super()
+    const opts = typeof options === 'number' ? {duration: options} : (options || {})
+    this.#timing = {
+      duration: Number(opts.duration ?? 0) || 0,
+      delay: Number(opts.delay ?? 0) || 0,
+      endDelay: Number(opts.endDelay ?? 0) || 0,
+      iterations: opts.iterations === undefined ? 1 : Number(opts.iterations),
+      direction: opts.direction || 'normal',
+      fill: opts.fill || 'none',
+      easing: opts.easing || 'linear',
+      iterationStart: Number(opts.iterationStart ?? 0) || 0,
+    }
+    this.#ease = parseEasing(this.#timing.easing)
+    this.#frames = normalizeKeyframes(keyframes)
+    this.id = opts.id ?? ''
+    this.playbackRate = 1
+    this.playState = 'idle'
+    this.pending = false
+    this.timeline = {get currentTime() { return native.now() }}
+    const self = this
+    this.effect = {
+      target,
+      pseudoElement: opts.pseudoElement ?? null,
+      composite: opts.composite ?? 'replace',
+      getKeyframes: () => self.#frames.map(f => Object.assign({offset: f.offset, computedOffset: f.offset, easing: f.easing || 'linear'}, f.props)),
+      getTiming: () => Object.assign({}, self.#timing),
+      getComputedTiming: () => {
+        const t = self.#timing, active = t.duration * t.iterations
+        const endTime = t.delay + active + t.endDelay
+        const ct = self.currentTime ?? 0
+        const progress = t.duration > 0 ? Math.max(0, Math.min(1, (ct - t.delay) / t.duration)) : (ct >= t.delay ? 1 : 0)
+        return Object.assign({}, t, {activeDuration: active, endTime, localTime: ct, progress, currentIteration: 0})
+      },
+      updateTiming(u = {}) { Object.assign(self.#timing, u); if (u.easing) self.#ease = parseEasing(u.easing) },
+    }
+    this.ready = Promise.resolve(this)
+  }
+  get finished() {
+    if (!this.#finished) {
+      this.#finished = new Promise((ok, no) => { this.#resFin = ok; this.#rejFin = no })
+      if (this.playState === 'finished') { this.#settled = true; this.#resFin(this) }
+    }
+    return this.#finished
+  }
+  get startTime() { return this.#startTime }
+  set startTime(v) { this.#startTime = v == null ? null : Number(v) }
+  get currentTime() {
+    if (this.playState === 'running' && this.#startTime !== null) {
+      return (native.now() - this.#startTime) * this.playbackRate
+    }
+    return this.#currentTime
+  }
+  set currentTime(v) {
+    this.#currentTime = Number(v) || 0
+    if (this.playState === 'running') this.#startTime = native.now() - this.#currentTime / (this.playbackRate || 1)
+    this._apply(this.#currentTime)
+  }
+  #activeDuration() { return this.#timing.iterations === Infinity ? Infinity : this.#timing.duration * this.#timing.iterations }
+  _apply(localTime) {
+    const target = this.effect.target
+    if (!target || this.effect.pseudoElement || !this.#frames.length) return
+    const t = this.#timing, dur = t.duration, active = this.#activeDuration()
+    let raw
+    if (localTime < t.delay) {
+      if (t.fill !== 'backwards' && t.fill !== 'both') return
+      raw = 0
+    } else if (dur <= 0 || (active !== Infinity && localTime >= t.delay + active)) {
+      raw = 1
+    } else {
+      const elapsed = localTime - t.delay
+      const iter = Math.floor(elapsed / dur)
+      let frac = (elapsed % dur) / dur
+      if (t.direction === 'reverse' || (t.direction === 'alternate' && iter % 2 === 1) || (t.direction === 'alternate-reverse' && iter % 2 === 0)) {
+        frac = 1 - frac
+      }
+      raw = frac
+    }
+    const eased = this.#ease(Math.max(0, Math.min(1, raw)))
+    const frames = this.#frames
+    let a = frames[0], b = frames[frames.length - 1]
+    for (let i = 0; i < frames.length - 1; i++) {
+      if (eased >= frames[i].offset && eased <= frames[i + 1].offset) { a = frames[i]; b = frames[i + 1]; break }
+    }
+    const span = b.offset - a.offset
+    const seg = span > 0 ? Math.max(0, Math.min(1, (eased - a.offset) / span)) : (eased >= b.offset ? 1 : 0)
+    const keys = new Set([...Object.keys(a.props), ...Object.keys(b.props)])
+    for (const prop of keys) {
+      const va = a.props[prop] ?? b.props[prop], vb = b.props[prop] ?? a.props[prop]
+      const val = interpolateValue(va, vb, seg)
+      target.style.setProperty(prop, val)
+      this.#applied.add(prop)
+    }
+  }
+  _step(now) {
+    if (this.playState !== 'running') return
+    const ct = this.#startTime === null ? 0 : (now - this.#startTime) * this.playbackRate
+    this.#currentTime = ct
+    const end = this.#timing.delay + this.#activeDuration() + this.#timing.endDelay
+    this._apply(ct)
+    if (end !== Infinity && ((this.playbackRate >= 0 && ct >= end) || (this.playbackRate < 0 && ct <= 0))) {
+      this.finish()
+    }
+  }
+  play() {
+    if (this.playState === 'finished') this.#currentTime = 0
+    this.playState = 'running'
+    this.#startTime = native.now() - this.#currentTime / (this.playbackRate || 1)
+    animations.add(this)
+    this._apply(this.#currentTime)
+    if (this.#timing.duration <= 0 && this.#timing.delay <= 0 && this.#timing.iterations !== Infinity) {
+      microtask(() => { if (this.playState === 'running') this.finish() })
+    }
+  }
+  pause() {
+    if (this.playState === 'running') this.#currentTime = this.currentTime
+    this.playState = 'paused'
+    this.#startTime = null
+  }
+  finish() {
+    const end = this.#timing.delay + (this.#activeDuration() === Infinity ? this.#timing.duration : this.#activeDuration())
+    this.#currentTime = this.playbackRate < 0 ? 0 : end
+    this.#startTime = null
+    this.playState = 'finished'
+    this._apply(this.#currentTime)
+    if (this.#timing.fill !== 'forwards' && this.#timing.fill !== 'both') {
+      const target = this.effect.target
+      if (target && !this.effect.pseudoElement) for (const p of this.#applied) target.style.removeProperty(p)
+      animations.delete(this)
+    }
+    if (!this.#settled) {
+      this.#settled = true
+      if (this.#resFin) this.#resFin(this)
+    }
+    dispatch(this, new Event('finish'))
+  }
+  cancel() {
+    const wasActive = this.playState !== 'idle'
+    this.playState = 'idle'
+    this.#startTime = null
+    this.#currentTime = 0
+    animations.delete(this)
+    const target = this.effect.target
+    if (target && !this.effect.pseudoElement) for (const p of this.#applied) target.style.removeProperty(p)
+    this.#applied.clear()
+    if (!this.#settled) {
+      this.#settled = true
+      if (this.#rejFin) this.#rejFin(wrong('AbortError', 'The animation was aborted.'))
+    }
+    if (wasActive) dispatch(this, new Event('cancel'))
+  }
+  reverse() { this.playbackRate = -this.playbackRate; this.play() }
+  commitStyles() {
+    this._apply(this.currentTime)
+    this.#applied.clear()
+  }
+  persist() {}
+  updatePlaybackRate(r) {
+    if (this.playState === 'running') this.#currentTime = this.currentTime
+    this.playbackRate = Number(r)
+    if (this.playState === 'running') this.#startTime = native.now() - this.#currentTime / (this.playbackRate || 1)
+  }
+}
+handlers(Animation.prototype, ['finish', 'cancel', 'remove'])
+
+function animateElement(el, keyframes, options) {
+  const anim = new Animation(el, keyframes, options)
+  anim.play()
+  return anim
+}
+function getElementAnimations(el, subtree = false) {
+  const out = []
+  for (const a of animations) {
+    const t = a.effect.target
+    if (t === el || (subtree && t && el.contains(t))) out.push(a)
+  }
+  return out
+}
+function stepAnimations(now) {
+  if (!animations.size) return
+  for (const a of [...animations]) {
+    if (a.playState === 'running') a._step(now)
+  }
 }
 
 // --- timers -------------------------------------------------------------------------------
@@ -1296,6 +2285,7 @@ function ask(address, then) {
 // How many ms from `now` the next timer is due, 0 when a script waits for the next frame, or -1 when nothing waits
 function waiting(now) {
   if (frames.length) return 0
+  for (const a of animations) if (a.playState === 'running' && a.effect.target && a.effect.target.isConnected) return 0
   let soonest = asks.length ? now + 50 : Infinity
   for (const t of timers.values()) soonest = Math.min(soonest, t.at)
   return soonest === Infinity ? -1 : Math.max(0, soonest - now)
@@ -1306,6 +2296,7 @@ function tick(now) {
   const asked = asks
   asks = []
   for (const [address, then] of asked) ask(address, then)
+  stepAnimations(now)
   const waited = frames
   frames = []
   for (const {f} of waited) try { f(now) } catch (e) { report(e) }
@@ -1316,6 +2307,7 @@ function tick(now) {
     else t.at = Math.max(t.at + t.every, now)
     try { typeof t.f === 'function' ? t.f(...t.args) : (0, eval)(String(t.f)) } catch (e) { report(e) }
   }
+  checkObservers()
   return waiting(native.now())
 }
 
@@ -1422,10 +2414,233 @@ class Headers {
   [Symbol.iterator]() { return this.#all.entries() }
 }
 
+// --- streams & messaging (used by Next.js RSC hydration & React scheduler) ----------------
+
+class ReadableStream {
+  #source; #state = 'readable'; #queue = []; #reads = []; #reader = null; #error = undefined
+  #closed; #resolveClosed; #rejectClosed; #hwm; #pulling = false; #controller
+  constructor(source = {}, strategy = {}) {
+    this.#source = source || {}
+    this.#hwm = strategy && typeof strategy.highWaterMark === 'number' ? strategy.highWaterMark : 1
+    this.#closed = new Promise((ok, no) => { this.#resolveClosed = ok; this.#rejectClosed = no })
+    this.#closed.catch(() => {})
+    const self = this
+    this.#controller = {
+      get desiredSize() { return self.#state === 'errored' ? null : self.#state === 'closed' ? 0 : Math.max(0, self.#hwm - self.#queue.length) },
+      enqueue(chunk) {
+        if (self.#state !== 'readable') return
+        if (self.#reads.length) {
+          const req = self.#reads.shift()
+          req.resolve({value: chunk, done: false})
+        } else {
+          self.#queue.push(chunk)
+        }
+      },
+      close() {
+        if (self.#state !== 'readable') return
+        self.#state = 'closed'
+        while (self.#reads.length) self.#reads.shift().resolve({value: undefined, done: true})
+        self.#resolveClosed()
+      },
+      error(e) {
+        if (self.#state !== 'readable') return
+        self.#state = 'errored'
+        self.#error = e
+        self.#queue.length = 0
+        while (self.#reads.length) self.#reads.shift().reject(e)
+        self.#rejectClosed(e)
+      },
+    }
+    if (typeof this.#source.start === 'function') {
+      try {
+        const r = this.#source.start(this.#controller)
+        if (r && typeof r.then === 'function') r.catch(e => this.#controller.error(e))
+      } catch (e) { this.#controller.error(e) }
+    }
+  }
+  get locked() { return this.#reader !== null }
+  #pull() {
+    if (this.#pulling || this.#state !== 'readable' || typeof this.#source.pull !== 'function') return
+    this.#pulling = true
+    Promise.resolve().then(() => {
+      if (this.#state !== 'readable') { this.#pulling = false; return }
+      try {
+        const r = this.#source.pull(this.#controller)
+        Promise.resolve(r).then(() => { this.#pulling = false }, e => { this.#pulling = false; this.#controller.error(e) })
+      } catch (e) { this.#pulling = false; this.#controller.error(e) }
+    })
+  }
+  getReader() {
+    if (this.#reader) throw new TypeError('ReadableStream is locked')
+    const self = this
+    const reader = {
+      get closed() { return self.#closed },
+      read(view) {
+        if (self.#reader !== reader) return Promise.reject(new TypeError('Reader lock was released'))
+        if (self.#queue.length) {
+          const value = self.#queue.shift()
+          if (self.#queue.length < self.#hwm) self.#pull()
+          return Promise.resolve({value, done: false})
+        }
+        if (self.#state === 'closed') return Promise.resolve({value: undefined, done: true})
+        if (self.#state === 'errored') return Promise.reject(self.#error)
+        return new Promise((resolve, reject) => {
+          self.#reads.push({resolve, reject})
+          self.#pull()
+        })
+      },
+      cancel(reason) { return self.cancel(reason) },
+      releaseLock() { if (self.#reader === reader) self.#reader = null },
+    }
+    this.#reader = reader
+    return reader
+  }
+  cancel(reason) {
+    if (this.#state === 'closed') return Promise.resolve()
+    if (this.#state === 'errored') return Promise.reject(this.#error)
+    this.#queue.length = 0
+    this.#controller.close()
+    if (typeof this.#source.cancel === 'function') {
+      try { return Promise.resolve(this.#source.cancel(reason)) } catch (e) { return Promise.reject(e) }
+    }
+    return Promise.resolve()
+  }
+  pipeTo(dest) {
+    const reader = this.getReader(), writer = dest.getWriter()
+    const pump = () => reader.read().then(({value, done}) => {
+      if (done) { reader.releaseLock(); return writer.close().finally(() => writer.releaseLock()) }
+      return writer.write(value).then(pump)
+    }, e => { reader.releaseLock(); return writer.abort(e).finally(() => writer.releaseLock()).then(() => { throw e }) })
+    return pump()
+  }
+  pipeThrough(transform) {
+    this.pipeTo(transform.writable).catch(() => {})
+    return transform.readable
+  }
+  tee() {
+    const reader = this.getReader()
+    let c1, c2, reading = false
+    const pull = () => {
+      if (reading) return
+      reading = true
+      reader.read().then(({value, done}) => {
+        reading = false
+        if (done) { c1.close(); c2.close(); reader.releaseLock() }
+        else { c1.enqueue(value); c2.enqueue(value) }
+      }, e => { reading = false; c1.error(e); c2.error(e); reader.releaseLock() })
+    }
+    return [new ReadableStream({start(c) { c1 = c }, pull}), new ReadableStream({start(c) { c2 = c }, pull})]
+  }
+  [Symbol.asyncIterator]() {
+    const reader = this.getReader()
+    return {
+      next: () => reader.read(),
+      return: () => { reader.releaseLock(); return Promise.resolve({value: undefined, done: true}) },
+      [Symbol.asyncIterator]() { return this },
+    }
+  }
+}
+
+class WritableStream {
+  #sink; #locked = false; #state = 'writable'; #error = undefined
+  #closed; #resolveClosed; #rejectClosed
+  constructor(sink = {}) {
+    this.#sink = sink || {}
+    this.#closed = new Promise((ok, no) => { this.#resolveClosed = ok; this.#rejectClosed = no })
+    this.#closed.catch(() => {})
+    if (typeof this.#sink.start === 'function') {
+      try { this.#sink.start({error: e => { this.#state = 'errored'; this.#error = e; this.#rejectClosed(e) }}) } catch (e) { this.#state = 'errored'; this.#error = e }
+    }
+  }
+  get locked() { return this.#locked }
+  getWriter() {
+    if (this.#locked) throw new TypeError('WritableStream is locked')
+    this.#locked = true
+    const self = this
+    return {
+      get closed() { return self.#closed },
+      get ready() { return self.#state === 'errored' ? Promise.reject(self.#error) : Promise.resolve() },
+      get desiredSize() { return self.#state === 'writable' ? 1 : 0 },
+      write(chunk) {
+        if (self.#state === 'errored') return Promise.reject(self.#error)
+        if (typeof self.#sink.write === 'function') {
+          try { return Promise.resolve(self.#sink.write(chunk, {error: e => { self.#state = 'errored'; self.#error = e }})) }
+          catch (e) { self.#state = 'errored'; self.#error = e; return Promise.reject(e) }
+        }
+        return Promise.resolve()
+      },
+      close() {
+        self.#state = 'closed'
+        const p = typeof self.#sink.close === 'function' ? Promise.resolve().then(() => self.#sink.close()) : Promise.resolve()
+        return p.then(() => self.#resolveClosed(), e => { self.#rejectClosed(e); throw e })
+      },
+      abort(reason) {
+        self.#state = 'errored'; self.#error = reason
+        const p = typeof self.#sink.abort === 'function' ? Promise.resolve().then(() => self.#sink.abort(reason)) : Promise.resolve()
+        return p.then(() => self.#rejectClosed(reason))
+      },
+      releaseLock() { self.#locked = false },
+    }
+  }
+}
+
+class TransformStream {
+  constructor(transformer = {}) {
+    let controller
+    this.readable = new ReadableStream({start(c) { controller = c }})
+    this.writable = new WritableStream({
+      start() { if (typeof transformer.start === 'function') return transformer.start(controller) },
+      write(chunk) {
+        if (typeof transformer.transform === 'function') return transformer.transform(chunk, controller)
+        controller.enqueue(chunk)
+      },
+      close() {
+        const p = typeof transformer.flush === 'function' ? Promise.resolve(transformer.flush(controller)) : Promise.resolve()
+        return p.then(() => controller.close())
+      },
+      abort(reason) { controller.error(reason) },
+    })
+  }
+}
+
+class MessagePort extends EventTarget {
+  #other = null; #closed = false
+  constructor() { super() }
+  _link(other) { this.#other = other }
+  postMessage(data) {
+    if (this.#closed || !this.#other || this.#other.#closed) return
+    const target = this.#other
+    setTimeout(() => {
+      if (target.#closed) return
+      dispatch(target, new MessageEvent('message', {data}))
+    }, 0)
+  }
+  start() {}
+  close() { this.#closed = true }
+}
+handlers(MessagePort.prototype, ['message', 'messageerror'])
+
+class MessageChannel {
+  constructor() {
+    this.port1 = new MessagePort()
+    this.port2 = new MessagePort()
+    this.port1._link(this.port2)
+    this.port2._link(this.port1)
+  }
+}
+
+class BroadcastChannel extends EventTarget {
+  constructor(name) { super(); this.name = String(name) }
+  postMessage() {}
+  close() {}
+}
+handlers(BroadcastChannel.prototype, ['message', 'messageerror'])
+
 class Response {
-  #body
+  #body; #stream = null
   constructor(body = '', init = {}) {
-    this.#body = body == null ? '' : String(body)
+    if (body instanceof ReadableStream) { this.#stream = body; this.#body = '' }
+    else this.#body = body == null ? '' : String(body)
     this.status = init.status ?? 200
     this.statusText = init.statusText ?? (this.status === 200 ? 'OK' : '')
     this.ok = this.status >= 200 && this.status < 300
@@ -1435,10 +2650,27 @@ class Response {
     this.type = 'basic'
     this.bodyUsed = false
   }
-  text() { return Promise.resolve(this.#body) }
+  get body() {
+    if (this.#stream) return this.#stream
+    const text = this.#body
+    return this.#stream = new ReadableStream({start(c) { if (text.length) c.enqueue(new TextEncoder().encode(text)); c.close() }})
+  }
+  text() {
+    if (this.#stream && !this.#body) {
+      const reader = this.#stream.getReader(), dec = new TextDecoder()
+      let out = ''
+      const read = () => reader.read().then(({value, done}) => {
+        if (done) return out + dec.decode()
+        out += typeof value === 'string' ? value : dec.decode(value, {stream: true})
+        return read()
+      })
+      return read()
+    }
+    return Promise.resolve(this.#body)
+  }
   json() { return this.text().then(JSON.parse) }
   clone() { return new Response(this.#body, this) }
-  arrayBuffer() { return Promise.reject(new TypeError('Only text() and json() can read what was fetched here')) }
+  arrayBuffer() { return this.text().then(t => new TextEncoder().encode(t).buffer) }
   blob() { return this.arrayBuffer() }
 }
 
@@ -1773,9 +3005,39 @@ class TextDecoder {
   }
 }
 
+const CSS_PROPS = new Set([
+  'display', 'position', 'top', 'right', 'bottom', 'left', 'inset', 'z-index', 'float', 'clear', 'overflow', 'overflow-x', 'overflow-y',
+  'box-sizing', 'width', 'height', 'min-width', 'max-width', 'min-height', 'max-height', 'aspect-ratio',
+  'margin', 'margin-top', 'margin-right', 'margin-bottom', 'margin-left', 'padding', 'padding-top', 'padding-right', 'padding-bottom', 'padding-left',
+  'border', 'border-width', 'border-style', 'border-color', 'border-radius', 'border-top-left-radius', 'border-top-right-radius',
+  'border-bottom-right-radius', 'border-bottom-left-radius', 'border-collapse', 'outline', 'box-shadow', 'text-shadow',
+  'background', 'background-color', 'background-image', 'background-size', 'background-position', 'background-repeat', 'background-clip',
+  'color', 'opacity', 'visibility', 'mix-blend-mode', 'isolation', 'filter', 'backdrop-filter', '-webkit-backdrop-filter', 'clip-path', 'mask',
+  'font', 'font-family', 'font-size', 'font-weight', 'font-style', 'line-height', 'letter-spacing', 'word-spacing',
+  'text-align', 'text-decoration', 'text-transform', 'text-overflow', 'white-space', 'word-break', 'overflow-wrap', 'direction',
+  'flex', 'flex-direction', 'flex-wrap', 'flex-flow', 'flex-grow', 'flex-shrink', 'flex-basis', 'justify-content', 'align-items', 'align-self', 'align-content', 'order', 'gap', 'row-gap', 'column-gap',
+  'grid', 'grid-template', 'grid-template-columns', 'grid-template-rows', 'grid-column', 'grid-row', 'grid-area', 'grid-auto-flow', 'place-items', 'place-content',
+  'transform', 'transform-origin', 'translate', 'rotate', 'scale', 'transition', 'transition-property', 'transition-duration', 'transition-timing-function', 'transition-delay',
+  'animation', 'animation-name', 'animation-duration', 'animation-timing-function', 'animation-delay', 'animation-iteration-count', 'animation-fill-mode',
+  'object-fit', 'object-position', 'cursor', 'pointer-events', 'user-select', 'will-change', 'appearance', 'container-type', 'container-name', 'content', 'accent-color',
+])
 const CSS = {
   escape(text) { return String(text).replace(/[^a-zA-Z0-9_ -￿-]/g, c => '\\' + c).replace(/^(-?)(\d)/, (_, dash, d) => dash + '\\3' + d + ' ') },
-  supports() { return false },
+  supports(prop, value) {
+    if (arguments.length === 1) {
+      const text = String(prop).trim().replace(/^\((.*)\)$/, '$1').trim()
+      const colon = text.indexOf(':')
+      if (colon < 1) return false
+      return CSS.supports(text.slice(0, colon), text.slice(colon + 1))
+    }
+    const p = String(prop).trim().toLowerCase(), v = String(value ?? '').trim()
+    if (!p || !v) return false
+    if (p.startsWith('--')) return true
+    if (!CSS_PROPS.has(p)) return false
+    if (p === 'display') return /^(block|inline|inline-block|flex|inline-flex|grid|inline-grid|none|contents|flow-root|table|table-row|table-cell|list-item)$/i.test(v)
+    if (p === 'position') return /^(static|relative|absolute|fixed|sticky|-webkit-sticky)$/i.test(v)
+    return true
+  },
 }
 
 const crypto = {
@@ -1798,11 +3060,23 @@ function matchMedia(query) {
   return Object.assign(list, {media: String(query), matches: native.media(String(query)), onchange: null, addListener() {}, removeListener() {}})
 }
 
+let clipboardText = ''
 const navigator = {
   userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Ladder', appName: 'Netscape', appVersion: '5.0',
   vendor: 'Apple Computer, Inc.', platform: 'MacIntel', product: 'Gecko', language: 'en', languages: ['en'], onLine: true, cookieEnabled: false,
   hardwareConcurrency: 4, maxTouchPoints: 0, doNotTrack: null, javaEnabled: () => false, sendBeacon: () => false,
+  clipboard: {
+    writeText(text) { clipboardText = String(text ?? ''); return Promise.resolve() },
+    readText() { return Promise.resolve(clipboardText) },
+  },
 }
+const visualViewport = Object.defineProperties(new EventTarget(), Object.getOwnPropertyDescriptors({
+  get offsetLeft() { return 0 }, get offsetTop() { return 0 },
+  get pageLeft() { return 0 }, get pageTop() { return native.scroll() },
+  get width() { return native.window()[0] }, get height() { return native.window()[1] },
+  get scale() { return 1 },
+  onresize: null, onscroll: null,
+}))
 
 const performance = {timeOrigin: Date.now() - native.now(), now: () => native.now(), mark() {}, measure() {}, clearMarks() {}, clearMeasures() {},
   getEntries: () => [], getEntriesByType: () => [], getEntriesByName: () => []}
@@ -1832,7 +3106,7 @@ function upgrade(e) {
   Object.setPrototypeOf(e, d.C.prototype)
   upgrading = e
   try { new d.C() } catch (err) { report(err) } finally { upgrading = null }
-  for (const name of d.watched) { const v = native.attr(e[ID], name); if (v != null) changed(e, name, null, v) }
+  for (const name of d.watched) { const v = e.getAttribute(name); if (v != null) changed(e, name, null, v) }
   if (e.isConnected) connect(e)
 }
 
@@ -1920,7 +3194,7 @@ function click(target, x, y) {
 function submit(form, by) {
   const event = new Event('submit', {bubbles: true, cancelable: true})
   event.submitter = by
-  if (dispatch(form, event)) native.send(form[ID], by ? by[ID] : 0)
+  if (dispatch(form, event)) { flush(); native.send(form[ID], by ? by[ID] : 0) }
 }
 
 // How far down a script asks the page to be scrolled: `scrollTo(0, 400)` or `scrollTo({top: 400})`
@@ -1931,6 +3205,14 @@ function scrollBy(x, y) { native.scrollTo(native.scroll() + down(x, y)) }
 // --- the window ---------------------------------------------------------------------------
 
 document = Object.create(Document.prototype)
+document[PARENT] = null
+document[FIRST] = null
+document[LAST] = null
+document[PREV] = null
+document[NEXT] = null
+document[CONNECTED] = true
+rootEl = hydrate(initial[0], initial[1])
+link(document, rootEl, null)
 
 const sized = i => ({configurable: true, enumerable: true, get: () => native.window()[i], set() {}})
 const still = {configurable: true, enumerable: true, get: () => 0, set() {}}
@@ -1942,7 +3224,7 @@ Object.defineProperties(global, {
 })
 
 Object.assign(global, {
-  window: global, self: global, top: global, parent: global, frames: global, document, navigator, history, console, performance, crypto, customElements, CSS,
+  window: global, self: global, top: global, parent: global, frames: global, document, navigator, visualViewport, history, console, performance, crypto, customElements, CSS,
   localStorage: new Storage(), sessionStorage: new Storage(), devicePixelRatio: 2, length: 0, closed: false, name: '', origin: location.origin, isSecureContext: true,
   screen: {get width() { return native.window()[0] }, get height() { return native.window()[1] }, get availWidth() { return native.window()[0] },
     get availHeight() { return native.window()[1] }, colorDepth: 24, pixelDepth: 24, orientation: {type: 'landscape-primary', angle: 0}},
@@ -1972,9 +3254,10 @@ Object.assign(global, {
     if (value !== undefined) o.value = value
     return o
   },
-  Event, CustomEvent, UIEvent, MouseEvent, PointerEvent, WheelEvent, KeyboardEvent, FocusEvent, InputEvent, ErrorEvent, EventTarget, DOMException,
-  Node, CharacterData, Text, Comment, DocumentFragment, Element, HTMLElement, SVGElement, Document, HTMLDocument: Document, NodeList, HTMLCollection,
-  DOMTokenList, NodeFilter, TreeWalker, Range, MutationObserver, IntersectionObserver, ResizeObserver, URL, URLSearchParams, Headers, Request, Response,
+  Event, CustomEvent, UIEvent, MouseEvent, PointerEvent, WheelEvent, KeyboardEvent, FocusEvent, InputEvent, ErrorEvent, MessageEvent, EventTarget, DOMException,
+  Node, CharacterData, Text, Comment, DocumentFragment, ShadowRoot, Element, HTMLElement, SVGElement, Document, HTMLDocument: Document, NodeList, HTMLCollection,
+  DOMTokenList, DOMRect, DOMRectReadOnly, NodeFilter, TreeWalker, Range, MutationObserver, IntersectionObserver, ResizeObserver, URL, URLSearchParams, Headers, Request, Response,
+  ReadableStream, WritableStream, TransformStream, MessageChannel, MessagePort, BroadcastChannel, Animation,
   XMLHttpRequest, AbortController, AbortSignal, Storage, TextEncoder, TextDecoder, CSSStyleSheet,
 })
 handlers(global)
@@ -1982,48 +3265,115 @@ handlers(global)
 // --- what Julia calls ---------------------------------------------------------------------
 
 return {
-  tick,
+  flush,
+  tick(now) { try { return tick(now) } finally { flush() } },
   waiting: () => waiting(native.now()),
   // A click at a point of the page, on the element with the number `id`, or on the element that has the mouse to itself
-  click: (id, x, y) => click(holder() ?? wrap(id) ?? document.body ?? document, x, y),
+  click(id, x, y) { try { return click(holder() ?? wrap(id) ?? document.body ?? document, x, y) } finally { flush() } },
   // Any other event, on the element with the number `id`, or on the window when it's 0. The page hears of a scroll on its document.
   fire(id, type, init) {
-    const C = type === 'wheel' ? WheelEvent : /^(mouse|dblclick|contextmenu)/.test(type) ? MouseEvent : /^key/.test(type) ? KeyboardEvent : Event
-    let target = id ? wrap(id) : type === 'scroll' ? document : global
-    if (holder() && MOUSING.test(type)) {
-      if (CROSSING.test(type)) return true
-      target = locked
-    }
-    return dispatch(target, new C(type, init ?? (type === 'scroll' ? {bubbles: true} : {})))
+    try {
+      const isPointer = /^pointer/.test(type)
+      const C = type === 'wheel' ? WheelEvent : isPointer ? PointerEvent : /^(mouse|dblclick|contextmenu)/.test(type) ? MouseEvent : /^key/.test(type) ? KeyboardEvent : Event
+      let target = id ? wrap(id) : type === 'scroll' ? document : global
+      if (holder() && MOUSING.test(type)) {
+        if (CROSSING.test(type)) return true
+        target = locked
+      } else if (isPointer) {
+        const pid = Number(init && init.pointerId != null ? init.pointerId : 1)
+        const cap = captured.get(pid)
+        if (cap) {
+          if (cap.isConnected) target = cap
+          else captured.delete(pid)
+        }
+      }
+      const ok = dispatch(target, new C(type, init ?? (type === 'scroll' ? {bubbles: true} : {})))
+      if (type === 'pointerup' || type === 'pointercancel') {
+        const pid = Number(init && init.pointerId != null ? init.pointerId : 1)
+        const cap = captured.get(pid)
+        if (cap) cap.releasePointerCapture(pid)
+      }
+      return ok
+    } finally { flush() }
+  },
+  // The mouse/pointer crossed from element `oldId` to `newId`: fires pointerout/mouseout, pointerleave/mouseleave, pointerover/mouseover, pointerenter/mouseenter
+  crossing(oldId, newId, init) {
+    try {
+      if (holder()) return
+      const oldEl = oldId ? wrap(oldId) : null
+      const newEl = newId ? wrap(newId) : null
+      if (oldEl === newEl) return
+      const base = init || {}
+      const outInit = Object.assign({}, base, {bubbles: true, cancelable: true, relatedTarget: newEl})
+      const leaveInit = Object.assign({}, base, {bubbles: false, cancelable: false, relatedTarget: newEl})
+      const overInit = Object.assign({}, base, {bubbles: true, cancelable: true, relatedTarget: oldEl})
+      const enterInit = Object.assign({}, base, {bubbles: false, cancelable: false, relatedTarget: oldEl})
+      if (oldEl) {
+        dispatch(oldEl, new PointerEvent('pointerout', outInit))
+        dispatch(oldEl, new MouseEvent('mouseout', outInit))
+        for (let n = oldEl; n instanceof Element; n = n[PARENT]) {
+          if (newEl && n.contains(newEl)) break
+          dispatch(n, new PointerEvent('pointerleave', leaveInit))
+          dispatch(n, new MouseEvent('mouseleave', leaveInit))
+        }
+      }
+      if (newEl) {
+        dispatch(newEl, new PointerEvent('pointerover', overInit))
+        dispatch(newEl, new MouseEvent('mouseover', overInit))
+        const entered = []
+        for (let n = newEl; n instanceof Element; n = n[PARENT]) {
+          if (oldEl && n.contains(oldEl)) break
+          entered.push(n)
+        }
+        for (let i = entered.length - 1; i >= 0; i--) {
+          dispatch(entered[i], new PointerEvent('pointerenter', enterInit))
+          dispatch(entered[i], new MouseEvent('mouseenter', enterInit))
+        }
+      }
+    } finally { flush() }
   },
   // The number of the element that has the mouse to itself, or 0
   locked: () => holder() ? locked[ID] : 0,
   // Julia takes the mouse back, as Esc does
-  unlock,
+  unlock() { try { unlock() } finally { flush() } },
   // The element with the number `id` gets the keyboard, or with 0 the element that has it loses it
   focus(id) {
-    const e = id ? wrap(id) : null
-    if (e && typeof e.focus === 'function') e.focus()
-    else if (focused) focused.blur()
+    try {
+      const e = id ? wrap(id) : null
+      if (e && typeof e.focus === 'function') e.focus()
+      else if (focused) focused.blur()
+    } finally { flush() }
   },
   // The text `value` was typed into the field with the number `id`
   input(id, value) {
-    const field = wrap(id)
-    field.value = value
-    dispatch(field, new InputEvent('input', {bubbles: true}))
+    try {
+      const field = wrap(id)
+      field.value = value
+      dispatch(field, new InputEvent('input', {bubbles: true}))
+    } finally { flush() }
   },
   // The form with the number `id` is sent, by the button with the number `by`, or by the Return key with 0
-  submit(id, by) { submit(wrap(id), by ? wrap(by) : null) },
+  submit(id, by) { try { submit(wrap(id), by ? wrap(by) : null) } finally { flush() } },
+  // Select `optionId` in `<select>` `listId`
+  select(listId, optionId) {
+    try {
+      const list = wrap(listId), chosen = wrap(optionId)
+      if (!list) return
+      for (const o of list.options) o.selected = (o === chosen)
+    } finally { flush() }
+  },
   // The <script> with the number `id` starts to run, or with 0 none runs now
   script(id) { running = id ? wrap(id) : null },
   // The page is read and its scripts have run
   ready() {
-    state = 'interactive'
-    dispatch(document, new Event('readystatechange'))
-    dispatch(document, new Event('DOMContentLoaded', {bubbles: true}))
-    state = 'complete'
-    dispatch(document, new Event('readystatechange'))
-    dispatch(global, new Event('load'))
+    try {
+      state = 'interactive'
+      dispatch(document, new Event('readystatechange'))
+      dispatch(document, new Event('DOMContentLoaded', {bubbles: true}))
+      state = 'complete'
+      dispatch(document, new Event('readystatechange'))
+      dispatch(global, new Event('load'))
+    } finally { flush() }
   },
   // A promise failed and no script took the failure
   rejected(promise, reason) { report(reason) },

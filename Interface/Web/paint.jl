@@ -184,7 +184,7 @@ see-through, mixed with what's under it as `blend` says, and changed by
 `effects`. `bounds` is the rectangle that the piece is in, or nothing when
 that isn't known.
 """
-struct Layer <: Item
+mutable struct Layer <: Item
   opacity::Float64
   blend::Symbol
   effects::Vector{Effect}
@@ -193,7 +193,7 @@ end
 struct Unlayer <: Item end
 
 "From here to the `Unmove` that matches, what's drawn is moved, turned or made bigger: the six numbers are those of CSS's matrix()"
-struct Move <: Item
+mutable struct Move <: Item
   m::NTuple{6,Float64}
 end
 struct Unmove <: Item end
@@ -241,9 +241,11 @@ mutable struct List
   place_mark::Int                             # how many places there were when `heading`'s own box was noted
   link_mark::Int                              # and how many links
   pinned::Int                                 # how many `position: fixed` boxes are open
+  composited::IdDict{Element,Tuple{Union{Move,Nothing},Union{Layer,Nothing},Box,Float64,Float64}}   # fast-path transform/opacity handles
 end
 List(items, links, words, wide, tall, background, pictures, before, line, behind, clips, orders, heading, mark, still, corners, matrix, met, base, places, floats, now, seen) =
-  List(items, links, words, wide, tall, background, pictures, before, line, behind, clips, orders, heading, mark, still, corners, matrix, met, base, places, floats, now, seen, 0, 0, 0)
+  List(items, links, words, wide, tall, background, pictures, before, line, behind, clips, orders, heading, mark, still, corners, matrix, met, base, places, floats, now, seen, 0, 0, 0,
+       IdDict{Element,Tuple{Union{Move,Nothing},Union{Layer,Nothing},Box,Float64,Float64}}())
 
 const SAME = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
 "The move `a` after the move `b`"
@@ -816,11 +818,16 @@ piece!(l::List, b::Box, ox, oy) = begin
   append!(l.links, made_links)
   # The piece, in what changes how it's drawn
   pin && push!(l.items, Pin())
-  m == SAME || push!(l.items, Move(m))
+  mv = m == SAME ? nothing : Move(m)
+  mv === nothing || push!(l.items, mv)
   shape = isempty(s.clippath) ? nothing : cut_shape(s.clippath, w, h, s.size)
   shape === nothing || push!(l.items, Clip(x + shape[1], y + shape[2], shape[3], shape[4], shape[5], shape[6]))
   layered = s.opacity < 1 || s.blend != :normal || !isempty(s.filter) || !isempty(s.mask)
-  layered && push!(l.items, Layer(s.opacity, s.blend, s.filter, isempty(s.filter) ? bounds(made) : nothing))
+  lay = layered ? Layer(s.opacity, s.blend, s.filter, isempty(s.filter) ? bounds(made) : nothing) : nothing
+  lay === nothing || push!(l.items, lay)
+  if b.element !== nothing && (mv !== nothing || lay !== nothing)
+    l.composited[b.element] = (mv, lay, b, x, y)
+  end
   append!(l.items, made)
   if !isempty(s.mask)
     # Only what's under the mask's picture stays
@@ -829,9 +836,9 @@ piece!(l::List, b::Box, ox, oy) = begin
     backdrop!(l, mask, 1, (x, y, w, h), (x, y, w, h), SQUARE)
     push!(l.items, Unlayer())
   end
-  layered && push!(l.items, Unlayer())
+  lay === nothing || push!(l.items, Unlayer())
   shape === nothing || push!(l.items, Unclip())
-  m == SAME || push!(l.items, Unmove())
+  mv === nothing || push!(l.items, Unmove())
   pin && push!(l.items, Unpin())
   nothing
 end
@@ -1521,12 +1528,13 @@ paint!(canvas, g::Glyphs) = begin
 end
 
 const SAMPLING = Skia.sk_sampling_options_t(0, false, Skia.sk_cubic_resampler_t(0f0, 0f0), Skia.SK_FILTER_MODE_LINEAR, Skia.SK_MIPMAP_MODE_LINEAR)
+const LINEAR_NO_MIP = Skia.sk_sampling_options_t(0, false, Skia.sk_cubic_resampler_t(0f0, 0f0), Skia.SK_FILTER_MODE_LINEAR, Skia.sk_mipmap_mode_t(0))
 const NEAREST = Skia.sk_sampling_options_t(0, false, Skia.sk_cubic_resampler_t(0f0, 0f0), Skia.SK_FILTER_MODE_NEAREST, Skia.sk_mipmap_mode_t(0))
 
-draw_image(canvas, image, x, y, w, h; sharp=false) = begin
+draw_image(canvas, image, x, y, w, h; sharp=false, sampling=sharp ? NEAREST : SAMPLING) = begin
   src = rect(0, 0, Skia.sk_image_get_width(image), Skia.sk_image_get_height(image))
   with_paint(0xffffffff) do paint
-    Skia.sk_canvas_draw_image_rect(canvas, image, src, rect(x, y, w, h), Ref(sharp ? NEAREST : SAMPLING), paint, Skia.SRC_RECT_CONSTRAINT_FAST)
+    Skia.sk_canvas_draw_image_rect(canvas, image, src, rect(x, y, w, h), Ref(sampling), paint, Skia.SRC_RECT_CONSTRAINT_FAST)
   end
 end
 
@@ -1646,9 +1654,9 @@ shader(g::Blend, x, y, w, h, em) = begin
   end
 end
 
-"A picture of one tile of a gradient, `w` by `h` px, with two pixels to the px"
-tile(g::Blend, w, h, em) = begin
-  k = min(2.0, 2048 / max(w, h))
+"A picture of one tile of a gradient, `w` by `h` px, with up to `max_scale` pixels to the px"
+tile(g::Blend, w, h, em; max_scale=2.0, max_dim=2048) = begin
+  k = min(Float64(max_scale), max_dim / max(w, h))
   pw, ph = max(1, ceil(Int, w * k)), max(1, ceil(Int, h * k))
   info = Ref(Skia.sk_image_info_t(C_NULL, Skia.SK_COLOR_TYPE_RGBA_8888, Skia.SK_ALPHA_TYPE_PREMUL, pw, ph))
   GC.@preserve info begin
@@ -1671,6 +1679,90 @@ tile(g::Blend, w, h, em) = begin
   end
 end
 
+# Bounded cache of rasterized large radial/conic gradients so Skia CPU doesn't re-evaluate millions of sqrt() pixels per frame
+const GRADIENT_CACHE = Dict{Any,Ptr{Cvoid}}()
+const GRADIENT_KEYS = Any[]
+
+cached_gradient(g::Blend, tw::Float64, th::Float64, em::Float64) = begin
+  smooth_large = g.kind != :linear && !g.again && tw * th >= 65_536
+  key = (g.kind, g.again, g.angle, g.cx, g.cy, g.size, g.colors, g.stops, round(Int, tw), round(Int, th), round(em; digits=1), smooth_large)
+  img = get(GRADIENT_CACHE, key, C_NULL)
+  img != C_NULL && return img
+  img = smooth_large ? tile(g, tw, th, em; max_scale=0.5, max_dim=512) : tile(g, tw, th, em; max_scale=1.0, max_dim=1024)
+  img == C_NULL && return C_NULL
+  if length(GRADIENT_KEYS) >= 64
+    old = popfirst!(GRADIENT_KEYS)
+    old_img = pop!(GRADIENT_CACHE, old, C_NULL)
+    old_img != C_NULL && Skia.sk_image_unref(old_img)
+  end
+  GRADIENT_CACHE[key] = img
+  push!(GRADIENT_KEYS, key)
+  img
+end
+
+"True when `b` is a large non-repeating gradient backing eligible for composite caching"
+@inline cacheable_gradient_backing(b::Backing) =
+  b.source isa Blend && !(b.source::Blend).again && b.gx == 0 && b.gy == 0 && b.w * b.h >= 65_536 && b.tw * b.th >= 65_536
+
+"Composite a stack of 1+ gradient `Backing` items sharing `(x, y, w, h, radii)` into one cached SkImage and blit it"
+paint_gradient_stack!(canvas, items::Vector{Item}, a::Int, z::Int) = begin
+  b0 = items[a]::Backing
+  w, h = b0.w, b0.h
+  key = (:stack, round(Int, w), round(Int, h),
+         Tuple((g = (items[k]::Backing).source::Blend; bk = items[k]::Backing;
+                (g.kind, g.angle, g.cx, g.cy, g.size, g.colors, g.stops,
+                 round(bk.ox - bk.x; digits=1), round(bk.oy - bk.y; digits=1),
+                 round(bk.tw; digits=1), round(bk.th; digits=1), bk.repeat, round(bk.em; digits=1)))
+               for k in a:z))
+  img = get(GRADIENT_CACHE, key, C_NULL)
+  if img == C_NULL
+    k = min(0.5, 512.0 / max(w, h))
+    pw, ph = max(1, ceil(Int, w * k)), max(1, ceil(Int, h * k))
+    info = Ref(Skia.sk_image_info_t(C_NULL, Skia.SK_COLOR_TYPE_RGBA_8888, Skia.SK_ALPHA_TYPE_PREMUL, pw, ph))
+    img = GC.@preserve info begin
+      surface = Skia.sk_surface_make_raster_n32_premul(pointer_from_objref(info), C_NULL)
+      if surface == C_NULL
+        C_NULL
+      else
+        sc = Skia.sk_surface_get_canvas(surface)
+        Skia.sk_canvas_clear(sc, 0x00000000)
+        Skia.sk_canvas_scale(sc, Float32(pw / w), Float32(ph / h))
+        for idx in a:z
+          bk = items[idx]::Backing
+          g = bk.source::Blend
+          made = shader(g, bk.ox - bk.x, bk.oy - bk.y, bk.tw, bk.th, bk.em)
+          if made != C_NULL
+            with_paint(0xffffffff) do paint
+              Skia.sk_paint_set_shader(paint, made)
+              Skia.sk_canvas_draw_rect(sc, rect(0, 0, w, h), paint)
+            end
+            Skia.sk_shader_unref(made)
+          end
+        end
+        snap = Skia.sk_surface_make_image_snapshot(surface)
+        Skia.sk_surface_unref(surface)
+        Ptr{Cvoid}(snap)
+      end
+    end
+    if img != C_NULL
+      if length(GRADIENT_KEYS) >= 64
+        old = popfirst!(GRADIENT_KEYS)
+        old_img = pop!(GRADIENT_CACHE, old, C_NULL)
+        old_img != C_NULL && Skia.sk_image_unref(old_img)
+      end
+      GRADIENT_CACHE[key] = img
+      push!(GRADIENT_KEYS, key)
+    end
+  end
+  if img != C_NULL
+    Skia.sk_canvas_save(canvas)
+    clip_shape(canvas, b0.x, b0.y, b0.w, b0.h, b0.radii)
+    draw_image(canvas, img, b0.x, b0.y, b0.w, b0.h; sampling=LINEAR_NO_MIP)
+    Skia.sk_canvas_restore(canvas)
+  end
+  nothing
+end
+
 paint!(canvas, i::Backing) = begin
   Skia.sk_canvas_save(canvas)
   clip_shape(canvas, i.x, i.y, i.w, i.h, i.radii)
@@ -1679,32 +1771,38 @@ paint!(canvas, i::Backing) = begin
   # One tile that covers the box, or that isn't drawn again, is drawn as it is
   once = (!across || (i.ox <= i.x + 0.01 && i.ox + tw >= i.x + i.w - 0.01)) && (!down || (i.oy <= i.y + 0.01 && i.oy + th >= i.y + i.h - 0.01))
   if i.source isa Blend && once
-    made = shader(i.source, i.ox, i.oy, tw, th, i.em)
-    if made != C_NULL
-      with_paint(0xffffffff) do paint
-        Skia.sk_paint_set_shader(paint, made)
-        Skia.sk_canvas_draw_rect(canvas, rect(i.ox, i.oy, tw, th), paint)
+    if i.source.kind != :linear && tw * th >= 16_384
+      img = cached_gradient(i.source, tw, th, i.em)
+      img != C_NULL && draw_image(canvas, img, i.ox, i.oy, tw, th; sampling=LINEAR_NO_MIP)
+    else
+      made = shader(i.source, i.ox, i.oy, tw, th, i.em)
+      if made != C_NULL
+        with_paint(0xffffffff) do paint
+          Skia.sk_paint_set_shader(paint, made)
+          Skia.sk_canvas_draw_rect(canvas, rect(i.ox, i.oy, tw, th), paint)
+        end
+        Skia.sk_shader_unref(made)
       end
-      Skia.sk_shader_unref(made)
     end
   else
-    image = i.source isa Blend ? (i.tile == C_NULL && (i.tile = tile(i.source, tw, th, i.em)); i.tile) : i.source
+    image = i.source isa Blend ? cached_gradient(i.source, tw, th, i.em) : i.source
+    samp = i.source isa Blend ? LINEAR_NO_MIP : SAMPLING
     if image != C_NULL
       if once
-        draw_image(canvas, image, i.ox, i.oy, tw, th)
+        draw_image(canvas, image, i.ox, i.oy, tw, th; sampling=samp)
       elseif i.gx > 0 || i.gy > 0
         # Tiles with room between them
         sx, sy = tw + i.gx, th + i.gy
         x0 = across ? i.ox - ceil((i.ox - i.x) / sx) * sx : i.ox
         y0 = down ? i.oy - ceil((i.oy - i.y) / sy) * sy : i.oy
         for r in 0:(down ? min(400, ceil(Int, (i.y + i.h - y0) / sy)) : 1)-1, c in 0:(across ? min(400, ceil(Int, (i.x + i.w - x0) / sx)) : 1)-1
-          draw_image(canvas, image, x0 + c * sx, y0 + r * sy, tw, th)
+          draw_image(canvas, image, x0 + c * sx, y0 + r * sy, tw, th; sampling=samp)
         end
       else
         iw, ih = Skia.sk_image_get_width(image), Skia.sk_image_get_height(image)
         m = (tw / iw, 0.0, 0.0, th / ih, i.ox, i.oy)
         # 3 is Skia's way to draw nothing outside the one tile
-        made = Skia.sk_image_make_shader(image, Skia.sk_tile_mode_t(across ? 1 : 3), Skia.sk_tile_mode_t(down ? 1 : 3), Ref(SAMPLING), skia(m))
+        made = Skia.sk_image_make_shader(image, Skia.sk_tile_mode_t(across ? 1 : 3), Skia.sk_tile_mode_t(down ? 1 : 3), Ref(samp), skia(m))
         with_paint(0xffffffff) do paint
           Skia.sk_paint_set_shader(paint, made)
           Skia.sk_canvas_draw_rect(canvas, rect(i.x, i.y, i.w, i.h), paint)
@@ -1898,7 +1996,7 @@ paint!(canvas, c::Clip) = begin
   end
 end
 paint!(canvas, ::Unclip) = Skia.sk_canvas_restore(canvas)
-paint!(canvas, m::Move) = (Skia.sk_canvas_save(canvas); Skia.sk_canvas_concat(canvas, skia(m.m)); nothing)
+paint!(canvas, m::Move) = (Skia.sk_canvas_save(canvas); m.m == SAME || Skia.sk_canvas_concat(canvas, skia(m.m)); nothing)
 paint!(canvas, ::Unmove) = Skia.sk_canvas_restore(canvas)
 
 const BLENDS = Dict(:normal => 3, :dst_in => 6, :plus => 12, :screen => 14, :overlay => 15, :darken => 16, :lighten => 17, :color_dodge => 18, :color_burn => 19,
@@ -1962,6 +2060,10 @@ filters(effects) = begin
 end
 
 paint!(canvas, f::Layer) = begin
+  if f.opacity >= 1.0 && f.blend == :normal && isempty(f.effects)
+    Skia.sk_canvas_save(canvas)
+    return nothing
+  end
   paint = Skia.sk_paint_new()
   Skia.sk_paint_set_color(paint, UInt32(round(UInt8, clamp(f.opacity, 0, 1) * 255)) << 24 | 0x00ffffff)
   f.blend == :normal || Skia.sk_paint_set_blend_mode(paint, Skia.sk_blend_mode_t(get(BLENDS, f.blend, 3)))
@@ -2018,28 +2120,66 @@ draw(canvas, l::List; top=-Inf, bottom=Inf, scroll=0.0, at=l.now[]) = begin
   pinned = 0   # how many fixed layers are open: what's fixed stays in the window as the page scrolls
   # A picture that moves shows its picture of the moment `at`, and the list is as it was after
   was, l.now[] = l.now[], at
-  for i in l.items
+  items = l.items
+  n = length(items)
+  idx = 1
+  while idx <= n
+    i = items[idx]
     if i isa Pin
       pinned += 1
       if pinned == 1 && scroll != 0
         Skia.sk_canvas_save(canvas)
         Skia.sk_canvas_translate(canvas, 0f0, Float32(scroll))
       end
+      idx += 1
       continue
     elseif i isa Unpin
       if pinned == 1 && scroll != 0
         Skia.sk_canvas_restore(canvas)
       end
       pinned -= 1
+      idx += 1
+      continue
+    elseif i isa Layer && i.opacity <= 0.0
+      # Skip entire hidden composited layer subtree up to matching Unlayer
+      depth = 1
+      idx += 1
+      while idx <= n && depth > 0
+        cur = items[idx]
+        cur isa Layer ? (depth += 1) : cur isa Unlayer ? (depth -= 1) : nothing
+        idx += 1
+      end
       continue
     end
     i isa Move ? (moved += 1) : i isa Unmove ? (moved -= 1) : nothing
     if !(i isa Bracket)
       a, z = reach(i)
       lo, hi = pinned > 0 ? (top - scroll, bottom - scroll) : (top, bottom)
-      ((moved == 0 && (z < lo || a > hi)) || hidden(canvas, i)) && continue
+      if (moved == 0 && (z < lo || a > hi)) || hidden(canvas, i)
+        idx += 1
+        continue
+      end
+      # Composite consecutive stacked large gradient backings on the same box into one cached blit
+      if i isa Backing && cacheable_gradient_backing(i)
+        j = idx
+        while j < n
+          nxt = items[j + 1]
+          if nxt isa Backing && cacheable_gradient_backing(nxt) &&
+             nxt.x == i.x && nxt.y == i.y && nxt.w == i.w && nxt.h == i.h && nxt.radii == i.radii
+            j += 1
+          else
+            break
+          end
+        end
+        if j > idx || (i.source::Blend).kind != :linear
+          paint_gradient_stack!(canvas, items, idx, j)
+          idx = j + 1
+          continue
+        end
+      end
     end
     paint!(canvas, i)
+    idx += 1
   end
   l.now[] = was
   nothing

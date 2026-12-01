@@ -29,9 +29,10 @@
 # canvas has one kind of context, and asking for another gives null. See the
 # top of canvas.jl for what a 2D context leaves out.
 
-@use "./jsc" Context evaluate
+@use "./jsc" Context evaluate Raw
+@use "./jsc" => JS
 @use "./dom" Element attr
-@use "./canvas" Board Shape Gradient Pattern board clear! add! paint! clip! inside rect! write! measure lettering stamp! pixels pixels! address ink written
+@use "./canvas" Board Shape Gradient Pattern board clear! add! paint! clip! inside rect! write! measure lettering stamp! pixels pixels! address ink written replay_commands!
 @use "./canvas" save! restore! matrix! turn! image! times BLENDS SAME
 @use "./video" frame play spot play! pause! seek!
 @use "./main" Pictures film
@@ -45,7 +46,47 @@ const CONTEXT = raw"""
 const ID = Object.getOwnPropertySymbols(document.documentElement).find(s => s.description === 'id')
 const STATE = Symbol('state'), STACK = Symbol('stack'), NODE = Symbol('node'), CANVAS = Symbol('canvas'), CTX = Symbol('context')
 const STEPS = Symbol('steps'), STEP = Symbol('step'), SPEC = Symbol('spec'), VERSION = Symbol('version'), KEY = Symbol('key')
+const CMD = Symbol('cmd'), CMD_LEN = Symbol('cmdLen')
 const global = globalThis
+const flushDOM = global[Symbol.for('ladder.flush')] || (() => {})
+const onFlush = global[Symbol.for('ladder.onflush')]
+
+// Batched 2D command opcodes (matching web/canvas.jl)
+const CMD_SAVE = 1, CMD_RESTORE = 2, CMD_TURN = 3, CMD_MATRIX = 4
+const CMD_CLEAR_RECT = 5, CMD_FILL_RECT = 6, CMD_STROKE_RECT = 7
+const CMD_BEGIN = 8, CMD_CLOSE = 9, CMD_MOVE = 10, CMD_LINE = 11
+const CMD_QUAD = 12, CMD_BEZIER = 13, CMD_ARC_TO = 14, CMD_RECT_PATH = 15
+const CMD_ARC = 16, CMD_ELLIPSE = 17, CMD_FILL = 18, CMD_STROKE = 19, CMD_CLIP = 20
+
+const dirtyContexts = new Set()
+function flushCtx(ctx) {
+  const n = ctx[CMD_LEN]
+  if (!n) return
+  ctx[CMD_LEN] = 0
+  dirtyContexts.delete(ctx)
+  native.flush(ctx[NODE], ctx[CMD], n)
+}
+function flushAllCanvas() {
+  if (!dirtyContexts.size) return
+  for (const ctx of dirtyContexts) {
+    const n = ctx[CMD_LEN]
+    ctx[CMD_LEN] = 0
+    if (n) native.flush(ctx[NODE], ctx[CMD], n)
+  }
+  dirtyContexts.clear()
+}
+if (onFlush) onFlush(flushAllCanvas)
+global[Symbol.for('ladder.flushCanvas')] = flushAllCanvas
+
+function pushCmd(ctx, need) {
+  let n = ctx[CMD_LEN]
+  if (n + need > ctx[CMD].length) {
+    flushCtx(ctx)
+    n = 0
+  }
+  if (!n) dirtyContexts.add(ctx)
+  return n
+}
 
 const fail = (message, name) => { throw new DOMException(message, name) }
 const finite = (...numbers) => numbers.every(Number.isFinite)
@@ -174,18 +215,6 @@ class ImageData {
   }
 }
 
-// Bytes cross to Julia and back as a string with one character for each byte
-const fromBytes = bytes => {
-  let text = ''
-  for (let i = 0; i < bytes.length; i += 8192) text += String.fromCharCode.apply(null, bytes.subarray(i, i + 8192))
-  return text
-}
-const toBytes = text => {
-  const bytes = new Uint8ClampedArray(text.length)
-  for (let i = 0; i < text.length; i++) bytes[i] = text.charCodeAt(i)
-  return bytes
-}
-
 // The number of the node whose picture a script wants drawn: an <img>, a <canvas>, a <video>, or a canvas that's in no page
 const source = from => {
   const el = from && from[CANVAS] ? from[CANVAS] : from
@@ -215,26 +244,68 @@ class CanvasRenderingContext2D {
     this[NODE] = canvas[ID]
     this[STATE] = fresh()
     this[STACK] = []
+    this[CMD] = new Float64Array(4096)
+    this[CMD_LEN] = 0
+    flushDOM()
     native.make(this[NODE])
   }
   get canvas() { return this[CANVAS] }
   getContextAttributes() { return {alpha: true, colorSpace: 'srgb', desynchronized: false, willReadFrequently: false} }
   isContextLost() { return false }
 
-  save() { const s = this[STATE]; this[STACK].push({...s, dash: s.dash.slice(), raw: {...s.raw}, versions: {...s.versions}}); native.save(this[NODE]) }
-  restore() { if (this[STACK].length) { this[STATE] = this[STACK].pop(); native.restore(this[NODE]) } }
-  reset() { this[STATE] = fresh(); this[STACK] = []; native.reset(this[NODE]) }
+  save() {
+    const s = this[STATE]
+    this[STACK].push({...s, dash: s.dash.slice(), raw: {...s.raw}, versions: {...s.versions}})
+    const i = pushCmd(this, 1); this[CMD][i] = CMD_SAVE; this[CMD_LEN] = i + 1
+  }
+  restore() {
+    if (this[STACK].length) {
+      this[STATE] = this[STACK].pop()
+      const i = pushCmd(this, 1); this[CMD][i] = CMD_RESTORE; this[CMD_LEN] = i + 1
+    }
+  }
+  reset() { this[CMD_LEN] = 0; dirtyContexts.delete(this); this[STATE] = fresh(); this[STACK] = []; native.reset(this[NODE]) }
 
-  scale(x, y) { if (finite(+x, +y)) native.turn(this[NODE], +x, 0, 0, +y, 0, 0) }
-  rotate(r) { if (finite(+r)) native.turn(this[NODE], Math.cos(r), Math.sin(r), -Math.sin(r), Math.cos(r), 0, 0) }
-  translate(x, y) { if (finite(+x, +y)) native.turn(this[NODE], 1, 0, 0, 1, +x, +y) }
-  transform(a, b, c, d, e, f) { if (finite(+a, +b, +c, +d, +e, +f)) native.turn(this[NODE], +a, +b, +c, +d, +e, +f) }
+  scale(x, y) {
+    x = +x; y = +y
+    if (Number.isFinite(x) && Number.isFinite(y)) {
+      const i = pushCmd(this, 7), b = this[CMD]
+      b[i] = CMD_TURN; b[i + 1] = x; b[i + 2] = 0; b[i + 3] = 0; b[i + 4] = y; b[i + 5] = 0; b[i + 6] = 0; this[CMD_LEN] = i + 7
+    }
+  }
+  rotate(r) {
+    r = +r
+    if (Number.isFinite(r)) {
+      const c = Math.cos(r), s = Math.sin(r), i = pushCmd(this, 7), b = this[CMD]
+      b[i] = CMD_TURN; b[i + 1] = c; b[i + 2] = s; b[i + 3] = -s; b[i + 4] = c; b[i + 5] = 0; b[i + 6] = 0; this[CMD_LEN] = i + 7
+    }
+  }
+  translate(x, y) {
+    x = +x; y = +y
+    if (Number.isFinite(x) && Number.isFinite(y)) {
+      const i = pushCmd(this, 7), b = this[CMD]
+      b[i] = CMD_TURN; b[i + 1] = 1; b[i + 2] = 0; b[i + 3] = 0; b[i + 4] = 1; b[i + 5] = x; b[i + 6] = y; this[CMD_LEN] = i + 7
+    }
+  }
+  transform(a, b, c, d, e, f) {
+    a = +a; b = +b; c = +c; d = +d; e = +e; f = +f
+    if (Number.isFinite(a) && Number.isFinite(b) && Number.isFinite(c) && Number.isFinite(d) && Number.isFinite(e) && Number.isFinite(f)) {
+      const i = pushCmd(this, 7), buf = this[CMD]
+      buf[i] = CMD_TURN; buf[i + 1] = a; buf[i + 2] = b; buf[i + 3] = c; buf[i + 4] = d; buf[i + 5] = e; buf[i + 6] = f; this[CMD_LEN] = i + 7
+    }
+  }
   setTransform(a, b, c, d, e, f) {
     const m = arguments.length <= 1 ? six(a) : [+a, +b, +c, +d, +e, +f]
-    if (finite(...m)) native.matrix(this[NODE], ...m)
+    if (finite(...m)) {
+      const i = pushCmd(this, 7), buf = this[CMD]
+      buf[i] = CMD_MATRIX; buf[i + 1] = m[0]; buf[i + 2] = m[1]; buf[i + 3] = m[2]; buf[i + 4] = m[3]; buf[i + 5] = m[4]; buf[i + 6] = m[5]; this[CMD_LEN] = i + 7
+    }
   }
-  resetTransform() { native.matrix(this[NODE], 1, 0, 0, 1, 0, 0) }
-  getTransform() { return new DOMMatrix(native.moved(this[NODE])) }
+  resetTransform() {
+    const i = pushCmd(this, 7), buf = this[CMD]
+    buf[i] = CMD_MATRIX; buf[i + 1] = 1; buf[i + 2] = 0; buf[i + 3] = 0; buf[i + 4] = 1; buf[i + 5] = 0; buf[i + 6] = 0; this[CMD_LEN] = i + 7
+  }
+  getTransform() { flushCtx(this); return new DOMMatrix(native.moved(this[NODE])) }
 
   createLinearGradient(x0, y0, x1, y1) { return new CanvasGradient(KEY, 'linear', [+x0, +y0, +x1, +y1]) }
   createRadialGradient(x0, y0, r0, x1, y1, r1) {
@@ -246,19 +317,65 @@ class CanvasRenderingContext2D {
     const again = repetition == null || repetition === '' ? 'repeat' : String(repetition)
     if (!['repeat', 'repeat-x', 'repeat-y', 'no-repeat'].includes(again)) fail(`'${again}' is not a way to lay a pattern`, 'SyntaxError')
     const id = source(image)
+    flushDOM()
     return native.size(id) == null ? null : new CanvasPattern(KEY, id, again)
   }
 
-  clearRect(x, y, w, h) { native.rect(this[NODE], 'clear', +x, +y, +w, +h) }
-  fillRect(x, y, w, h) { sync(this); native.rect(this[NODE], 'fill', +x, +y, +w, +h) }
-  strokeRect(x, y, w, h) { sync(this); native.rect(this[NODE], 'stroke', +x, +y, +w, +h) }
+  clearRect(x, y, w, h) {
+    const i = pushCmd(this, 5), b = this[CMD]
+    b[i] = CMD_CLEAR_RECT; b[i + 1] = +x; b[i + 2] = +y; b[i + 3] = +w; b[i + 4] = +h; this[CMD_LEN] = i + 5
+  }
+  fillRect(x, y, w, h) {
+    sync(this)
+    const i = pushCmd(this, 5), b = this[CMD]
+    b[i] = CMD_FILL_RECT; b[i + 1] = +x; b[i + 2] = +y; b[i + 3] = +w; b[i + 4] = +h; this[CMD_LEN] = i + 5
+  }
+  strokeRect(x, y, w, h) {
+    sync(this)
+    const i = pushCmd(this, 5), b = this[CMD]
+    b[i] = CMD_STROKE_RECT; b[i + 1] = +x; b[i + 2] = +y; b[i + 3] = +w; b[i + 4] = +h; this[CMD_LEN] = i + 5
+  }
 
-  beginPath() { native.begin(this[NODE]) }
-  [STEP](...step) { native.step(this[NODE], ...step) }
-  fill(a, b) { sync(this); const shape = a instanceof Path2D; native.draw(this[NODE], 'fill', (shape ? b : a) ?? 'nonzero', shape ? a[STEPS] : null) }
-  stroke(a) { sync(this); native.draw(this[NODE], 'stroke', 'nonzero', a instanceof Path2D ? a[STEPS] : null) }
-  clip(a, b) { const shape = a instanceof Path2D; native.draw(this[NODE], 'clip', (shape ? b : a) ?? 'nonzero', shape ? a[STEPS] : null) }
+  beginPath() { const i = pushCmd(this, 1); this[CMD][i] = CMD_BEGIN; this[CMD_LEN] = i + 1 }
+  closePath() { const i = pushCmd(this, 1); this[CMD][i] = CMD_CLOSE; this[CMD_LEN] = i + 1 }
+  moveTo(x, y) { const i = pushCmd(this, 3), b = this[CMD]; b[i] = CMD_MOVE; b[i + 1] = +x; b[i + 2] = +y; this[CMD_LEN] = i + 3 }
+  lineTo(x, y) { const i = pushCmd(this, 3), b = this[CMD]; b[i] = CMD_LINE; b[i + 1] = +x; b[i + 2] = +y; this[CMD_LEN] = i + 3 }
+  quadraticCurveTo(cx, cy, x, y) { const i = pushCmd(this, 5), b = this[CMD]; b[i] = CMD_QUAD; b[i + 1] = +cx; b[i + 2] = +cy; b[i + 3] = +x; b[i + 4] = +y; this[CMD_LEN] = i + 5 }
+  bezierCurveTo(ax, ay, bx, by, x, y) { const i = pushCmd(this, 7), b = this[CMD]; b[i] = CMD_BEZIER; b[i + 1] = +ax; b[i + 2] = +ay; b[i + 3] = +bx; b[i + 4] = +by; b[i + 5] = +x; b[i + 6] = +y; this[CMD_LEN] = i + 7 }
+  arcTo(x1, y1, x2, y2, r) {
+    if (!finite(+x1, +y1, +x2, +y2, +r)) return
+    if (r < 0) fail('The radius of an arc can\'t be less than nothing', 'IndexSizeError')
+    const i = pushCmd(this, 6), b = this[CMD]; b[i] = CMD_ARC_TO; b[i + 1] = +x1; b[i + 2] = +y1; b[i + 3] = +x2; b[i + 4] = +y2; b[i + 5] = +r; this[CMD_LEN] = i + 6
+  }
+  rect(x, y, w, h) { const i = pushCmd(this, 5), b = this[CMD]; b[i] = CMD_RECT_PATH; b[i + 1] = +x; b[i + 2] = +y; b[i + 3] = +w; b[i + 4] = +h; this[CMD_LEN] = i + 5 }
+  roundRect(x, y, w, h, radii = 0) { if (finite(+x, +y, +w, +h)) { flushCtx(this); native.step(this[NODE], 'U', +x, +y, +w, +h, corners(radii)) } }
+  arc(x, y, r, from, to, back = false) {
+    if (!finite(+x, +y, +r, +from, +to)) return
+    if (r < 0) fail('The radius of an arc can\'t be less than nothing', 'IndexSizeError')
+    const i = pushCmd(this, 7), b = this[CMD]; b[i] = CMD_ARC; b[i + 1] = +x; b[i + 2] = +y; b[i + 3] = +r; b[i + 4] = +from; b[i + 5] = +to; b[i + 6] = back ? 1 : 0; this[CMD_LEN] = i + 7
+  }
+  ellipse(x, y, rx, ry, turned, from, to, back = false) {
+    if (!finite(+x, +y, +rx, +ry, +turned, +from, +to)) return
+    if (rx < 0 || ry < 0) fail('The radius of an oval can\'t be less than nothing', 'IndexSizeError')
+    const i = pushCmd(this, 9), b = this[CMD]; b[i] = CMD_ELLIPSE; b[i + 1] = +x; b[i + 2] = +y; b[i + 3] = +rx; b[i + 4] = +ry; b[i + 5] = +turned; b[i + 6] = +from; b[i + 7] = +to; b[i + 8] = back ? 1 : 0; this[CMD_LEN] = i + 9
+  }
+  [STEP](...step) { flushCtx(this); native.step(this[NODE], ...step) }
+  fill(a, b) {
+    sync(this)
+    if (a instanceof Path2D) { flushCtx(this); native.draw(this[NODE], 'fill', b ?? 'nonzero', a[STEPS]); return }
+    const i = pushCmd(this, 2), buf = this[CMD]; buf[i] = CMD_FILL; buf[i + 1] = a === 'evenodd' ? 1 : 0; this[CMD_LEN] = i + 2
+  }
+  stroke(a) {
+    sync(this)
+    if (a instanceof Path2D) { flushCtx(this); native.draw(this[NODE], 'stroke', 'nonzero', a[STEPS]); return }
+    const i = pushCmd(this, 1); this[CMD][i] = CMD_STROKE; this[CMD_LEN] = i + 1
+  }
+  clip(a, b) {
+    if (a instanceof Path2D) { flushCtx(this); native.draw(this[NODE], 'clip', b ?? 'nonzero', a[STEPS]); return }
+    const i = pushCmd(this, 2), buf = this[CMD]; buf[i] = CMD_CLIP; buf[i + 1] = a === 'evenodd' ? 1 : 0; this[CMD_LEN] = i + 2
+  }
   isPointInPath(a, b, c, d) {
+    flushCtx(this)
     const shape = a instanceof Path2D
     const [x, y, rule] = shape ? [b, c, d] : [a, b, c]
     return finite(+x, +y) && native.hit(this[NODE], shape ? a[STEPS] : null, +x, +y, rule ?? 'nonzero')
@@ -266,8 +383,8 @@ class CanvasRenderingContext2D {
   isPointInStroke() { return false }
   drawFocusIfNeeded() {}
 
-  fillText(text, x, y, most) { sync(this); if (most === undefined || finite(+most)) native.text(this[NODE], 'fill', String(text), +x, +y, most === undefined ? null : +most) }
-  strokeText(text, x, y, most) { sync(this); if (most === undefined || finite(+most)) native.text(this[NODE], 'stroke', String(text), +x, +y, most === undefined ? null : +most) }
+  fillText(text, x, y, most) { sync(this); flushCtx(this); if (most === undefined || finite(+most)) native.text(this[NODE], 'fill', String(text), +x, +y, most === undefined ? null : +most) }
+  strokeText(text, x, y, most) { sync(this); flushCtx(this); if (most === undefined || finite(+most)) native.text(this[NODE], 'stroke', String(text), +x, +y, most === undefined ? null : +most) }
   measureText(text) {
     const [width, ascent, descent] = native.measure(this[NODE], String(text))
     return {width, actualBoundingBoxLeft: 0, actualBoundingBoxRight: width, actualBoundingBoxAscent: ascent, actualBoundingBoxDescent: descent,
@@ -277,6 +394,7 @@ class CanvasRenderingContext2D {
 
   drawImage(image, ...at) {
     const id = source(image)
+    flushDOM()
     const size = native.size(id)
     if (size == null) return   // a picture that isn't read yet draws nothing
     const [w, h] = size
@@ -291,30 +409,35 @@ class CanvasRenderingContext2D {
     if (!w || !h) fail('A picture has at least one pixel across and one down', 'IndexSizeError')
     if (w < 0) { x += w; w = -w }
     if (h < 0) { y += h; h = -h }
-    return new ImageData(toBytes(native.pixels(this[NODE], Math.trunc(x), Math.trunc(y), Math.trunc(w), Math.trunc(h))), Math.trunc(w), Math.trunc(h))
+    const iw = Math.trunc(w), ih = Math.trunc(h)
+    flushCtx(this)
+    const out = new ImageData(iw, ih)
+    native.pixels(this[NODE], out.data, Math.trunc(x), Math.trunc(y), iw, ih)
+    return out
   }
   putImageData(image, x, y, cutX, cutY, cutW, cutH) {
     if (!(image instanceof ImageData)) throw new TypeError('putImageData takes an ImageData')
+    flushCtx(this)
     x = Math.trunc(x); y = Math.trunc(y)
-    if (cutX === undefined) return native.setPixels(this[NODE], fromBytes(image.data), x, y, image.width, image.height)
+    if (cutX === undefined) return native.setPixels(this[NODE], image.data, x, y, image.width, image.height)
     // Only a part of the picture: its rows are copied out
     const left = Math.max(0, Math.trunc(cutX)), top = Math.max(0, Math.trunc(cutY))
     const w = Math.min(image.width, Math.trunc(cutX + cutW)) - left, h = Math.min(image.height, Math.trunc(cutY + cutH)) - top
     if (w <= 0 || h <= 0) return
     const part = new Uint8ClampedArray(4 * w * h)
     for (let row = 0; row < h; row++) part.set(image.data.subarray(4 * ((top + row) * image.width + left), 4 * ((top + row) * image.width + left + w)), 4 * row * w)
-    native.setPixels(this[NODE], fromBytes(part), x + left, y + top, w, h)
+    native.setPixels(this[NODE], part, x + left, y + top, w, h)
   }
 
   setLineDash(list) {
     const dash = Array.from(list, Number)
     if (!dash.every(n => Number.isFinite(n) && n >= 0)) return
+    flushCtx(this)
     this[STATE].dash = dash.length % 2 ? dash.concat(dash) : dash
     native.set(this[NODE], 'lineDash', this[STATE].dash)
   }
   getLineDash() { return this[STATE].dash.slice() }
 }
-Object.defineProperties(CanvasRenderingContext2D.prototype, Object.getOwnPropertyDescriptors(path))
 
 // A gradient that got another colour since it was made the fill or the stroke is sent again before anything is drawn
 function sync(ctx) {
@@ -322,6 +445,7 @@ function sync(ctx) {
   for (const name of ['fillStyle', 'strokeStyle']) {
     const v = s[name]
     if (typeof v === 'object' && v[VERSION] !== s.versions[name]) {
+      flushCtx(ctx)
       native.set(ctx[NODE], name, v[SPEC]())
       s.versions[name] = v[VERSION]
     }
@@ -335,6 +459,7 @@ for (const name of Object.keys(STARTS)) {
     set(v) {
       const s = this[STATE]
       if (v === s.raw[name]) return
+      flushCtx(this)
       if (v instanceof CanvasGradient || v instanceof CanvasPattern) {
         native.set(this[NODE], name, v[SPEC]())
         s[name] = s.raw[name] = v
@@ -365,7 +490,8 @@ const side = (name, start) => ({
   // A canvas whose size is set starts again with nothing drawn, even when the size is the one that it had
   set(v) {
     this.setAttribute(name, String(Math.max(0, Math.trunc(Number(v)) || 0)))
-    if (this[CTX]) { this[CTX][STATE] = fresh(); this[CTX][STACK] = [] }
+    if (this[CTX]) { this[CTX][CMD_LEN] = 0; dirtyContexts.delete(this[CTX]); this[CTX][STATE] = fresh(); this[CTX][STACK] = [] }
+    flushDOM()
     native.resize(this[ID])
     const gl = this[Symbol.for('ladder.webgl.context')]
     if (gl) gl[Symbol.for('ladder.webgl.resize')]()
@@ -381,7 +507,7 @@ Object.defineProperties(HTMLCanvasElement.prototype, {
     const make = global[Symbol.for('ladder.webgl')]
     return this[CTX] || !make ? null : make(this, kind, attrs)
   }},
-  toDataURL: {configurable: true, writable: true, value: function toDataURL(kind, quality) { return native.url(this[ID], String(kind ?? 'image/png'), quality ?? null) }},
+  toDataURL: {configurable: true, writable: true, value: function toDataURL(kind, quality) { flushDOM(); return native.url(this[ID], String(kind ?? 'image/png'), quality ?? null) }},
   toBlob: {configurable: true, writable: true, value: function toBlob(done, kind, quality) {
     const url = this.toDataURL(kind, quality)
     setTimeout(() => {
@@ -417,6 +543,7 @@ class ImageBitmap {
 }
 function bitmap(from, x, y, w, h) {
   const id = source(from)
+  flushDOM()
   const size = native.size(id)
   if (size == null) fail('The picture can\'t be read', 'InvalidStateError')
   if (x === undefined) [x, y, w, h] = [0, 0, size[0], size[1]]
@@ -448,38 +575,39 @@ const said = Object.getOwnPropertyDescriptor(HTMLImageElement.prototype, 'src')
 if (said && said.set) {
   Object.defineProperty(HTMLImageElement.prototype, 'src', {...said, set(v) {
     said.set.call(this, v)
-    setTimeout(() => this.dispatchEvent(new Event(native.size(this[ID]) == null ? 'error' : 'load')), 0)
+    setTimeout(() => { flushDOM(); this.dispatchEvent(new Event(native.size(this[ID]) == null ? 'error' : 'load')) }, 0)
   }})
 }
 Object.defineProperties(HTMLImageElement.prototype, {
-  naturalWidth: {configurable: true, get() { return (native.size(this[ID]) || [0, 0])[0] }},
-  naturalHeight: {configurable: true, get() { return (native.size(this[ID]) || [0, 0])[1] }},
-  complete: {configurable: true, get() { return !this.getAttribute('src') || native.size(this[ID]) != null }},
+  naturalWidth: {configurable: true, get() { flushDOM(); return (native.size(this[ID]) || [0, 0])[0] }},
+  naturalHeight: {configurable: true, get() { flushDOM(); return (native.size(this[ID]) || [0, 0])[1] }},
+  complete: {configurable: true, get() { flushDOM(); return !this.getAttribute('src') || native.size(this[ID]) != null }},
 })
 // A <video> that a script starts, stops and moves. It shows its pictures and makes no sound.
 const flag = name => ({configurable: true, enumerable: true, get() { return this.hasAttribute(name) }, set(v) { v ? this.setAttribute(name, '') : this.removeAttribute(name) }})
 Object.defineProperties(HTMLVideoElement.prototype, {
-  videoWidth: {configurable: true, get() { return (native.size(this[ID]) || [0, 0])[0] }},
-  videoHeight: {configurable: true, get() { return (native.size(this[ID]) || [0, 0])[1] }},
+  videoWidth: {configurable: true, get() { flushDOM(); return (native.size(this[ID]) || [0, 0])[0] }},
+  videoHeight: {configurable: true, get() { flushDOM(); return (native.size(this[ID]) || [0, 0])[1] }},
   autoplay: flag('autoplay'), loop: flag('loop'), controls: flag('controls'), muted: flag('muted'), playsInline: flag('playsinline'),
-  currentTime: {configurable: true, get() { return native.media(this[ID])[0] }, set(v) { if (Number.isFinite(+v)) native.seek(this[ID], +v) }},
-  paused: {configurable: true, get() { return !native.media(this[ID])[1] }},
-  duration: {configurable: true, get() { return native.media(this[ID])[2] ?? NaN }},
-  ended: {configurable: true, get() { const [t, going, long] = native.media(this[ID]); return !going && long != null && t >= long }},
-  readyState: {configurable: true, get() { return native.media(this[ID])[2] == null ? 0 : 4 }},
+  currentTime: {configurable: true, get() { flushDOM(); return native.media(this[ID])[0] }, set(v) { if (Number.isFinite(+v)) { flushDOM(); native.seek(this[ID], +v) } }},
+  paused: {configurable: true, get() { flushDOM(); return !native.media(this[ID])[1] }},
+  duration: {configurable: true, get() { flushDOM(); return native.media(this[ID])[2] ?? NaN }},
+  ended: {configurable: true, get() { flushDOM(); const [t, going, long] = native.media(this[ID]); return !going && long != null && t >= long }},
+  readyState: {configurable: true, get() { flushDOM(); return native.media(this[ID])[2] == null ? 0 : 4 }},
   src: {configurable: true, enumerable: true, get() { const v = this.getAttribute('src'); return v == null ? '' : new URL(v, document.baseURI).href },
         set(v) { this.setAttribute('src', String(v)) }},
   poster: {configurable: true, enumerable: true, get() { return this.getAttribute('poster') ?? '' }, set(v) { this.setAttribute('poster', String(v)) }},
   volume: {configurable: true, writable: true, value: 1},
   playbackRate: {configurable: true, writable: true, value: 1},
   play: {configurable: true, writable: true, value: function play() {
+    flushDOM()
     if (native.media(this[ID])[2] == null) return Promise.reject(new DOMException('The video can\'t be read', 'NotSupportedError'))
     native.play(this[ID])
     this.dispatchEvent(new Event('play'))
     this.dispatchEvent(new Event('playing'))
     return Promise.resolve()
   }},
-  pause: {configurable: true, writable: true, value: function pause() { if (!this.paused) { native.pause(this[ID]); this.dispatchEvent(new Event('pause')) } }},
+  pause: {configurable: true, writable: true, value: function pause() { if (!this.paused) { flushDOM(); native.pause(this[ID]); this.dispatchEvent(new Event('pause')) } }},
   load: {configurable: true, writable: true, value: function load() {}},
   canPlayType: {configurable: true, writable: true, value: function canPlayType(kind) { return /mp4|quicktime|m4v/i.test(String(kind)) ? 'maybe' : '' }},
 })
@@ -637,18 +765,21 @@ start!(js::Context; node, load=address -> nothing, now=() -> 0.0, changed=() -> 
   at(e::Element) = board(e; picture)
   at(id::Real) = at(node(id)::Element)
   natives = Dict{String,Any}(
-    "make" => id -> (at(id); nothing),
-    "resize" => id -> (clear!(at(id)); nothing),
-    "reset" => id -> (clear!(at(id)); nothing),
-    "save" => id -> save!(at(id)),
-    "restore" => id -> restore!(at(id)),
-    "turn" => (id, m...) -> turn!(at(id), m),
-    "matrix" => (id, m...) -> matrix!(at(id), m),
-    "moved" => id -> collect(at(id).state.m),
+    "make" => Raw((c, a) -> (at(Int(JS.number(c, a[1]))); nothing)),
+    "resize" => Raw((c, a) -> (clear!(at(Int(JS.number(c, a[1])))); nothing)),
+    "reset" => Raw((c, a) -> (clear!(at(Int(JS.number(c, a[1])))); nothing)),
+    "flush" => Raw((c, a) -> begin
+      b = at(Int(JS.number(c, a[1])))
+      n = Int(JS.number(c, a[3]))
+      n <= 0 && return nothing
+      m = JS.bytes(c, a[2])
+      m === nothing && return nothing
+      replay_commands!(b, Ptr{Float64}(m[1]), n)
+      nothing
+    end),
+    "moved" => Raw((c, a) -> collect(at(Int(JS.number(c, a[1]))).state.m)),
     "set" => (id, name, v) -> set!(at(id), name, v, node),
     "colour" => text -> (c = ink(text); c === nothing ? nothing : written(c)),
-    "rect" => (id, how, x, y, w, h) -> rect!(at(id), x, y, w, h; how=Symbol(how)),
-    "begin" => id -> (empty!(at(id).shape); nothing),
     "step" => (id, op, a...) -> (b = at(id); add!(b.shape, b.state.m, op, a); nothing),
     "draw" => (id, how, rule, steps) -> begin
       b = at(id)
@@ -662,15 +793,29 @@ start!(js::Context; node, load=address -> nothing, now=() -> 0.0, changed=() -> 
     end,
     "text" => (id, how, text, x, y, most) -> (write!(at(id), text, x, y; how=Symbol(how), most=something(most, Inf)); nothing),
     "measure" => (id, text) -> (b = at(id); [measure(b, text), b.state.font.ascent, b.state.font.descent]),
-    "size" => id -> (got = picture(node(id)::Element); got === nothing ? nothing : [got[2], got[3]]),
+    "size" => Raw((c, a) -> (got = picture(node(Int(JS.number(c, a[1])))::Element); got === nothing ? nothing : Float64[got[2], got[3]])),
     "image" => (id, from, a...) -> begin
       got = picture(node(from)::Element)
       got === nothing || stamp!(at(id), got[1], got[2], got[3], a[1:4], a[5:8])
       nothing
     end,
-    # A string with one character for each byte: see `fromBytes` in the script
-    "pixels" => (id, x, y, w, h) -> transcode(String, UInt16.(pixels(at(id), Int(x), Int(y), Int(w), Int(h)))),
-    "setPixels" => (id, text, x, y, w, h) -> (pixels!(at(id), UInt8[UInt8(UInt32(c) & 0xff) for c in text], Int(x), Int(y), Int(w), Int(h)); nothing),
+    # Zero-copy typed-array pixel access via JS.bytes
+    "pixels" => Raw((c, a) -> begin
+      b = at(Int(JS.number(c, a[1])))
+      m = JS.bytes(c, a[2])
+      m === nothing && return nothing
+      out = unsafe_wrap(Array, m[1], m[2])
+      pixels!(out, b, Int(JS.number(c, a[3])), Int(JS.number(c, a[4])), Int(JS.number(c, a[5])), Int(JS.number(c, a[6])))
+      nothing
+    end),
+    "setPixels" => Raw((c, a) -> begin
+      b = at(Int(JS.number(c, a[1])))
+      m = JS.bytes(c, a[2])
+      m === nothing && return nothing
+      data = unsafe_wrap(Array, m[1], m[2])
+      pixels!(b, data, Int(JS.number(c, a[3])), Int(JS.number(c, a[4])), Int(JS.number(c, a[5])), Int(JS.number(c, a[6])))
+      nothing
+    end),
     "url" => (id, kind, quality) -> address(at(id), kind, something(quality, 0.92)),
     # A <video>: how far it has got, whether it plays, and how long it is. Then what starts it, stops it and moves it.
     "media" => id -> begin

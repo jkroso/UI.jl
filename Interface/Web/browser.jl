@@ -1117,13 +1117,13 @@ choose!(b::Browser, list::Element) = begin
   words = [String(strip(haskey(o.attrs, "label") ? attr(o, "label") : replace(text(o), r"\s+" => " "))) for o in options]
   show_menu!(w, words, r.left + px(at[1]), r.top + px(at[2] + at[4] - scrolled(b)), max(px(at[3]), 140px), onselect=i -> begin
     i > 0 || return
-    foreach(o -> delete!(o.attrs, "selected"), Forms.under(o -> o.tag == "option", list))
-    options[i].attrs["selected"] = ""
     l = live(b)
     if l === nothing
+      foreach(o -> delete!(o.attrs, "selected"), Forms.under(o -> o.tag == "option", list))
+      options[i].attrs["selected"] = ""
       b.view.made = nothing
     else
-      l.scripts.changed = true
+      Live.select!(l, list, options[i])
       Live.fire!(l, "input", list)
       Live.fire!(l, "change", list)
     end
