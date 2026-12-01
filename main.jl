@@ -25,14 +25,14 @@ export SemanticUI, GeometricUI, ConcreteUI, WrapMode, Theme, light, dark,
        with_theme, theme, handled
 
 # `handled` is bound with the nodes. `onpinch` is bound with the window.
-@use "./Interface/draw" draw ui hittest emit rect scene clipboard clipboard! popup! close_popup! show_menu! hide_menu! show_tooltip! hide_tooltip! ishovered cursor open_url invalidate_layout! set_tool! clear_tool! window_tool app_size draw_tool draw_tool_under tool_input tool_cursor inside offset! frame_stats FrameStats semantic_source viewport redraw_in! MouseScroll Pinch placed! popups with_clip with_round_clip Bubble sync_mouse! popup_at frame changed!
+@use "./Interface/draw" draw ui hittest emit rect scene clipboard clipboard! popup! close_popup! show_menu! hide_menu! show_tooltip! hide_tooltip! ishovered cursor open_url invalidate_layout! set_tool! clear_tool! window_tool app_size draw_tool draw_tool_under tool_input tool_cursor inside offset! frame_stats FrameStats semantic_source viewport redraw_in! MouseScroll Pinch placed! popups with_clip with_round_clip Bubble sync_mouse! popup_at frame changed! click_starts! click_ends!
 
 export draw, ui, hittest, emit, rect, scene, clipboard, clipboard!,
        popup!, close_popup!, show_menu!, hide_menu!, show_tooltip!, hide_tooltip!,
        ishovered, cursor, open_url, invalidate_layout!, set_tool!, clear_tool!,
        window_tool, app_size, draw_tool, draw_tool_under, tool_input, tool_cursor, inside, offset!,
        frame_stats, FrameStats, semantic_source, viewport, redraw_in!, MouseScroll, Pinch, placed!,
-       popups, with_clip, with_round_clip, Bubble, sync_mouse!, popup_at, frame, changed!
+       popups, with_clip, with_round_clip, Bubble, sync_mouse!, popup_at, frame, changed!, click_starts!, click_ends!
 
 @use "./Interface/image" image_source image_aspect ImageSource register_image has_image
 @use "./Interface/fonts" register_font skia_font installed_faces weight_of weight_name isitalic

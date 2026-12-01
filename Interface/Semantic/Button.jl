@@ -1,9 +1,9 @@
 @use "github.com/jkroso/Prospects.jl" @def
 @use "github.com/jkroso/Font.jl" ["units" px pt]
-@use "github.com/jkroso/MiniFB.jl" onkey KeyPress Keys
+@use "github.com/jkroso/MiniFB.jl" onkey KeyPress KeyRelease Keys
 @use "../Geometric"...
 @use "../abstract" SemanticUI WrapMode describe describe! mixin! add_child! theme scale handled inputs sized window_of
-@use "../draw" ishovered cursor
+@use "../draw" ishovered cursor click_starts! click_ends!
 @use Colors: @colorant_str, RGB, RGBA
 
 export Button, ButtonGroup
@@ -55,7 +55,9 @@ function describe(b::Button)
            align=TextAlign.Center, wrap=WrapMode.none))
 end
 
-onkey(b::Button, ::KeyPress{Keys.mouse_left}) = b.onclick === nothing ? nothing : (b.onclick(b); handled)
+# A click acts when the mouse button comes up over the button: see `click_starts!`
+onkey(b::Button, e::KeyPress{Keys.mouse_left}) = b.onclick === nothing ? nothing : (click_starts!(b, e); handled)
+onkey(b::Button, e::KeyRelease{Keys.mouse_left}) = click_ends!(() -> b.onclick === nothing || b.onclick(b), b, e)
 cursor(::Button) = :hand
 
 function describe(b::ButtonGroup)

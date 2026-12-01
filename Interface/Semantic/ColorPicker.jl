@@ -1,12 +1,12 @@
 @use "github.com/jkroso/Prospects.jl" @def
 @use "github.com/jkroso/MiniFB.jl/skia" rounded_rectangle
-@use "github.com/jkroso/MiniFB.jl" Keys KeyPress MouseMove onkey onmouse int flt
+@use "github.com/jkroso/MiniFB.jl" Keys KeyPress KeyRelease MouseMove onkey onmouse int flt
 @use Skia
 @use "github.com/jkroso/Font.jl" ["units" px pt]
 @use "../Geometric"...
 @use "../Specific"...
 @use "../abstract" SemanticUI describe describe! add_child! focus theme scale handled window_of integrate sized
-@use "../draw" draw ishovered cursor show_tooltip! redraw_in! rect inside
+@use "../draw" draw ishovered cursor show_tooltip! redraw_in! rect inside click_starts! click_ends!
 @use "./Icon" Icon
 @use Colors: @colorant_str, HSV, RGB, RGBA, hex
 
@@ -70,14 +70,14 @@ end
 
 onmouse(btn::CopyButton, e::MouseMove) = show_tip!(btn, e.window)
 
-onkey(btn::CopyButton, e::KeyPress{Keys.mouse_left}) = begin
+onkey(btn::CopyButton, e::KeyPress{Keys.mouse_left}) = (click_starts!(btn, e); handled)
+onkey(btn::CopyButton, e::KeyRelease{Keys.mouse_left}) = click_ends!(btn, e) do
   open(`pbcopy`, "w") do io
     print(io, hexcode(btn))
   end
   btn.copied = time()
   btn.glow = convert(RGB{Float64}, btn.picker.color)
   show_tip!(btn, e.window)
-  handled
 end
 
 const SHADE_SIZE = 200px

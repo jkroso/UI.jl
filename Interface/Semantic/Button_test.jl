@@ -1,8 +1,8 @@
 @use Test: @test
 @use "github.com/jkroso/Font.jl/units" px
-@use "github.com/jkroso/MiniFB.jl" Window Keys
+@use "github.com/jkroso/MiniFB.jl" Window Keys KeyPress KeyRelease onkey
 @use "github.com/jkroso/Prospects.jl" @def
-@use "../abstract" SemanticUI describe theme
+@use "../abstract" SemanticUI describe theme focus
 @use "../Geometric"...
 @use "../draw" frame rect
 @use "../testing" click! move!
@@ -30,6 +30,22 @@ let clicks = Ref(0), plain = Button("Look", onclick=_ -> clicks[] += 1), main = 
   # A click calls `onclick` once
   click!(w, plain)
   @test clicks[] == 1
+  # It acts when the mouse button comes up over it, not when it goes down
+  down() = (w.keys |= Keys.mouse_left; onkey(w, KeyPress{Keys.mouse_left}(0, w)); frame(w))
+  up() = (w.keys ⊻= Keys.mouse_left; onkey(w, KeyRelease{Keys.mouse_left}(0, w)); frame(w))
+  down()
+  @test clicks[] == 1
+  up()
+  @test clicks[] == 2
+  # So a move off it before the mouse button comes up does nothing
+  down()
+  move!(w, main)
+  up()
+  @test clicks[] == 2
+  # The release goes to the button even while another node has the keyboard, and the keyboard stays there
+  focus(choices)
+  click!(w, plain)
+  @test clicks[] == 3 && w.focus === choices
   # While the mouse button is down on it, a button is darker
   w.keys |= Keys.mouse_left
   frame(w)

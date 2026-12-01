@@ -6,7 +6,7 @@
 @use "../../Geometric"...
 @use "../../Specific" ConcreteRect
 @use "../../abstract" SemanticUI WrapMode describe theme sized scale Theme inputs handled focus window_of kept!
-@use "../../draw" draw redraw_in! ishovered cursor show_menu! show_tooltip! hide_tooltip!
+@use "../../draw" draw redraw_in! ishovered cursor show_menu! show_tooltip! hide_tooltip! click_starts! click_ends!
 @use "../TextInput" TextInput
 @use "../Icon" Icon
 @use "./picture"...
@@ -1071,9 +1071,10 @@ onmouse(b::ToolButton, ev::MouseMove) = begin
 end
 
 "Use the tool of the button. A tool with choices shows them in a menu under the button first."
-onkey(b::ToolButton, ev::KeyPress{Keys.mouse_left}) = begin
+onkey(b::ToolButton, ev::KeyPress{Keys.mouse_left}) = (hide_tooltip!(ev.window); click_starts!(b, ev); handled)
+onkey(b::ToolButton, ev::KeyRelease{Keys.mouse_left}) = click_ends!(() -> use_tool!(b, ev), b, ev)
+use_tool!(b::ToolButton, ev) = begin
   m, tool = b.of, b.tool
-  hide_tooltip!(ev.window)
   if isempty(tool.choices)
     use!(m, tool.name)
   else

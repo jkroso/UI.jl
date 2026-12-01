@@ -1425,6 +1425,67 @@ is_mouse_button(::KeyPress{K}) where K =
   K == Keys.mouse_left || K == Keys.mouse_right || K == Keys.mouse_middle
 is_mouse_button(_) = false
 
+is_mouse_release(::KeyRelease{K}) where K =
+  K == Keys.mouse_left || K == Keys.mouse_right || K == Keys.mouse_middle
+is_mouse_release(_) = false
+
+# For each window, the node that a click started on, until the mouse button comes up: see `click_starts!`
+const _clicks = Dict{UInt, SemanticUI}()
+
+"""
+Give the release `e` of a mouse button to the node that the button went down on,
+and to each node above it, as the moves of a drag go there. If none of them
+takes it, it goes on to the node that has the keyboard and the nodes above that
+one. No node gets it twice.
+"""
+route_release(w::Window, e) = begin
+  id = objectid(w)
+  pressed = pop!(_captured, id)
+  seen = Base.IdSet{Any}()
+  try
+    for start in (pressed, w.focus)
+      node = start
+      while node isa SemanticUI && !(node in seen)
+        push!(seen, node)
+        on(node, e) === handled && return
+        node = semantic_parent(node)
+      end
+    end
+  finally
+    delete!(_clicks, id)
+  end
+end
+
+"""
+A button acts when the mouse button comes up over it, not when it goes down, as
+a Mac's buttons do. So you can still move off it to change your mind. Its
+handler of the press calls `click_starts!`, and its handler of the release calls
+`click_ends!` with what a click does:
+
+    onkey(b::MyButton, e::KeyPress{Keys.mouse_left}) = (click_starts!(b, e); handled)
+    onkey(b::MyButton, e::KeyRelease{Keys.mouse_left}) = click_ends!(() -> b.act(), b, e)
+
+The release goes first to the node that the mouse button went down on, so the
+button gets it even when another node has the keyboard.
+"""
+click_starts!(node::SemanticUI, e) = (_clicks[objectid(e.window)] = node; nothing)
+
+"""
+End the click that `click_starts!` began on `node`, as the mouse button comes
+up: call `act()` if the mouse is still over `node`. Gives `handled` for the
+release of a click on `node`, and `nothing` for any other release, which then
+goes on to the nodes above.
+"""
+click_ends!(act, node::SemanticUI, e) = begin
+  w = e.window
+  id = objectid(w)
+  get(_clicks, id, nothing) === node || return nothing
+  delete!(_clicks, id)
+  r = rect(node)
+  r !== nothing && inside(r, w.mouse) && act()
+  handled
+end
+
 # Scrollbar dragging, per window: the Scroll being dragged, the track it
 # moves along, and how far below the thumb's top edge it was grabbed.
 const _scroll_drag = Dict{UInt, NamedTuple}()
@@ -1535,6 +1596,8 @@ route_key(w::Window, e) = begin
       _captured[id] = target
       emit(target, e)
     end
+  elseif is_mouse_release(e) && haskey(_captured, id)
+    route_release(w, e)
   elseif w.focus !== nothing
     # A Tab that a field and the nodes above it have no use for goes on to the next field
     emit(w.focus, e) === handled || (e isa KeyPress{Keys.tab} && tabstop(w.focus) && tab!(w, Keys.shft in w.keys ? -1 : 1))
@@ -1736,4 +1799,4 @@ end
 
 export draw, ui, hittest, emit, handled, rect, scene, clipboard, clipboard!, popup!, close_popup!, show_menu!, hide_menu!, show_tooltip!, hide_tooltip!, ishovered, cursor, open_url,
        invalidate_layout!, set_tool!, clear_tool!, window_tool, app_size, draw_tool, draw_tool_under, tool_input, tool_cursor, inside, offset!,
-       frame_stats, FrameStats, semantic_source, viewport, redraw_in!, MouseScroll, Pinch, onpinch, placed!
+       frame_stats, FrameStats, semantic_source, viewport, redraw_in!, MouseScroll, Pinch, onpinch, placed!, click_starts!, click_ends!
