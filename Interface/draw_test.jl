@@ -411,6 +411,31 @@ let w = Window(Page(Widens()), size=(300px, 200px))
   close_popup!(w, :tooltip)
 end
 
+# A bubble can be a card with a line round it, as a popover is. The line goes round the box and
+# its arrow as one shape: the arrow covers the line where they meet, and has the line along its sides.
+@use "./draw" Bubble
+@use Colors: @colorant_str
+let card = Bubble(content=Box(width(60px), height(40px)), target=(40px, 0px, 20px, 10px), placement=:bottom,
+                  fill=colorant"white", line=colorant"black", corner=8px, arrow=7px, shade=Shadow())
+  # As tall as the card and its padding, so that the card isn't moved down to its middle
+  pixels = paint(Box(width(100px), height(80px), padding(20px), card), (100px, 80px))
+  # The pixel `x`, `y` is the one whose bottom right corner is at (x, y)
+  opaque(x, y) = reinterpret(UInt32, pixels[y, x]) >> 24 > 0xc0
+  white(x, y) = opaque(x, y) && reinterpret(UInt32, pixels[y, x]) & 0xff > 0xc0
+  # A 1px line on a slant spreads over two pixels, so it's not as opaque in each
+  black(x, y) = reinterpret(UInt32, pixels[y, x]) >> 24 > 0x80 && reinterpret(UInt32, pixels[y, x]) & 0xff < 0x40
+  # The box is at 20, 20 and 60 wide, so the arrow points up from its middle, to a tip at 50, 13
+  @test arrow_point(card, (left=20px, top=20px, width=60px, height=40px))[1] == 50px
+  @test white(50, 18) && white(51, 18)                     # inside the arrow
+  @test !opaque(50, 12) && !opaque(40, 18)                 # past its tip, and beside it
+  @test black(30, 21) && black(70, 21)                     # the line along the box's top
+  @test white(50, 21)                                      # which the arrow's base covers
+  # Across the arrow, a little above the box: nothing, then its line, then white inside it
+  row = [(opaque(x, 18), black(x, 18)) for x in 40:50]
+  @test !row[1][1] && any(last, row) && white(50, 18)
+  @test findfirst(last, row) < findfirst(x -> white(x, 18), 40:50)
+end
+
 # A `Menu` of `Item`s tells `onselect` which item was clicked
 const chosen = Int[]
 onselect(::Menu, i::Int) = push!(chosen, i)

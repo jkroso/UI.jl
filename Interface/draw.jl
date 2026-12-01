@@ -751,11 +751,27 @@ hide_menu!(window) = close_popup!(window, :menu)
 
 # --- tooltips ----------------------------------------------------------------
 
-"The dark box of a tooltip, with an arrow that points at what the tooltip is about"
+const bubble_colour = colorant"rgb(50,50,50)"
+const ARROW = 5px   # how far a tooltip's arrow sticks out, and half how wide it is
+
+"""
+A box with an arrow that points at what it's about. A tooltip is a dark one. A
+popover, such as a colour picker that drops down from a swatch, is a card with
+a line round it: give it the card's colour as `fill` and its edge's as `line`.
+The line goes round the box and the arrow as one shape.
+
+    popup!(w, Bubble(content=picker, target=swatch, fill=t.surface, line=t.line, corner=8px, arrow=7px),
+           anchor=swatch, placement=:bottom, gap=10px)
+"""
 @def mutable struct Bubble <: SemanticUI
   content::Any = nothing
   placement::Symbol = :bottom
   target::Any = (0px, 0px, 0px, 0px)   # what it points at: a rectangle, or a node that it follows
+  fill::Colorant = bubble_colour       # the colour of the box and its arrow
+  line::Union{Nothing,Colorant} = nothing   # the colour of a 1px line round the box and its arrow, or nothing for no line
+  corner::px = 6px                     # how round the box's corners are
+  arrow::px = ARROW                    # how far the arrow sticks out, and half how wide it is
+  shade::Shadow = shadow(1px, 1px, 0px, RGBA(0, 0, 0, 0.15))
 end
 
 "The rectangle that the tooltip `b` points at, where it is in this frame"
@@ -765,41 +781,43 @@ target_box(b::Bubble) = begin
   r === nothing ? (0px, 0px, 0px, 0px) : box(r)
 end
 
-const bubble_colour = colorant"rgb(50,50,50)"
-
 placed!(b::Bubble, side) = (b.placement = side; nothing)
 
-describe(b::Bubble) = Box(radius(6px), background(bubble_colour), shadow(1px, 1px, 0px, RGBA(0, 0, 0, 0.15)), b.content)
-
-const ARROW = 5px   # how far a tooltip's arrow sticks out, and half how wide it is
+describe(b::Bubble) = Box(radius(b.corner), background(b.fill), b.shade,
+                          (b.line === nothing ? () : (border(1px, :solid, b.line),))..., b.content)
 
 """
-Where on the edge of the tooltip `ui` the middle of its arrow is. It's in line
-with the middle of the tooltip's target, even when the tooltip has moved in
+Where on the edge of the bubble `ui` the middle of its arrow is. It's in line
+with the middle of the bubble's target, even when the bubble has moved in
 from the edge of the window. It keeps clear of the rounded corners, and a
-tooltip that's too small for that has it in its middle.
+bubble that's too small for that has it in its middle.
 """
 arrow_point(b::Bubble, ui) = begin
   (;left, top, width, height) = ui
   x, y, w, h = target_box(b)
-  mx, my = min(6px + ARROW, width / 2), min(6px + ARROW, height / 2)
+  mx, my = min(b.corner + b.arrow, width / 2), min(b.corner + b.arrow, height / 2)
   (clamp(x + w/2, left + mx, left + width - mx), clamp(y + h/2, top + my, top + height - my))
 end
 
 draw(ctx, size, ui::ConcreteRect, b::Bubble) = begin
   (;left, top, width, height) = ui
-  arrow = ARROW
+  a = b.arrow
   cx, cy = arrow_point(b, ui)
-  path(ctx, close=true, background=bubble_colour) do p
-    if b.placement == :bottom
-      move_to(p, (cx - arrow, top)); line_to(p, (cx, top - arrow)); line_to(p, (cx + arrow, top))
-    elseif b.placement == :top
-      move_to(p, (cx - arrow, top + height)); line_to(p, (cx, top + height + arrow)); line_to(p, (cx + arrow, top + height))
-    elseif b.placement == :right
-      move_to(p, (left, cy - arrow)); line_to(p, (left - arrow, cy)); line_to(p, (left, cy + arrow))
-    else
-      move_to(p, (left + width, cy - arrow)); line_to(p, (left + width + arrow, cy)); line_to(p, (left + width, cy + arrow))
-    end
+  # The two ends of the arrow's base, `d` inside the box's edge, and its tip between them
+  ends(d) = b.placement == :bottom ? ((cx - a, top + d), (cx, top - a), (cx + a, top + d)) :
+            b.placement == :top    ? ((cx - a, top + height - d), (cx, top + height + a), (cx + a, top + height - d)) :
+            b.placement == :right  ? ((left + d, cy - a), (left - a, cy), (left + d, cy + a)) :
+                                     ((left + width - d, cy - a), (left + width + a, cy), (left + width - d, cy + a))
+  # With a line round the box, the arrow's base covers the line where the two meet, so that they're one shape
+  from, tip, to = ends(b.line === nothing ? 0px : 1px)
+  path(ctx, close=true, background=b.fill) do p
+    move_to(p, from); line_to(p, tip); line_to(p, to)
+  end
+  b.line === nothing && return
+  # Then the arrow's two sides join the line round the box, which runs along the middle of the box's outer pixel
+  from, tip, to = ends(0.5px)
+  path(ctx, color=b.line, width=1px) do p
+    move_to(p, from); line_to(p, tip); line_to(p, to)
   end
 end
 
