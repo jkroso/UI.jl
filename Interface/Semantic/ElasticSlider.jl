@@ -145,6 +145,8 @@ into one when the pointer comes within a few pixels of it, and a Force Touch tra
   # The sizes when the theme's text has its usual size. The rest of it is in proportion to the thumb.
   thumb::px = 24px
   track::px = 8px
+  # The most the track stretches past an end. Give a slider with something close beside it less, so the thumb stops short of it.
+  stretch::px = 26px
   # The size of the label, the readout and the tag. `nothing` is 13pt at the theme's size.
   text_size::Any = nothing
   # --- what it's doing ---
@@ -171,7 +173,6 @@ into one when the pointer comes within a few pixels of it, and a Force Touch tra
   version::Int = 0                # goes up each time the pointer or a key changes it
 end
 
-const STRETCH = 26.0     # the most the track stretches past an end, in px at Arc's size
 const DETENT = 7.0       # how near a mark the pointer has to come to click into it
 const BUMP = 260.0       # how fast a key at an end hits it, in px a second
 const REACH = 12.0       # how far round the thumb a press still takes hold of it
@@ -182,6 +183,7 @@ const TRACK_NAME = "ElasticSlider track"
 unit(s::ElasticSlider) = s.thumb.value / 24 * scale(theme(s))
 thumb_px(s::ElasticSlider) = s.thumb.value * scale(theme(s))
 track_px(s::ElasticSlider) = s.track.value * scale(theme(s))
+stretch_px(s::ElasticSlider) = s.stretch.value * scale(theme(s))
 text_size(s::ElasticSlider) = s.text_size === nothing ? sized(13pt, theme(s)) : s.text_size
 span(s::ElasticSlider) = s.max == s.min ? 1.0 : s.max - s.min
 
@@ -417,8 +419,8 @@ follow!(s::ElasticSlider, at, now; first=false) = begin
   d = s.drag
   raw = at - d.grab
   edge = clamp(raw, 0.0, 100.0)
-  # iOS's resistance: each pixel past the end gives less, and it never goes past STRETCH
-  limit = STRETCH * unit(s)
+  # iOS's resistance: each pixel past the end gives less, and it never goes past `stretch`
+  limit = stretch_px(s)
   past = (raw - edge) / 100 * s.rail
   set!(s.over, sign(past) * (1 - 1 / (abs(past) * 0.55 / limit + 1)) * limit, now)
   detent = detent_at(s, edge)
@@ -608,7 +610,7 @@ draw(ctx, size, ui::ConcreteRect, s::ElasticSlider) = begin
   s.disabled && Skia.sk_canvas_save_layer_alpha(ctx, C_NULL, 0x80)
   # The band grows away from the end it's held at, and thins as it does, like a band pulled tight. A press thickens it.
   bw = w + abs(over)
-  bh = track_px(s) * (1 + s.press.x * 0.45) * (1 - min(abs(over) / (STRETCH * k), 1.0) * 0.32)
+  bh = track_px(s) * (1 + s.press.x * 0.45) * (1 - min(abs(over) / stretch_px(s), 1.0) * 0.32)
   bl, bt = over < 0 ? l + w - bw : l, mid - bh / 2
   rounded_rectangle(ctx, bl, bt, bw, bh, bh / 2, background=t.line)
   at = s.pos.x + s.lag.x
@@ -676,7 +678,7 @@ integrate(s::ElasticSlider) = s.value
 
 # What `describe` reads, so that it only runs again when one of these changes
 inputs(s::ElasticSlider) = (s.value, s.min, s.max, s.step, s.marks, s.format, s.label, s.show_value, s.start_icon,
-                            s.end_icon, s.disabled, s.thumb, s.track, s.text_size, s.version, s.tag_opacity)
+                            s.end_icon, s.disabled, s.thumb, s.track, s.stretch, s.text_size, s.version, s.tag_opacity)
 
 # A slider made again in place of this one carries on moving from where it was
 carry!(new::ElasticSlider, old::ElasticSlider) = begin

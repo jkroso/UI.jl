@@ -6,7 +6,7 @@
 @use "../Geometric"...
 @use "../abstract" SemanticUI describe
 @use "../draw" frame rect
-@use "./ElasticSlider" ElasticSlider rail STRETCH LINGER
+@use "./ElasticSlider" ElasticSlider rail LINGER
 
 "A component at the top of the window, so the slider is described again on each frame, as it is in an app"
 @def mutable struct Holder <: SemanticUI
@@ -75,7 +75,7 @@ end
   a = s.over.x
   move(win, right + 200, y)
   b = s.over.x
-  @test 0 < a < b < STRETCH
+  @test 0 < a < b < s.stretch.value
   # Pulled five times as far, it stretches less than twice as far
   @test b < 2a
   # Past the start it stretches the other way
