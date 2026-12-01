@@ -1236,6 +1236,12 @@ outline(x, y, w, h, r::Radii) = begin
   p
 end
 
+"How long the path is that `outline` makes round a box `w` by `h` with the corners `r`. A corner is a quarter of an ellipse, by Ramanujan's sum."
+perimeter(w, h, r::Radii) = begin
+  quarter(rx, ry) = rx > 0 && ry > 0 ? π * (3(rx + ry) - sqrt((3rx + ry) * (rx + 3ry))) / 4 : 0.0
+  2w + 2h - sum(r) + sum(c -> quarter(r[2c - 1], r[2c]), 1:4)
+end
+
 "A Skia path of the border `widths` thick of a box: the shape of its outside, with the shape of its inside cut out"
 ring(x, y, w, h, radii, widths) = begin
   t, r, b, l = widths
@@ -1301,21 +1307,81 @@ shade(e::Edge, i) = begin
   dark ? darker(e.colors[i]) : e.colors[i]
 end
 
-"Draw a line `wide` thick from `a` to `z`, in dashes or dots"
-dashes(canvas, a, z, wide, style, color) = with_paint(color) do paint
+"""
+Draw a line `wide` thick from `a` to `z`, in dashes or dots, so that it ends the same way at both ends.
+
+A dot is as wide as the line, and there's a dot at each end, with the rest spread evenly between them. Dashes are as
+WebKit draws them: a dash at each end up to twice as long as the line is thick, and between them dashes and gaps
+three times as long, or less on a short line, moved along so that the two ends match.
+
+With `fit=false` the line is one piece of a longer one, as a line under text is drawn a word at a time: its dots and
+dashes fall where they would on one line from the page's edge, so that the pieces join with no seam.
+"""
+dashes(canvas, a, z, wide, style, color; fit=true) = with_paint(color) do paint
+  long = hypot(z[1] - a[1], z[2] - a[2])
+  (long <= 0 || wide <= 0) && return
+  along = ((z[1] - a[1]) / long, (z[2] - a[2]) / long)
+  at(d) = (Float32(a[1] + along[1] * d), Float32(a[2] + along[2] * d))
+  fit || return pieces(canvas, paint, at, a[1] * along[1] + a[2] * along[2], long, wide, style)
+  if style == :dotted
+    room = long - wide
+    room <= 0 && return Skia.sk_canvas_draw_circle(canvas, at(long / 2)..., Float32(min(wide, long) / 2), paint)
+    n = max(1, round(Int, room / 2wide))
+    for k in 0:n
+      Skia.sk_canvas_draw_circle(canvas, at(wide / 2 + k * room / n)..., Float32(wide / 2), paint)
+    end
+    return
+  end
+  # The parts of the line that are drawn, from `a`
+  drawn = Tuple{Float64,Float64}[]
+  draw!(from, to) = isempty(drawn) || drawn[end][2] < from - 1e-6 ? push!(drawn, (from, to)) : (drawn[end] = (drawn[end][1], to))
+  ends = min(2wide, max(wide, long / 3))
+  draw!(0.0, ends)
+  rest = long - 2ends
+  dash = min(3wide, max(wide, rest / 3))
+  if rest > dash + 1
+    # Start with a gap after the first end, then move the dashes along so that there's as much at each end
+    n = floor(Int, rest / dash)
+    left = rest - n * dash
+    phase = isodd(n) ? dash - left / 2 : left > 0 ? 2dash - (dash + left) / 2 : 1.5dash
+    d = ends
+    while d < long - ends - 1e-6
+      on = phase < dash
+      step = min((on ? dash : 2dash) - phase, long - ends - d)
+      on && draw!(d, d + step)
+      d += step
+      phase = on ? dash : 0.0
+    end
+  end
+  draw!(long - ends, long)
   Skia.sk_paint_set_style(paint, Skia.sk_paint_style_t(1))
   Skia.sk_paint_set_stroke_width(paint, Float32(wide))
-  # A dot is as wide as the line, and a dash three times that
-  gaps = style == :dotted ? Float32[0, 2wide] : Float32[3wide, 3wide]
-  style == :dotted && Skia.sk_paint_set_stroke_cap(paint, Skia.sk_stroke_cap_t(1))
-  effect = Skia.sk_path_effect_create_dash(gaps, Cint(2), 0f0)
-  Skia.sk_paint_set_path_effect(paint, effect)
-  p = Skia.sk_path_new()
-  Skia.sk_path_move_to(p, Float32(a[1]), Float32(a[2]))
-  Skia.sk_path_line_to(p, Float32(z[1]), Float32(z[2]))
-  Skia.sk_canvas_draw_path(canvas, p, paint)
-  Skia.sk_path_delete(p)
-  Skia.sk_path_effect_unref(effect)
+  for (from, to) in drawn
+    Skia.sk_canvas_draw_line(canvas, at(from)..., at(to)..., paint)
+  end
+end
+
+"The dots or dashes of `dashes` with `fit=false`, on a line `long` px long that starts `from` px from the page's edge"
+pieces(canvas, paint, at, from, long, wide, style) = begin
+  if style == :dotted
+    # A dot each 2 × `wide`, from the page's edge. The piece with a dot's middle draws it.
+    first = ceil(Int, (from - wide / 2) / 2wide)
+    for k in first:typemax(Int)
+      c = k * 2wide + wide / 2 - from
+      c < long || break
+      Skia.sk_canvas_draw_circle(canvas, at(c)..., Float32(wide / 2), paint)
+    end
+  else
+    # A dash 3 × `wide` long each 6 × `wide`, from the page's edge
+    Skia.sk_paint_set_style(paint, Skia.sk_paint_style_t(1))
+    Skia.sk_paint_set_stroke_width(paint, Float32(wide))
+    for k in floor(Int, from / 6wide):typemax(Int)
+      start = k * 6wide - from
+      start < long || break
+      lo, hi = max(start, 0.0), min(start + 3wide, long)
+      hi > lo && Skia.sk_canvas_draw_line(canvas, at(lo)..., at(hi)..., paint)
+    end
+  end
 end
 
 paint!(canvas, e::Edge) = begin
@@ -1381,19 +1447,30 @@ paint!(canvas, e::Edge) = begin
       Skia.sk_path_delete(made)
     end
     if st in (:dashed, :dotted)
-      if e.radii == SQUARE
+      # As in WebKit, a side is a straight line unless the inside of the border is round at one of its two corners
+      inside = inner(e.radii, e.widths)
+      if all(c -> inside[2c - 1] == 0 && inside[2c] == 0, (i, i % 4 + 1))
         a, z = i == 1 ? ((x, y + t / 2), (x + w, y + t / 2)) : i == 2 ? ((x + w - r / 2, y), (x + w - r / 2, y + h)) :
                i == 3 ? ((x, y + h - b / 2), (x + w, y + h - b / 2)) : ((x + l / 2, y), (x + l / 2, y + h))
         dashes(canvas, a, z, wide, st, colors[i])
       else
-        # Along the middle of the border, round its corners
+        # Along the middle of the border, round its corners. The line is cut to where the border is, as WebKit cuts it:
+        # the line goes along the sides beside this one too, and one with no border would show as a tick at each end.
+        area = ring(x, y, w, h, e.radii, e.widths)
+        Skia.sk_canvas_clip_path_with_operation(canvas, area, Skia.SK_CLIP_OP_INTERSECT, true)
+        Skia.sk_path_delete(area)
         half = map(v -> v / 2, e.widths)
-        p = outline(x + half[4], y + half[1], w - half[2] - half[4], h - half[1] - half[3], inner(e.radii, half))
+        inside = inner(e.radii, half)
+        p = outline(x + half[4], y + half[1], w - half[2] - half[4], h - half[1] - half[3], inside)
+        # The gaps are as long as it takes for the outline to hold a whole number of dashes, so that no part of one is left where it starts
+        long = max(1.0, perimeter(w - half[2] - half[4], h - half[1] - half[3], inside))
+        n = max(1, round(Int, long / (st == :dotted ? 2wide : 6wide)))
         with_paint(colors[i]) do paint
           Skia.sk_paint_set_style(paint, Skia.sk_paint_style_t(1))
           Skia.sk_paint_set_stroke_width(paint, Float32(wide))
           st == :dotted && Skia.sk_paint_set_stroke_cap(paint, Skia.sk_stroke_cap_t(1))
-          effect = Skia.sk_path_effect_create_dash(st == :dotted ? Float32[0, 2wide] : Float32[3wide, 3wide], Cint(2), 0f0)
+          gaps = st == :dotted ? Float32[0, long / n] : Float32[3wide, max(0.0, long / n - 3wide)]
+          effect = Skia.sk_path_effect_create_dash(gaps, Cint(2), 0f0)
           Skia.sk_paint_set_path_effect(paint, effect)
           Skia.sk_canvas_draw_path(canvas, p, paint)
           Skia.sk_path_effect_unref(effect)
@@ -1686,7 +1763,8 @@ paint!(canvas, s::Stroke) = begin
   if s.style == :upright
     return with_paint(paint -> Skia.sk_canvas_draw_rect(canvas, rect(s.x, s.y, s.w, s.h), paint), s.color)
   elseif s.w > s.h && s.style in (:dotted, :dashed)
-    return dashes(canvas, (s.x, s.y + s.h / 2), (s.x + s.w, s.y + s.h / 2), s.h, s.style, s.color)
+    # A line under text is drawn a word at a time
+    return dashes(canvas, (s.x, s.y + s.h / 2), (s.x + s.w, s.y + s.h / 2), s.h, s.style, s.color; fit=false)
   elseif s.w <= s.h && s.style in (:dotted, :dashed)
     return dashes(canvas, (s.x + s.w / 2, s.y), (s.x + s.w / 2, s.y + s.h), s.w, s.style, s.color)
   end

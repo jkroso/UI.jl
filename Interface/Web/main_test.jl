@@ -647,6 +647,35 @@ pixel(p, x, y; at=p.at) = begin
   (Int(out[1]), Int(out[2]), Int(out[3]))
 end
 
+@testset "borders" begin
+  # Only the bottom of a box with round corners at the top is dashed: its sides draw nothing, as a line that ends in a tick
+  p = Web.page("""<!DOCTYPE html><body style="margin:0"><div style="width:40px;height:16px;border-bottom:4px dashed red;border-radius:6px 6px 0 0"></div></body>"""; wide=100)
+  red((r, g, b)) = r > 200 && g < 80 && b < 80
+  white(c) = all(>(240), c)
+  @test red(pixel(p, 38, 18)) && all(y -> white(pixel(p, 0, y)) && white(pixel(p, 39, y)), 10:15)
+  # A dash fills each end, and the dashes between are moved so that both ends are the same: 0–8, 16–24 and 32–40
+  @test all(x -> red(pixel(p, x, 18)) == (x ÷ 8 in (0, 2, 4)), 0:39)
+  # Dots are spread so that there's one at each end, inside the line
+  dots = Web.page("""<!DOCTYPE html><body style="margin:0"><div style="width:42px;border-bottom:6px dotted red"></div></body>"""; wide=100)
+  @test red(pixel(dots, 3, 3)) && red(pixel(dots, 40, 3)) && white(pixel(dots, 9, 3))
+  # A line under text is drawn a word at a time, and its dots go on from one word to the next as on one line: a dot each 8 px from 2
+  info = Ref(Skia.sk_image_info_t(C_NULL, Skia.SK_COLOR_TYPE_RGBA_8888, Skia.SK_ALPHA_TYPE_PREMUL, 40, 8))
+  rgba = zeros(UInt8, 4 * 40 * 8)
+  GC.@preserve info rgba begin
+    surface = Skia.sk_surface_make_raster_n32_premul(pointer_from_objref(info), C_NULL)
+    canvas = Skia.sk_surface_get_canvas(surface)
+    Skia.sk_canvas_clear(canvas, 0xffffffff)
+    Paint.paint!(canvas, Paint.Stroke(0, 2, 11, 4, :dotted, 0xffff0000))
+    Paint.paint!(canvas, Paint.Stroke(11, 2, 29, 4, :dotted, 0xffff0000))
+    image = Skia.sk_surface_make_image_snapshot(surface)
+    Skia.sk_image_read_pixels(image, pointer_from_objref(info), rgba, Csize_t(4 * 40), Cint(0), Cint(0), Skia.sk_image_caching_hint_t(0))
+    Skia.sk_image_unref(image)
+    Skia.sk_surface_unref(surface)
+  end
+  under(x) = (k = 4 * (4 * 40 + x); (Int(rgba[k + 1]), Int(rgba[k + 2]), Int(rgba[k + 3])))
+  @test all(x -> red(under(x)), (2, 10, 18, 26, 34)) && all(x -> white(under(x)), (6, 14, 22, 30))
+end
+
 @testset "a video of another site" begin
   # What the address of a frame says of a video of YouTube: one video, a list of videos, or a video of a list
   v = Embed.video("https://www.youtube.com/embed/kc9HwsxE1OY?start=10")
