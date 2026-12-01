@@ -753,15 +753,19 @@ hide_menu!(window) = close_popup!(window, :menu)
 
 const bubble_colour = colorant"rgb(50,50,50)"
 const ARROW = 5px   # how far a tooltip's arrow sticks out, and half how wide it is
+const ARROW_BEND = 3px   # how round the corners are where a card's arrow meets its box
+const TIP_BEND = 1.5px   # how round the tip of a card's arrow is
 
 """
 A box with an arrow that points at what it's about. A tooltip is a dark one. A
 popover, such as a colour picker that drops down from a swatch, is a card with
 a line round it: give it the card's colour as `fill` and its edge's as `line`.
-The line goes round the box and the arrow as one shape.
+The line goes round the box and the arrow as one shape, and the arrow's base
+curves into the box's edge. Its content draws no edge of its own, as a
+ColorPicker with `card=false` doesn't.
 
-    popup!(w, Bubble(content=picker, target=swatch, fill=t.surface, line=t.line, corner=8px, arrow=7px),
-           anchor=swatch, placement=:bottom, gap=10px)
+    popup!(w, Bubble(content=ColorPicker(card=false), target=swatch, fill=t.surface, line=t.line, corner=8px, arrow=8px),
+           anchor=swatch, placement=:bottom, gap=11px)
 """
 @def mutable struct Bubble <: SemanticUI
   content::Any = nothing
@@ -783,8 +787,8 @@ end
 
 placed!(b::Bubble, side) = (b.placement = side; nothing)
 
-describe(b::Bubble) = Box(radius(b.corner), background(b.fill), b.shade,
-                          (b.line === nothing ? () : (border(1px, :solid, b.line),))..., b.content)
+# A card's line is drawn round it and its arrow together (see `draw_card`). A border would take room in the box.
+describe(b::Bubble) = Box(radius(b.corner), background(b.fill), b.shade, b.content)
 
 """
 Where on the edge of the bubble `ui` the middle of its arrow is. It's in line
@@ -795,30 +799,76 @@ bubble that's too small for that has it in its middle.
 arrow_point(b::Bubble, ui) = begin
   (;left, top, width, height) = ui
   x, y, w, h = target_box(b)
-  mx, my = min(b.corner + b.arrow, width / 2), min(b.corner + b.arrow, height / 2)
+  clear = b.corner + b.arrow + (b.line === nothing ? 0px : ARROW_BEND)
+  mx, my = min(clear, width / 2), min(clear, height / 2)
   (clamp(x + w/2, left + mx, left + width - mx), clamp(y + h/2, top + my, top + height - my))
 end
 
-draw(ctx, size, ui::ConcreteRect, b::Bubble) = begin
+draw(ctx, size, ui::ConcreteRect, b::Bubble) = b.line === nothing ? draw_arrow(ctx, ui, b) : draw_card(ctx, ui, b)
+
+"A tooltip's arrow: a triangle of its colour, out from the edge of its box"
+draw_arrow(ctx, ui, b::Bubble) = begin
   (;left, top, width, height) = ui
   a = b.arrow
   cx, cy = arrow_point(b, ui)
-  # The two ends of the arrow's base, `d` inside the box's edge, and its tip between them
-  ends(d) = b.placement == :bottom ? ((cx - a, top + d), (cx, top - a), (cx + a, top + d)) :
-            b.placement == :top    ? ((cx - a, top + height - d), (cx, top + height + a), (cx + a, top + height - d)) :
-            b.placement == :right  ? ((left + d, cy - a), (left - a, cy), (left + d, cy + a)) :
-                                     ((left + width - d, cy - a), (left + width + a, cy), (left + width - d, cy + a))
-  # With a line round the box, the arrow's base covers the line where the two meet, so that they're one shape
-  from, tip, to = ends(b.line === nothing ? 0px : 1px)
   path(ctx, close=true, background=b.fill) do p
-    move_to(p, from); line_to(p, tip); line_to(p, to)
+    if b.placement == :bottom
+      move_to(p, (cx - a, top)); line_to(p, (cx, top - a)); line_to(p, (cx + a, top))
+    elseif b.placement == :top
+      move_to(p, (cx - a, top + height)); line_to(p, (cx, top + height + a)); line_to(p, (cx + a, top + height))
+    elseif b.placement == :right
+      move_to(p, (left, cy - a)); line_to(p, (left - a, cy)); line_to(p, (left, cy + a))
+    else
+      move_to(p, (left + width, cy - a)); line_to(p, (left + width + a, cy)); line_to(p, (left + width, cy + a))
+    end
   end
-  b.line === nothing && return
-  # Then the arrow's two sides join the line round the box, which runs along the middle of the box's outer pixel
-  from, tip, to = ends(0.5px)
-  path(ctx, color=b.line, width=1px) do p
-    move_to(p, from); line_to(p, tip); line_to(p, to)
+end
+
+"""
+A Skia path round the box `ui` of the card `b` and its arrow, as one shape, `inset` inside
+their edge. The arrow's base curves into the box's edge, and its tip is a little round.
+"""
+card_outline(b::Bubble, ui, inset) = begin
+  (;left, top, width, height) = ui
+  l, t, r, d = left + inset, top + inset, left + width - inset, top + height - inset
+  corner = max(0px, b.corner - inset)
+  cx, cy = arrow_point(b, ui)
+  p = Skia.sk_path_new()
+  # A line toward `p1`, then a curve of `radius` round the corner at `p1` toward `p2`
+  bend(p1, p2, radius) = Skia.sk_path_arc_to_with_points(p, flt(p1[1]), flt(p1[2]), flt(p2[1]), flt(p2[2]), flt(radius))
+  # The arrow on the side that goes along `along` through `mid`, sticking out along `out`
+  arrow(mid, along, out) = begin
+    from, tip, to = mid .- along .* b.arrow, mid .+ out .* b.arrow, mid .+ along .* b.arrow
+    bend(from, tip, ARROW_BEND); bend(tip, to, TIP_BEND); bend(to, to .+ along .* b.arrow, ARROW_BEND)
   end
+  # Clockwise from the top left corner. The arrow is on the side of the box that faces what it points at.
+  Skia.sk_path_move_to(p, flt(l + corner), flt(t))
+  b.placement == :bottom && arrow((cx, t), (1, 0), (0, -1))
+  bend((r, t), (r, d), corner)
+  b.placement == :left && arrow((r, cy), (0, 1), (1, 0))
+  bend((r, d), (l, d), corner)
+  b.placement == :top && arrow((cx, d), (-1, 0), (0, 1))
+  bend((l, d), (l, t), corner)
+  b.placement == :right && arrow((l, cy), (0, -1), (-1, 0))
+  bend((l, t), (l + corner, t), corner)
+  Skia.sk_path_close(p)
+  p
+end
+
+"A card's arrow, and one line round the card and its arrow together"
+draw_card(ctx, ui, b::Bubble) = begin
+  # The box's background has filled the box already, so the arrow is filled in only outside it, clear of what's in the box
+  shape = card_outline(b, ui, 0px)
+  Skia.sk_canvas_save(ctx)
+  inside = Ref(Skia.sk_rect_t(flt(ui.left), flt(ui.top), flt(ui.left + ui.width), flt(ui.top + ui.height)))
+  Skia.sk_canvas_clip_rect_with_operation(ctx, inside, Skia.SK_CLIP_OP_DIFFERENCE, false)
+  fill_path(ctx, shape, b.fill)
+  Skia.sk_canvas_restore(ctx)
+  Skia.sk_path_delete(shape)
+  # The line runs along the middle of the edge's outer pixel, as a border's does
+  edge = card_outline(b, ui, 0.5px)
+  stroke_path(ctx, edge, BorderSide(1px, BorderStyle.solid, b.line))
+  Skia.sk_path_delete(edge)
 end
 
 """

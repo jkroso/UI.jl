@@ -412,7 +412,7 @@ let w = Window(Page(Widens()), size=(300px, 200px))
 end
 
 # A bubble can be a card with a line round it, as a popover is. The line goes round the box and
-# its arrow as one shape: the arrow covers the line where they meet, and has the line along its sides.
+# its arrow as one shape: it leaves the box's top where the arrow starts, and goes along the arrow's sides.
 @use "./draw" Bubble
 @use Colors: @colorant_str
 let card = Bubble(content=Box(width(60px), height(40px)), target=(40px, 0px, 20px, 10px), placement=:bottom,
@@ -422,16 +422,17 @@ let card = Bubble(content=Box(width(60px), height(40px)), target=(40px, 0px, 20p
   # The pixel `x`, `y` is the one whose bottom right corner is at (x, y)
   opaque(x, y) = reinterpret(UInt32, pixels[y, x]) >> 24 > 0xc0
   white(x, y) = opaque(x, y) && reinterpret(UInt32, pixels[y, x]) & 0xff > 0xc0
-  # A 1px line on a slant spreads over two pixels, so it's not as opaque in each
-  black(x, y) = reinterpret(UInt32, pixels[y, x]) >> 24 > 0x80 && reinterpret(UInt32, pixels[y, x]) & 0xff < 0x40
+  black(x, y) = opaque(x, y) && reinterpret(UInt32, pixels[y, x]) & 0xff < 0x40
+  # A 1px line on a slant spreads over two pixels, so it's grey in each, and not quite opaque
+  inked(x, y) = reinterpret(UInt32, pixels[y, x]) >> 24 > 0x80 && reinterpret(UInt32, pixels[y, x]) & 0xff < 0xa0
   # The box is at 20, 20 and 60 wide, so the arrow points up from its middle, to a tip at 50, 13
   @test arrow_point(card, (left=20px, top=20px, width=60px, height=40px))[1] == 50px
   @test white(50, 18) && white(51, 18)                     # inside the arrow
   @test !opaque(50, 12) && !opaque(40, 18)                 # past its tip, and beside it
   @test black(30, 21) && black(70, 21)                     # the line along the box's top
-  @test white(50, 21)                                      # which the arrow's base covers
+  @test white(50, 21)                                      # which leaves the top where the arrow is
   # Across the arrow, a little above the box: nothing, then its line, then white inside it
-  row = [(opaque(x, 18), black(x, 18)) for x in 40:50]
+  row = [(opaque(x, 18), inked(x, 18)) for x in 40:50]
   @test !row[1][1] && any(last, row) && white(50, 18)
   @test findfirst(last, row) < findfirst(x -> white(x, 18), 40:50)
 end

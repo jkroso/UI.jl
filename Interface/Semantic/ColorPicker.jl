@@ -15,6 +15,7 @@
   dragging::Symbol = :none
   copy::Any = nothing   # the copy button, kept so it remembers when it was clicked
   onchange::Any = nothing   # called with the picker each time a click or a drag picks a colour
+  card::Bool = true         # false leaves out its own background and edge, for a picker in the card of something else, such as a Bubble
 end
 
 "The button that copies the colour's hex code"
@@ -85,9 +86,10 @@ const PICKER_PAD = 12px
 
 describe(cp::ColorPicker) = begin
   rgb = convert(RGB, cp.color)
-  Column(width(SHADE_SIZE + 2PICKER_PAD), padding(PICKER_PAD),
-         radius(8px), border(1px, :solid, theme(cp).line),
-         background(theme(cp).surface),
+  # Without its card it keeps the room that its edge takes, so it's the same size
+  look = cp.card ? (padding(PICKER_PAD), radius(8px), border(1px, :solid, theme(cp).line), background(theme(cp).surface)) :
+                   (padding(PICKER_PAD + 1px),)
+  Column(width(SHADE_SIZE + 2PICKER_PAD), look...,
     Box(width(SHADE_SIZE), height(SHADE_SIZE)),
     Box(height(10px)),
     Box(width(SHADE_SIZE), height(HUE_HEIGHT)),

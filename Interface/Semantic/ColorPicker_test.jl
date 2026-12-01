@@ -45,3 +45,19 @@ spot(r, fx, fy) = ((r.left + r.width * fx).value, (r.top + r.height * fy).value)
   @test length(picked) == 3
   release(win)
 end
+
+@use "../draw" rect
+@use "../abstract" describe
+@use Colors: alpha
+@testset "A picker with no card has no background or edge, and is the same size" begin
+  with_card, bare = ColorPicker(), ColorPicker(card=false)
+  a, b = Window(with_card, size=(260px, 340px)), Window(bare, size=(260px, 340px))
+  frame(a); frame(b)
+  @test (rect(bare).width, rect(bare).height) == (rect(with_card).width, rect(with_card).height)
+  place(r) = (r.left, r.top, r.width, r.height)
+  @test map(place, areas(bare)) == map(place, areas(with_card))
+  # The edge and the background come from the card, so a picker without one leaves them to what it's in
+  look = describe(bare)
+  @test isempty(look.border.top) && alpha(look.background.color) == 0
+  @test !isempty(describe(with_card).border.top)
+end
