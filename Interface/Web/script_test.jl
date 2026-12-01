@@ -43,6 +43,11 @@ lines(l, level=:log) = [text for (lv, text) in l.scripts.log if lv == level]
   @test_throws JS.ScriptError JS.evaluate(quick, "while (true) {}")
   @test time() - t < 5
   @test JS.evaluate(quick, "'alive'") == "alive"
+  # A Julia function that a script calls can use up the script's time. JavaScriptCore then makes no array for what
+  # the function gives back, and the script is stopped. It ended the program when the array was used anyway.
+  quick["slow"] = () -> (t = time(); while time() - t < 0.5 end; Any[1, [2, 3]])
+  @test_throws JS.ScriptError JS.evaluate(quick, "slow()")
+  @test JS.evaluate(quick, "'alive'") == "alive"
   # Each context has memory of its own, which closing it frees. In one shared group, each closed page kept about 1 MB for ever.
   group(x) = ccall((:JSContextGetGroup, JS.LIB), Ptr{Cvoid}, (Ptr{Cvoid},), x.ref)
   @test group(c) != group(quick)

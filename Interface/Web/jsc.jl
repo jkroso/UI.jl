@@ -268,7 +268,12 @@ value(c::Context, x::Real) = ccall((:JSValueMakeNumber, LIB), Handle, (Handle, C
 value(c::Context, x::Union{AbstractString,Symbol,AbstractChar}) = with(s -> ccall((:JSValueMakeString, LIB), Handle, (Handle, Handle), c.ref, s), string(x))
 value(c::Context, o::Object) = o.ref
 value(c::Context, xs::Union{AbstractVector,Tuple}) = begin
-  array = ccall((:JSObjectMakeArray, LIB), Handle, (Handle, Csize_t, Ptr{Handle}, Ptr{Handle}), c.ref, 0, C_NULL, C_NULL)
+  # Once a script has run for longer than its limit, JavaScriptCore makes no array: it gives what stops the script.
+  # That happens when a Julia function that the script calls uses up the time, as one that's compiled the first time can.
+  exception = Ref{Handle}(C_NULL)
+  array = ccall((:JSObjectMakeArray, LIB), Handle, (Handle, Csize_t, Ptr{Handle}, Ptr{Handle}), c.ref, 0, C_NULL, exception)
+  check(c, exception)
+  array == C_NULL && throw(ScriptError("JavaScriptCore made no array", "", 0, ""))
   for (i, x) in enumerate(xs)
     ccall((:JSObjectSetPropertyAtIndex, LIB), Cvoid, (Handle, Handle, Cuint, Handle, Ptr{Handle}), c.ref, array, i - 1, value(c, x), C_NULL)
   end
