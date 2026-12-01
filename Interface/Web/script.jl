@@ -287,9 +287,15 @@ inner(io::IO, s::Scripts, e::Element) = foreach(c -> html(io, s, c), get(s.conte
 const AROUND = Dict("table" => ("<table>", 1), "thead" => ("<table><thead>", 2), "tbody" => ("<table><tbody>", 2), "tfoot" => ("<table><tfoot>", 2),
                     "tr" => ("<table><tbody><tr>", 3), "colgroup" => ("<table><colgroup>", 2))
 
-"The nodes that `html` writes, as it would be read in an element with the tag `inside`. They're in no tree."
-parsed(s::Scripts, html::AbstractString, inside::AbstractString) = begin
-  open, deep = get(AROUND, inside, ("", 0))
+"The tag of the <svg> or <math> that `e` is in, or that it is, or nothing"
+foreign(e) = (while e isa Element; e.tag in ("svg", "math") && return e.tag; e = e.parent end; nothing)
+
+"The nodes that `html` writes, as it would be read in the element `inside` (`nothing` is the body). They're in no tree."
+parsed(s::Scripts, html::AbstractString, inside::Union{Element,Nothing}) = begin
+  open, deep = get(AROUND, inside === nothing ? "body" : inside.tag, ("", 0))
+  # In an <svg> or a <math>, a tag that ends with `/>` has nothing in it. The reader knows that only inside one.
+  outer = foreign(inside)
+  outer === nothing || ((open, deep) = ("<$outer>", 1))
   doc = document((s.doc.mode == :quirks ? "" : "<!DOCTYPE html>") * "<body>" * open * html)
   from = doc.body
   for _ in 1:deep
@@ -410,12 +416,12 @@ natives(s::Scripts) = begin
     "outer" => id -> sprint(html, s, element(s, id)),
     "setHTML" => (id, value) -> begin
       e = element(s, id)
-      refill!(e, parsed(s, value, e.tag))
+      refill!(e, parsed(s, value, e))
       touched()
     end,
     "parse" => (inside, value) -> begin
       fragment = Element("#fragment")
-      refill!(fragment, parsed(s, value, inside == 0 ? "body" : element(s, inside).tag))
+      refill!(fragment, parsed(s, value, inside == 0 ? nothing : element(s, inside)))
       number(s, fragment)
     end,
 

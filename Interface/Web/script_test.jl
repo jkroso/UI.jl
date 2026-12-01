@@ -130,6 +130,12 @@ end
   js(l, "t.rows[0].innerHTML = '<td>only</td>'")
   @test js(l, "t.rows[0].cells.length + t.rows[0].cells[0].textContent") == "1only"
   js(l, "t.remove()")
+  # In an <svg>, a tag that ends with `/>` has nothing in it, as when the page is read
+  js(l, "var svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg'); document.body.appendChild(svg); svg.innerHTML = '<g><path d=\"M0 0\"/><path d=\"M1 1\"/><circle r=\"2\"/></g><text>hi</text>'")
+  @test js(l, "svg.childNodes.length + ' ' + svg.firstChild.childNodes.length + ' ' + (svg.querySelectorAll('path')[1].parentNode === svg.firstChild)") == "2 3 true"
+  js(l, "svg.firstChild.innerHTML = '<rect/><rect/>'; svg.lastChild.insertAdjacentHTML('beforebegin', '<line/><line/>')")
+  @test js(l, "svg.firstChild.childNodes.length + ' ' + svg.childNodes.length") == "2 4"
+  js(l, "svg.remove()")
   # What the tag says
   p = doc.body.children[2]
   js(l, "var p = document.getElementById('p'); p.setAttribute('title', 'T'); p.id = 'q'; p.className = 'one two'; p.classList.add('three'); p.classList.remove('one'); p.classList.toggle('four')")
