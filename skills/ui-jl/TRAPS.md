@@ -11,6 +11,7 @@ Each of these cost time in a real session. Check the ones that your layout touch
 - **`Alignment.Center` cuts long text at both ends.** A `Text` that's wider than its clipped Box sits in the middle, so its start is cut off as well as its end. Use `Alignment.Start` for text that can be too long.
 - **Text that can't wrap makes its parents wider.** Give the container `clip=true`, or `clip_x=true` to keep the tails of the letters, when long text must stop at an edge.
 - **`offset_x` and `offset_y` move the container that has them**, with all that's in it, and its clip edges too. To scroll content under a fixed clip, clip an outer container and offset an inner one: `Row(clip_x=true, Box(offset_x=-x, child))`.
+- **`rotate`, `scale` and `opacity` don't change the layout.** `rect(node)` and clicks go by where the container was laid out, not where it's drawn. A test of something drawn smaller can't read that from its width.
 - **A long list needs only the rows in view.** Thousands of nodes make each frame slow. Work out which rows the scroll shows from `scroll.offset` and the row height, build those, and put an empty `Box(height(...))` above and below for the rest. A `describe` that reads `scroll.offset` needs a Scroll that's kept and put back with `reuse!(scroll, content)`.
 - **`rect(node)` is from the last frame.** It's `nothing`, or stale, for a node that wasn't drawn in it. Draw a frame before you read it, and don't anchor a popup to a button that was made this frame.
 

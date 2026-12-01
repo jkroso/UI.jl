@@ -359,7 +359,32 @@ function draw_children(ctx, ui::ConcreteRect)
   end
 end
 
+"True when a container is drawn turned, grown or faded: see `Container`"
+transformed(c::Container) = c.rotate != 0 || c.scale != 1 || c.opacity < 1
+transformed(_) = false
+
 draw(ctx, size, ui::ConcreteRect) = begin
+  from = ui.from
+  transformed(from) || return draw_rect(ctx, size, ui)
+  from.opacity <= 0 && return nothing
+  saved = Skia.sk_canvas_get_save_count(ctx)
+  Skia.sk_canvas_save(ctx)
+  ox, oy = flt(ui.left + ui.width * from.origin[1]), flt(ui.top + ui.height * from.origin[2])
+  Skia.sk_canvas_translate(ctx, ox, oy)
+  from.rotate == 0 || Skia.sk_canvas_rotate_radians(ctx, Float32(deg2rad(from.rotate)))
+  from.scale == 1 || Skia.sk_canvas_scale(ctx, Float32(from.scale), Float32(from.scale))
+  Skia.sk_canvas_translate(ctx, -ox, -oy)
+  # The container and all that's in it are drawn as one picture, which is then laid on the canvas faded
+  from.opacity < 1 && Skia.sk_canvas_save_layer_alpha(ctx, C_NULL, UInt8(round(255 * from.opacity)))
+  try
+    draw_rect(ctx, size, ui)
+  finally
+    Skia.sk_canvas_restore_to_count(ctx, saved)
+  end
+end
+
+"Draw a container and what's in it where it was laid out"
+draw_rect(ctx, size, ui::ConcreteRect) = begin
   from = ui.from
   (;background, radius) = from
   isempty(from.shadow) || draw_shadow(ctx, ui, from.shadow)

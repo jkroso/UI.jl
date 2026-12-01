@@ -158,6 +158,13 @@ any further no longer forces the container (and its parents) to be wider.
 `clip_x` cuts children off at the left and right edges only. Text is a little
 taller than its box, so this keeps the tails of its letters.
 `name` only labels the container in the layout inspector.
+
+`rotate`, `scale` and `opacity` change only how a container and what's in it
+are drawn. It turns `rotate` degrees clockwise and grows `scale` times, both
+about `origin`, which is a part of its width and of its height from its top
+left: (0.5, 0.5) is its middle, and (0.5, 1.0) the middle of its bottom edge.
+`opacity` fades it and all that's in it as one picture. None of them changes
+the layout, and a click goes by where the container was laid out.
 """
 @abstract struct Container <: GeometricUI
   background::Background=Background()
@@ -174,6 +181,10 @@ taller than its box, so this keeps the tails of its letters.
   clip_x::Bool=false
   offset_x::px=0px
   offset_y::px=0px
+  rotate::Float64=0.0
+  scale::Float64=1.0
+  origin::Tuple{Float64,Float64}=(0.5, 0.5)
+  opacity::Float64=1.0
   name::String=""
 end
 

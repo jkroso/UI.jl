@@ -108,6 +108,7 @@ Containers also take:
 - `justify`: where the run of children sits along the layout direction.
 - `child_gap`: space between children.
 - `clip=true`: hide what doesn't fit. Without it, content that can't wrap any further makes its parents wider. `clip_x=true` hides it at the left and right edges only, which keeps the tails of letters in a line of text.
+- `rotate=15`, `scale=0.9` and `opacity=0.5`: draw the container and all that's in it turned clockwise by that many degrees, at that size, or faded. It turns and grows about `origin`, a part of its width and of its height: `(0.5, 0.5)`, its middle, unless you give another, like `(0.5, 1.0)` for the middle of its bottom edge. They change only the drawing. The layout stays as it was, and a click goes by where the container was laid out.
 
 `border(2px, :solid, colour)` draws all four sides. Pick sides with `border(...)[:left, :right]`, and use `border(...; between=true)[:between]` to draw a line between children only. A border can be `:solid`, `:dashed`, `:dotted` or `:double`.
 

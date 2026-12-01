@@ -55,6 +55,26 @@ let soft = Box(width(100px), height(100px), padding(30px), Box(width(40px), heig
   @test shade(50, 50) == 0
 end
 
+# A box that's turned, grown or faded is drawn that way, with what's in it, and its layout stays as it was.
+# This black bar is 80×20px in the middle of a 100×100px box.
+bar(; kw...) = Box(width(100px), height(100px), Box(width(80px), height(20px), background("black"); kw...))
+let paint(ui) = drawing(draw, (100px, 100px), describe(ui, (100px, 100px)), scale=(1f0, 1f0)),
+    shade(pixels, x, y) = reinterpret(UInt32, pixels[y, x]) >> 24
+  flat = paint(bar())
+  @test shade(flat, 15, 50) == 255 && shade(flat, 50, 20) == 0
+  # Turned a quarter of the way round its middle, it stands upright
+  upright = paint(bar(rotate=90))
+  @test shade(upright, 50, 20) == 255 && shade(upright, 15, 50) == 0
+  # Half as big, from the middle of its left edge, it ends halfway along
+  half = paint(bar(scale=0.5, origin=(0.0, 0.5)))
+  @test shade(half, 15, 50) == 255 && shade(half, 55, 50) == 0 && shade(half, 15, 44) == 0
+  # Faded to half, it's half as dark, and at nothing it isn't drawn
+  @test 120 <= shade(paint(bar(opacity=0.5)), 50, 50) <= 135
+  @test shade(paint(bar(opacity=0.0)), 50, 50) == 0
+  # The layout is as it was
+  @test describe(bar(rotate=90, scale=0.5), (100px, 100px)).children[1].width == 80px
+end
+
 # A node that `describe` makes afresh on each frame, like the arrow of a dropdown, is the same node
 # from one frame to the next. Without that, the cursor resting on it asks for a new frame for ever.
 @use "./abstract" GeometricUI handled
