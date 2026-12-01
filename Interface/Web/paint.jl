@@ -189,7 +189,9 @@ mutable struct Layer <: Item
   blend::Symbol
   effects::Vector{Effect}
   bounds::Union{NTuple{4,Float64},Nothing}
+  isolate::Bool
 end
+Layer(opacity, blend, effects, bounds) = Layer(opacity, blend, effects, bounds, true)
 struct Unlayer <: Item end
 
 "From here to the `Unmove` that matches, what's drawn is moved, turned or made bigger: the six numbers are those of CSS's matrix()"
@@ -823,7 +825,7 @@ piece!(l::List, b::Box, ox, oy) = begin
   shape = isempty(s.clippath) ? nothing : cut_shape(s.clippath, w, h, s.size)
   shape === nothing || push!(l.items, Clip(x + shape[1], y + shape[2], shape[3], shape[4], shape[5], shape[6]))
   layered = s.opacity < 1 || s.blend != :normal || !isempty(s.filter) || !isempty(s.mask)
-  lay = layered ? Layer(s.opacity, s.blend, s.filter, isempty(s.filter) ? bounds(made) : nothing) : nothing
+  lay = layered ? Layer(s.opacity, s.blend, s.filter, isempty(s.filter) ? bounds(made) : nothing, !isempty(s.mask)) : nothing
   lay === nothing || push!(l.items, lay)
   if b.element !== nothing && (mv !== nothing || lay !== nothing)
     l.composited[b.element] = (mv, lay, b, x, y)
@@ -2060,7 +2062,7 @@ filters(effects) = begin
 end
 
 paint!(canvas, f::Layer) = begin
-  if f.opacity >= 1.0 && f.blend == :normal && isempty(f.effects)
+  if !f.isolate && f.opacity >= 1.0 && f.blend == :normal && isempty(f.effects)
     Skia.sk_canvas_save(canvas)
     return nothing
   end
@@ -2140,7 +2142,7 @@ draw(canvas, l::List; top=-Inf, bottom=Inf, scroll=0.0, at=l.now[]) = begin
       pinned -= 1
       idx += 1
       continue
-    elseif i isa Layer && i.opacity <= 0.0
+    elseif i isa Layer && i.opacity <= 0.0 && i.blend == :normal
       # Skip entire hidden composited layer subtree up to matching Unlayer
       depth = 1
       idx += 1

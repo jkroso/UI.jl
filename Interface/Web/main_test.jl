@@ -886,3 +886,20 @@ end
   once = Web.page("""<!DOCTYPE html><body style="margin:0"><img src="m.png"></body>"""; wide=100, pictures, at=5.0)
   @test once.until == 3 && !Web.moving(once) && red(pixel(once, 35, 10))
 end
+
+@testset "layer isolation" begin
+  # background-clip: text uses an isolated layer + dst_in: it must not erase content drawn earlier outside the text box
+  p1 = Web.page("""<!DOCTYPE html><body style="margin:0">
+    <div style="width:100px;height:60px;background:#e02020"></div>
+    <div style="margin-top:4px;font:bold 20px Helvetica;background:linear-gradient(#00f, #0f0);-webkit-background-clip:text;background-clip:text;color:transparent">Pro</div>
+  </body>"""; wide=100)
+  r1, g1, b1 = pixel(p1, 50, 30)
+  @test r1 > 200 && g1 < 60 && b1 < 60
+  # mask-image uses an isolated layer + dst_in: it must not erase content drawn earlier outside the masked box
+  p2 = Web.page("""<!DOCTYPE html><body style="margin:0">
+    <div style="width:100px;height:60px;background:#2040e0"></div>
+    <div style="width:40px;height:20px;background:#e02020;mask-image:linear-gradient(black, transparent)"></div>
+  </body>"""; wide=100)
+  r2, g2, b2 = pixel(p2, 50, 30)
+  @test b2 > 200 && r2 < 60 && g2 < 90
+end
