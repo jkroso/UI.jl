@@ -6,6 +6,7 @@
 @use "./Checkbox" Checkbox
 @use "./Toggle" Toggle
 @use "./Slider" Slider
+@use "./ElasticSlider" ElasticSlider
 @use "./ProgressBar" ProgressBar
 @use "./RadioGroup" RadioGroup
 @use "./Select" Select
@@ -26,4 +27,4 @@
 @use "./Recorder" AudioRecorder
 @use "./Mermaid" Mermaid
 
-export Button, ButtonGroup, TextInput, Checkbox, Toggle, Slider, ProgressBar, RadioGroup, Select, Item, Menu, Dropdown, SVG, SVGPath, Icon, AbstractSatellite, Tooltip, KeyCombo, Table, TableHeader, TableRow, TableCell, ListTree, ItemGroup, ColorPicker, Inspector, inspect, Link, STLViewer, AudioPlayer, VideoPlayer, AudioRecorder, Mermaid
+export Button, ButtonGroup, TextInput, Checkbox, Toggle, Slider, ElasticSlider, ProgressBar, RadioGroup, Select, Item, Menu, Dropdown, SVG, SVGPath, Icon, AbstractSatellite, Tooltip, KeyCombo, Table, TableHeader, TableRow, TableCell, ListTree, ItemGroup, ColorPicker, Inspector, inspect, Link, STLViewer, AudioPlayer, VideoPlayer, AudioRecorder, Mermaid

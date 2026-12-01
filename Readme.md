@@ -47,7 +47,7 @@ Resolves the geometric description into one of an image appropriate for a given 
 
 Extracts the domain data currently represented by a semantic UI tree. This pairs with `describe(data)`: `describe` creates editable semantic state from data, while `integrate` collects that edited state back into domain values.
 
-The components that hold a value define it: `integrate` gives the text of a `TextInput`, whether a `Checkbox` is ticked or a `Toggle` is on, the value of a `Slider`, the chosen option of a `Dropdown`, a `Select` or a `RadioGroup`, and the colour of a `ColorPicker`. Define it for your own nodes in terms of theirs, e.g. `integrate(row::TodoRow) = TodoItem(integrate(row.input), integrate(row.checkbox))`.
+The components that hold a value define it: `integrate` gives the text of a `TextInput`, whether a `Checkbox` is ticked or a `Toggle` is on, the value of a `Slider` or an `ElasticSlider`, the chosen option of a `Dropdown`, a `Select` or a `RadioGroup`, and the colour of a `ColorPicker`. Define it for your own nodes in terms of theirs, e.g. `integrate(row::TodoRow) = TodoItem(integrate(row.input), integrate(row.checkbox))`.
 
 ### `inputs(ui::SemanticUI)`
 
