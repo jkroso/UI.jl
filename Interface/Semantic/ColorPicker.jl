@@ -14,6 +14,7 @@
   color::HSV = HSV(225, 0.8, 0.8)
   dragging::Symbol = :none
   copy::Any = nothing   # the copy button, kept so it remembers when it was clicked
+  onchange::Any = nothing   # called with the picker each time a click or a drag picks a colour
 end
 
 "The button that copies the colour's hex code"
@@ -179,6 +180,9 @@ update_hue!(cp, bar, mx) = begin
   cp.color = HSV(h, cp.color.s, cp.color.v)
 end
 
+"Tell the picker's `onchange` that it picked a colour"
+changed!(cp::ColorPicker) = (cp.onchange === nothing || cp.onchange(cp); nothing)
+
 # A crosshair over the square of shades and the bar of hues, where a click picks a colour
 cursor(cp::ColorPicker) = begin
   found, w = areas(cp), window_of(cp)
@@ -195,9 +199,11 @@ onkey(cp::ColorPicker, e::KeyPress{Keys.mouse_left}) = begin
   if inside(shade, (mx, my))
     cp.dragging = :shade
     update_shade!(cp, shade, mx, my)
+    changed!(cp)
   elseif inside(bar, (mx, my))
     cp.dragging = :hue
     update_hue!(cp, bar, mx)
+    changed!(cp)
   end
   handled
 end
@@ -209,6 +215,7 @@ onmouse(cp::ColorPicker, e::MouseMove) = begin
   found === nothing && return
   mx, my = e.position
   cp.dragging == :shade ? update_shade!(cp, found[1], mx, my) : update_hue!(cp, found[2], mx)
+  changed!(cp)
   handled   # the drag is the picker's, so the nodes above don't act on it too
 end
 
