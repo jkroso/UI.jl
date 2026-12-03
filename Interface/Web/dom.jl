@@ -139,6 +139,7 @@ end
 
 # What's in these is text as it's written: a < in it starts no tag
 const RAW = ("script", "style", "title", "textarea", "xmp", "noembed", "noframes", "iframe")
+const RAW_END = Dict(t => Regex("</$t\\b[^>]*>?", "i") for t in RAW)
 
 "The tags and the runs of text of a page of HTML. Comments are kept when `comments=true`."
 tokens(html::String; comments::Bool=false) = begin
@@ -179,7 +180,7 @@ tokens(html::String; comments::Bool=false) = begin
       attrs, i, closed = attributes(html, lt + ncodeunits(m.match), ord)
       push!(out, Token(:open, name, attrs, "", closed, ord !== nothing && length(ord) > 1 ? ord : nothing))
       if name in RAW && !closed
-        close = findnext(Regex("</$name\\b[^>]*>?", "i"), html, min(i, n + 1))
+        close = findnext(RAW_END[name], html, min(i, n + 1))
         stop = close === nothing ? n + 1 : first(close)
         i <= stop - 1 && push!(out, Token(:text, "", NO_ATTRS, html[i:prevind(html, stop)]))
         push!(out, Token(:close, name, NO_ATTRS, ""))
@@ -206,6 +207,8 @@ const TABLE_PARTS = Set(["caption", "colgroup", "col", "tbody", "thead", "tfoot"
 const GROUPS = Set(["tbody", "thead", "tfoot"])
 # An end tag doesn't end an element outside one of these
 const SCOPE = Set(["table", "td", "th", "caption", "html"])
+const SCOPE_LI = union(SCOPE, ("ul", "ol"))
+const SCOPE_DL = union(SCOPE, ("dl",))
 
 """
 How a browser lays the page out, which its doctype says: `:standards` for a
@@ -309,9 +312,9 @@ document(html::AbstractString; comments::Bool=false) = begin
         close_to!(i)
       end
       if name == "li"
-        (i = scoped(("li",); stop=union(SCOPE, ("ul", "ol")))) !== nothing && close_to!(i)
+        (i = scoped(("li",); stop=SCOPE_LI)) !== nothing && close_to!(i)
       elseif name in ("dd", "dt")
-        (i = scoped(("dd", "dt"); stop=union(SCOPE, ("dl",)))) !== nothing && close_to!(i)
+        (i = scoped(("dd", "dt"); stop=SCOPE_DL)) !== nothing && close_to!(i)
       elseif name in HEADINGS && top().tag in HEADINGS
         pop!(stack)
       elseif name == "option"
@@ -414,16 +417,23 @@ walk(f, e::Element) = begin
 end
 
 # Shadow DOM trees: kept in side tables so `Element`'s struct layout stays unchanged.
+# `SHADOW_HOSTS` stores a `WeakRef` to the host so `SHADOWS` and `SHADOW_HOSTS` never form an uncollectable WeakKeyDict cycle.
 const SHADOWS = WeakKeyDict{Element,Element}()       # host element => shadow root (#fragment)
-const SHADOW_HOSTS = WeakKeyDict{Element,Element}()  # shadow root (#fragment) => host element
+const SHADOW_HOSTS = WeakKeyDict{Element,WeakRef}()  # shadow root (#fragment) => WeakRef(host element)
 const SHADOW_ADOPTED = WeakKeyDict{Element,String}() # shadow root (#fragment) => adopted stylesheets CSS
 const ATTR_ORDER = WeakKeyDict{Element,Vector{String}}() # element => HTML source attribute order
 
 attr_order(e::Element) = isempty(ATTR_ORDER) ? nothing : get(ATTR_ORDER, e, nothing)
 
 shadow(e::Element) = isempty(SHADOWS) ? nothing : get(SHADOWS, e, nothing)
-shadow_host(r::Element) = isempty(SHADOW_HOSTS) ? nothing : get(SHADOW_HOSTS, r, nothing)
-set_shadow!(host::Element, root::Element) = (SHADOWS[host] = root; SHADOW_HOSTS[root] = host; root)
+shadow_host(r::Element) = begin
+  isempty(SHADOW_HOSTS) && return nothing
+  wr = get(SHADOW_HOSTS, r, nothing)
+  wr === nothing && return nothing
+  v = wr.value
+  v isa Element ? v : nothing
+end
+set_shadow!(host::Element, root::Element) = (SHADOWS[host] = root; SHADOW_HOSTS[root] = WeakRef(host); root)
 shadow_adopted(r::Element) = isempty(SHADOW_ADOPTED) ? "" : get(SHADOW_ADOPTED, r, "")
 set_shadow_adopted!(r::Element, css::AbstractString) = (isempty(css) ? delete!(SHADOW_ADOPTED, r) : (SHADOW_ADOPTED[r] = String(css)); r)
 

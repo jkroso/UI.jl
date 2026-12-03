@@ -9,6 +9,7 @@
 @use "../web/dom" => Dom
 @use "../web/script" => Script
 @use "../web/live" => Live
+@use "../web/main" => Web
 
 "The page that `html` writes, with its scripts run"
 running(html; kw...) = Live.live(html; wide=400, kw...)
@@ -1185,6 +1186,38 @@ end
   Live.click!(l_po, 60.0, 36.0)
   @test js(l_po, "window._hits") == 1
   close(l_po)
+
+  # PageCache memory boundedness: replaced/removed Boxes and old Styles are GC-collectible (no unbounded memo retention),
+  # and cached <svg> boxes only retain SVG subtree styles instead of the whole document's Look.
+  let
+    check_page_cache_gc() = begin
+      l_mem = Live.live("""<!DOCTYPE html><body style="margin:0">
+        <div id="keep"><svg width="16" height="16"><rect id="r" width="16" height="16" fill="red"/></svg></div>
+        <div id="anim" style="width:100px;height:20px">tick</div>
+        <div id="churn"></div>
+      </body>"""; wide=300, high=200)
+      Live.page!(l_mem)
+      pc = Web.PAGE_CACHE[l_mem.options.clock]
+      anim_el = only(filter(c -> c isa Dom.Element && Dom.attr(c, "id") == "anim", l_mem.doc.body.children))
+      old_box_ref = (@noinline (d, k) -> WeakRef(d[k]))(pc.boxes, anim_el)
+      # Churn styles and add/remove elements across frames
+      for i in 1:40
+        js(l_mem, "document.getElementById('anim').style.width = '$(100 + i)px'; document.getElementById('churn').innerHTML = '<div>item $i</div><div>extra $i</div>';")
+        Live.page!(l_mem)
+      end
+      Live.page!(l_mem)
+      # Replaced Box was not pinned in any strong layout/paint cache
+      GC.gc(true); GC.gc(true)
+      @test old_box_ref.value === nothing
+      # Removed DOM elements are pruned from pc.boxes (stays bounded, not 40*2 = 80+)
+      @test length(pc.boxes) < 40
+      # Cached SVG look contains SVG elements but does NOT retain unrelated HTML elements like #anim
+      svg_look = Live.Paint.SVG_LOOK[l_mem.page.list]
+      @test !haskey(svg_look, anim_el)
+      close(l_mem)
+    end
+    check_page_cache_gc()
+  end
 
   close(l_wc)
 end

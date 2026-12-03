@@ -57,7 +57,7 @@ using Base.ScopedValues: ScopedValue, with
 @use "./paint" => Paint
 @use "./script" => JS
 @use "./script" Scripts ScriptError
-@use "./main" Page Pictures page moving due retry!
+@use "./main" Page Pictures page moving due retry! forget_page! release
 @use "./embed" => Embed
 @use "./files" => FilesMod
 @use "./url" resolve
@@ -110,8 +110,11 @@ live(html::AbstractString; wide=700, zoom=1.0, load=src -> nothing, pictures=Pic
   s.computed = (e, name) -> computed(l, e, name)
   s.window = () -> (Float64(l.options.wide / l.options.zoom), Float64(something(l.options.high, 800) / l.options.zoom), l.options.dark)
   on_post_parent === nothing || (JS.ON_POST_PARENT[s] = on_post_parent)
+  wl = WeakRef(l)
   JS.ON_POST_FRAME[s] = (frame_el, data_json, target_origin) -> begin
-    q = get!(() -> Tuple{Element,String,String}[], FRAME_TO_CHILD, l)
+    lv = wl.value
+    lv isa Live || return nothing
+    q = get!(() -> Tuple{Element,String,String}[], FRAME_TO_CHILD, lv)
     push!(q, (frame_el, data_json, target_origin))
     nothing
   end
@@ -133,6 +136,7 @@ end
 const LIVE_FRAMES = WeakKeyDict{Live,IdDict{Element,FrameEntry}}()
 const FRAME_TO_PARENT = WeakKeyDict{Live,Vector{Tuple{Element,String,String}}}()  # (iframe_el, data_json, origin)
 const FRAME_TO_CHILD = WeakKeyDict{Live,Vector{Tuple{Element,String,String}}}()   # (iframe_el, data_json, target_origin)
+const NO_IFRAMES = WeakKeyDict{Live,Bool}()                                       # true when last DOM walk found zero <iframe> elements
 
 function frame_origin(url::AbstractString)
   m = match(r"^https?://[^/?#]+"i, url)
@@ -187,6 +191,10 @@ end
 
 function sync_frames!(l::Live)
   (FRAME_DEPTH[] >= MAX_FRAME_DEPTH || !isopen(l)) && return false
+  # Fast path: skip full DOM walk when no <iframe> existed and no script mutated the DOM since
+  if !l.scripts.changed && !l.scripts.full_changed && get(NO_IFRAMES, l, false)
+    return false
+  end
   # Collect connected <iframe> elements
   seen_els = Element[]
   walk(l.doc.root) do e
@@ -204,7 +212,11 @@ function sync_frames!(l::Live)
       end
     end
   end
-  isempty(seen_els) && return changed
+  if isempty(seen_els)
+    NO_IFRAMES[l] = true
+    return changed
+  end
+  delete!(NO_IFRAMES, l)
   base_url = JS.home(l.scripts)
   parent_files = FilesMod.files_of(l.options.load)
   for el in seen_els
@@ -249,8 +261,11 @@ function sync_frames!(l::Live)
     child_load = parent_files !== nothing ? FilesMod.loader(parent_files, resolved) : l.options.load
     child_allowed = parent_files !== nothing ? (a -> FilesMod.readable(parent_files, a, resolved)) : l.scripts.allowed
     c_orig = frame_origin(resolved)
+    wl_up = WeakRef(l)
     post_up = (data_json, target_origin) -> begin
-      q = get!(() -> Tuple{Element,String,String}[], FRAME_TO_PARENT, l)
+      lv = wl_up.value
+      lv isa Live || return nothing
+      q = get!(() -> Tuple{Element,String,String}[], FRAME_TO_PARENT, lv)
       push!(q, (el, data_json, c_orig))
       nothing
     end
@@ -278,6 +293,17 @@ Base.close(l::Live) = begin
   end
   delete!(FRAME_TO_PARENT, l)
   delete!(FRAME_TO_CHILD, l)
+  delete!(NO_IFRAMES, l)
+  delete!(STYLE_SNAP, l)
+  delete!(STALE_EL, l)
+  StyleMod.untrack!(l.doc.root)
+  StyleMod.forget_clock!(l.options.clock)
+  forget_page!(l.options.clock)
+  release(l.pictures)
+  empty!(l.places)
+  empty!(l.boxes)
+  l.page = nothing
+  l.focused = l.over = l.pressed = nothing
   close(l.scripts)
 end
 Base.isopen(l::Live) = isopen(l.scripts)
@@ -696,6 +722,7 @@ page!(l::Live; need_places::Bool=false, place_target::Union{Element,Nothing}=not
     end
   end
   began = time()
+  (s.changed || s.full_changed) && delete!(NO_IFRAMES, l)
   s.changed = false
   s.full_changed = false
   empty!(s.composited)

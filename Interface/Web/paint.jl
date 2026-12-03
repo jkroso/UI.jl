@@ -562,7 +562,6 @@ backdrop!(l::List, s::Style, i, from, cut, radii) = begin
   oy = ry == :space && h >= 2th ? 0.0 : px(at[2], h - th)
   again(r, fits) = r == :no_repeat || (r == :space && !fits) ? :no_repeat : :repeat
   item = Backing(cut[1], cut[2], cut[3], cut[4], radii, source, x + ox, y + oy, tw, th, (again(rx, w >= 2tw), again(ry, h >= 2th)), gx, gy, s.size, C_NULL)
-  item.source isa Blend && finalizer(release, item)
   push!(l.items, item)
 end
 
@@ -582,7 +581,6 @@ glyphs!(l::List, f::Font, chars, widths, x, y, color; blur=0.0, stroke=0.0) = be
         ids = UInt16[]; sizehint!(ids, n - i + 1)
         xs = Float32[]; sizehint!(xs, n - i + 1)
         run = Glyphs(x + at, y, 0.0, use, ids, xs, color, blur, stroke, C_NULL)
-        finalizer(release, run)
         push!(l.items, run)
       end
       push!(run.ids, id)
@@ -833,7 +831,7 @@ emit!(l::List, b::Box, ox, oy; cuts=nothing) = begin
   s = b.style
   whole = apart(b)
   pc = PAINT_CACHE[]
-  can_cache = pc !== nothing && cuts === nothing && b.element !== nothing && b.kind == :block && !b.atomic && l.behind !== b && !haskey(l.still, b)
+  can_cache = pc && cuts === nothing && b.element !== nothing && b.kind == :block && !b.atomic && l.behind !== b && !haskey(l.still, b)
   if !(whole || (b.kind != :text && (s.position != :static || s.float != :none)))
     if can_cache
       ps = PAINT_SKIPPED[]
@@ -842,7 +840,7 @@ emit!(l::List, b::Box, ox, oy; cuts=nothing) = begin
       cb_bot = isempty(CB_STACK) ? NaN : CB_STACK[end][2]
       vh = VIEW_HIGH[]
       if is_sk
-        pm = get(pc, b, nothing)
+        pm = b.paint_memo
         if pm isa PaintMemo && !pm.whole && pm.ox == ox && pm.oy == oy && pm.w == b.width && pm.h == b.height &&
            pm.matrix == l.matrix && pm.pinned == l.pinned && pm.no_clips == isempty(l.clips) && (pm.no_clips || pm.seen == l.seen) &&
            isequal(pm.cb_top, cb_top) && isequal(pm.cb_bot, cb_bot) && isequal(pm.vh, vh)
@@ -862,14 +860,12 @@ emit!(l::List, b::Box, ox, oy; cuts=nothing) = begin
       end
       i0 = length(l.items); p0 = length(l.places); k0 = length(l.links); w0 = length(l.words)
       ord0 = length(l.orders[end].pieces); fl0 = length(l.floats[end])
-      c0 = length(COMP_LOG); sp0 = length(SP_LOG); sl0 = length(SL_LOG); f0 = length(FIELD_LOG)
-      had_svg0 = haskey(SVG_LOOK, l)
+      c0 = length(COMP_LOG); sp0 = length(SP_LOG); sl0 = length(SL_LOG); svg0 = length(SVG_LOG); f0 = length(FIELD_LOG)
       bumped_sk = is_sk && PAINT_IN_SKIPPED[] == 0
       bumped_sk && (PAINT_IN_SKIPPED[] += 1)
       draw!(l, b, ox, oy)
       bumped_sk && (PAINT_IN_SKIPPED[] -= 1)
       if length(l.floats[end]) == fl0 && (length(l.items) - i0 >= 2 || length(l.orders[end].pieces) > ord0)
-        svgl = (!had_svg0 && haskey(SVG_LOOK, l)) ? SVG_LOOK[l] : nothing
         pcs = if length(l.orders[end].pieces) > ord0
           v = l.orders[end].pieces[ord0+1:end]
           length(v) > 1 && sort!(v; by=x -> (x[1], x[2], x[3]), alg=MergeSort)
@@ -877,16 +873,16 @@ emit!(l::List, b::Box, ox, oy; cuts=nothing) = begin
         else
           Tuple{Int,Int,Int,Vector{Item},Vector{Place},Vector{Link}}[]
         end
-        pc[b] = PaintMemo(false, ox, oy, b.width, b.height, l.matrix, l.pinned, isempty(l.clips),
-                          isempty(l.clips) ? NTuple{4,Float64}[] : copy(l.seen), cb_top, cb_bot, vh,
-                          l.items[i0+1:end], l.places[p0+1:end], l.links[k0+1:end], l.words[w0+1:end], pcs,
-                          length(COMP_LOG) > c0 ? COMP_LOG[c0+1:end] : Pair{Element,Tuple{Union{Move,Nothing},Union{Layer,Nothing},Box,Float64,Float64}}[],
-                          length(SP_LOG) > sp0 ? SP_LOG[sp0+1:end] : Pair{Element,Stick}[],
-                          length(SL_LOG) > sl0 ? SL_LOG[sl0+1:end] : Pair{Tuple{Float64,Float64,Float64,Float64,String},Stick}[],
-                          svgl,
-                          length(FIELD_LOG) > f0 ? FIELD_LOG[f0+1:end] : Pair{Element,Vector{Words}}[])
+        b.paint_memo = PaintMemo(false, ox, oy, b.width, b.height, l.matrix, l.pinned, isempty(l.clips),
+                                 isempty(l.clips) ? NTuple{4,Float64}[] : copy(l.seen), cb_top, cb_bot, vh,
+                                 l.items[i0+1:end], l.places[p0+1:end], l.links[k0+1:end], l.words[w0+1:end], pcs,
+                                 length(COMP_LOG) > c0 ? COMP_LOG[c0+1:end] : Pair{Element,Tuple{Union{Move,Nothing},Union{Layer,Nothing},Box,Float64,Float64}}[],
+                                 length(SP_LOG) > sp0 ? SP_LOG[sp0+1:end] : Pair{Element,Stick}[],
+                                 length(SL_LOG) > sl0 ? SL_LOG[sl0+1:end] : Pair{Tuple{Float64,Float64,Float64,Float64,String},Stick}[],
+                                 length(SVG_LOG) > svg0 ? unique(SVG_LOG[svg0+1:end]) : Any[],
+                                 length(FIELD_LOG) > f0 ? FIELD_LOG[f0+1:end] : Pair{Element,Vector{Words}}[])
       else
-        delete!(pc, b)
+        b.paint_memo = nothing
       end
       return nothing
     end
@@ -905,7 +901,7 @@ emit!(l::List, b::Box, ox, oy; cuts=nothing) = begin
     cb_bot = isempty(CB_STACK) ? NaN : CB_STACK[end][2]
     vh = VIEW_HIGH[]
     if is_sk_w
-      pm = get(pc, b, nothing)
+      pm = b.paint_memo
       if pm isa PaintMemo && pm.whole && pm.ox == ox && pm.oy == oy && pm.w == b.width && pm.h == b.height &&
          pm.matrix == l.matrix && pm.pinned == l.pinned && pm.no_clips == isempty(l.clips) && (pm.no_clips || pm.seen == l.seen) &&
          isequal(pm.cb_top, cb_top) && isequal(pm.cb_bot, cb_bot) && isequal(pm.vh, vh)
@@ -928,8 +924,8 @@ emit!(l::List, b::Box, ox, oy; cuts=nothing) = begin
   c0 = (whole && can_cache && isempty(open)) ? length(COMP_LOG) : 0
   sp0 = (whole && can_cache && isempty(open)) ? length(SP_LOG) : 0
   sl0 = (whole && can_cache && isempty(open)) ? length(SL_LOG) : 0
+  svg0 = (whole && can_cache && isempty(open)) ? length(SVG_LOG) : 0
   f0 = (whole && can_cache && isempty(open)) ? length(FIELD_LOG) : 0
-  had_svg0 = (whole && can_cache && isempty(open)) ? haskey(SVG_LOOK, l) : true
   bumped_sk_w = is_sk_w && PAINT_IN_SKIPPED[] == 0
   bumped_sk_w && (PAINT_IN_SKIPPED[] += 1)
   if whole
@@ -949,18 +945,17 @@ emit!(l::List, b::Box, ox, oy; cuts=nothing) = begin
     if length(made) >= 2
       cb_top = isempty(CB_STACK) ? NaN : CB_STACK[end][1]
       cb_bot = isempty(CB_STACK) ? NaN : CB_STACK[end][2]
-      svgl = (!had_svg0 && haskey(SVG_LOOK, l)) ? SVG_LOOK[l] : nothing
-      pc[b] = PaintMemo(true, ox, oy, b.width, b.height, l.matrix, l.pinned, isempty(l.clips),
-                        isempty(l.clips) ? NTuple{4,Float64}[] : copy(l.seen), cb_top, cb_bot, VIEW_HIGH[],
-                        made, made_places, made_links, l.words[w0+1:end],
-                        Tuple{Int,Int,Int,Vector{Item},Vector{Place},Vector{Link}}[],
-                        length(COMP_LOG) > c0 ? COMP_LOG[c0+1:end] : Pair{Element,Tuple{Union{Move,Nothing},Union{Layer,Nothing},Box,Float64,Float64}}[],
-                        length(SP_LOG) > sp0 ? SP_LOG[sp0+1:end] : Pair{Element,Stick}[],
-                        length(SL_LOG) > sl0 ? SL_LOG[sl0+1:end] : Pair{Tuple{Float64,Float64,Float64,Float64,String},Stick}[],
-                        svgl,
-                        length(FIELD_LOG) > f0 ? FIELD_LOG[f0+1:end] : Pair{Element,Vector{Words}}[])
+      b.paint_memo = PaintMemo(true, ox, oy, b.width, b.height, l.matrix, l.pinned, isempty(l.clips),
+                               isempty(l.clips) ? NTuple{4,Float64}[] : copy(l.seen), cb_top, cb_bot, VIEW_HIGH[],
+                               made, made_places, made_links, l.words[w0+1:end],
+                               Tuple{Int,Int,Int,Vector{Item},Vector{Place},Vector{Link}}[],
+                               length(COMP_LOG) > c0 ? COMP_LOG[c0+1:end] : Pair{Element,Tuple{Union{Move,Nothing},Union{Layer,Nothing},Box,Float64,Float64}}[],
+                               length(SP_LOG) > sp0 ? SP_LOG[sp0+1:end] : Pair{Element,Stick}[],
+                               length(SL_LOG) > sl0 ? SL_LOG[sl0+1:end] : Pair{Tuple{Float64,Float64,Float64,Float64,String},Stick}[],
+                               length(SVG_LOG) > svg0 ? unique(SVG_LOG[svg0+1:end]) : Any[],
+                               length(FIELD_LOG) > f0 ? FIELD_LOG[f0+1:end] : Pair{Element,Vector{Words}}[])
     else
-      delete!(pc, b)
+      b.paint_memo = nothing
     end
   end
   z = s.zindex == NO_Z || (s.position == :static && !b.item) ? 0 : s.zindex
@@ -1002,17 +997,34 @@ struct PaintMemo
   comp::Vector{Pair{Element,Tuple{Union{Move,Nothing},Union{Layer,Nothing},Box,Float64,Float64}}}
   sp::Vector{Pair{Element,Stick}}
   sl::Vector{Pair{Tuple{Float64,Float64,Float64,Float64,String},Stick}}
-  svg_look::Any
+  svg_looks::Vector{Any}
   fields::Vector{Pair{Element,Vector{Words}}}
 end
 
 const PAINT_SKIPPED = Ref{Union{Base.IdSet{Box},Nothing}}(nothing)
-const PAINT_CACHE = Ref{Union{IdDict{Box,Any},Nothing}}(nothing)
+const PAINT_CACHE = Ref(false)
 const PAINT_IN_SKIPPED = Ref{Int}(0)
 const COMP_LOG = Pair{Element,Tuple{Union{Move,Nothing},Union{Layer,Nothing},Box,Float64,Float64}}[]
 const SP_LOG = Pair{Element,Stick}[]
 const SL_LOG = Pair{Tuple{Float64,Float64,Float64,Float64,String},Stick}[]
+const SVG_LOG = Any[]
 const FIELD_LOG = Pair{Element,Vector{Words}}[]
+
+@inline function record_svg_look!(l::List, pic)
+  pic === nothing && return nothing
+  existing = get(SVG_LOOK, l, nothing)
+  if existing === nothing
+    SVG_LOOK[l] = pic
+  elseif existing !== pic && pic isa IdDict{Element,Style}
+    if existing isa IdDict{Element,Style}
+      merged = copy(existing)
+      merge!(merged, pic)
+      SVG_LOOK[l] = merged
+    end
+  end
+  PAINT_CACHE[] && push!(SVG_LOG, pic)
+  nothing
+end
 
 @inline function replay_paint_side_effects!(l::List, pm::PaintMemo)
   if !isempty(pm.comp)
@@ -1035,7 +1047,11 @@ const FIELD_LOG = Pair{Element,Vector{Words}}[]
       push!(SL_LOG, kv)
     end
   end
-  pm.svg_look === nothing || haskey(SVG_LOOK, l) || (SVG_LOOK[l] = pm.svg_look)
+  if !isempty(pm.svg_looks)
+    for pic in pm.svg_looks
+      record_svg_look!(l, pic)
+    end
+  end
   if !isempty(pm.fields)
     for kv in pm.fields
       l.fields[kv.first] = kv.second
@@ -1149,11 +1165,11 @@ piece!(l::List, b::Box, ox, oy) = begin
   if b.element !== nothing && (mv !== nothing || lay !== nothing)
     h_comp = (mv, lay, b, x, y)
     l.composited[b.element] = h_comp
-    PAINT_CACHE[] === nothing || push!(COMP_LOG, b.element => h_comp)
+    PAINT_CACHE[] && push!(COMP_LOG, b.element => h_comp)
   end
   if st !== nothing
     sp = get!(() -> IdDict{Element,Stick}(), STICKY_PLACES, l)
-    log_s = PAINT_CACHE[] !== nothing
+    log_s = PAINT_CACHE[]
     for q in made_places
       if !q.fixed && !haskey(sp, q.element)
         sp[q.element] = st
@@ -1316,7 +1332,7 @@ draw!(l::List, b::Box, ox, oy) = begin
     radii = inner(corners(s, w, h), b.border)
     if b.widget == :svg
       if s.visible && iw > 0 && ih > 0
-        haskey(SVG_LOOK, l) || (SVG_LOOK[l] = b.picture)
+        record_svg_look!(l, b.picture)
         push!(l.items, Clip(cx, cy, iw, ih, radii), Drawing(cx, cy, iw, ih, b.element, b.picture), Unclip())
       end
     elseif b.widget == :canvas
@@ -1442,14 +1458,14 @@ draw!(l::List, b::Box, ox, oy) = begin
         had_fields !== nothing && el in had_fields && continue
         fw = map(shift_col_word, l.fields[el])
         l.fields[el] = fw
-        PAINT_CACHE[] !== nothing && push!(FIELD_LOG, el => fw)
+        PAINT_CACHE[] && push!(FIELD_LOG, el => fw)
       end
     end
   end
   if is_field && length(l.words) > w_field
     fw = l.words[w_field+1:end]
     l.fields[b.element] = fw
-    PAINT_CACHE[] !== nothing && push!(FIELD_LOG, b.element => fw)
+    PAINT_CACHE[] && push!(FIELD_LOG, b.element => fw)
   end
   pop!(CB_STACK)
   # The arrows of a list of choices
@@ -1581,7 +1597,7 @@ What to draw of the page whose <html> element has the box `root`, which is
 laid out `wide` px wide and `tall` px tall. `pictures` gives the picture of an
 address, as `boxes` takes it.
 """
-list(root::Box, wide, tall; pictures=src -> nothing, base="", at=nothing, high=NaN, layout_skipped=nothing, paint_cache=nothing) = begin
+list(root::Box, wide, tall; pictures=src -> nothing, base="", at=nothing, high=NaN, layout_skipped=nothing, use_cache::Bool=false) = begin
   l = List(Item[], Link[], Words[], Float64(wide), Float64(tall), 0x00000000, pictures, "", nothing, nothing, Clip[], Order[], nothing, 0,
            IdDict{Box,Tuple{Float64,Float64}}(), IdDict{Box,Tuple{Float64,Float64,Int}}(), SAME, 0, String(base), Place[], Vector{Vector{Item}}[], Ref{Any}(at), NTuple{4,Float64}[])
   sizehint!(l.items, 1024)
@@ -1598,14 +1614,21 @@ list(root::Box, wide, tall; pictures=src -> nothing, base="", at=nothing, high=N
   VIEW_HIGH[] = Float64(high)
   prev_ps, prev_pc, prev_isk = PAINT_SKIPPED[], PAINT_CACHE[], PAINT_IN_SKIPPED[]
   PAINT_SKIPPED[] = layout_skipped
-  PAINT_CACHE[] = paint_cache
+  PAINT_CACHE[] = use_cache
   PAINT_IN_SKIPPED[] = 0
-  empty!(COMP_LOG); empty!(SP_LOG); empty!(SL_LOG); empty!(FIELD_LOG)
+  empty!(COMP_LOG); empty!(SP_LOG); empty!(SL_LOG); empty!(SVG_LOG); empty!(FIELD_LOG)
   try
     piece!(l, root, 0.0, 0.0)
   finally
     empty!(CB_STACK)
-    empty!(COMP_LOG); empty!(SP_LOG); empty!(SL_LOG); empty!(FIELD_LOG)
+    empty!(COMP_LOG); empty!(SP_LOG); empty!(SL_LOG); empty!(SVG_LOG); empty!(FIELD_LOG)
+    # Drop build-only scratch references so retained display lists don't pin Pictures or Boxes
+    l.pictures = src -> nothing
+    empty!(l.still)
+    empty!(l.corners)
+    l.behind = nothing
+    l.heading = nothing
+    l.line = nothing
     PAINT_SKIPPED[] = prev_ps
     PAINT_CACHE[] = prev_pc
     PAINT_IN_SKIPPED[] = prev_isk
@@ -1687,11 +1710,16 @@ end
 rect(x, y, w, h) = Ref(Skia.sk_rect_t(Float32(x), Float32(y), Float32(x + w), Float32(y + h)))
 skia(m) = Ref(Skia.sk_matrix_t(Float32(m[1]), Float32(m[3]), Float32(m[5]), Float32(m[2]), Float32(m[4]), Float32(m[6]), 0f0, 0f0, 1f0))
 
+@inline uniform_radii(r::Radii) = r[1] == r[3] == r[5] == r[7] && r[2] == r[4] == r[6] == r[8] && r[1] > 0 && r[2] > 0
+
 "A Skia path round a box with the corners `r`"
 outline(x, y, w, h, r::Radii) = begin
   p = Skia.sk_path_new()
   if r == SQUARE
     Skia.sk_path_add_rect(p, rect(x, y, w, h), Skia.SK_PATH_DIRECTION_CW)
+    return p
+  elseif uniform_radii(r)
+    Skia.sk_path_add_rounded_rect(p, rect(x, y, w, h), Float32(r[1]), Float32(r[2]), Skia.SK_PATH_DIRECTION_CW)
     return p
   end
   right, bottom = x + w, y + h
@@ -1736,6 +1764,8 @@ end
 fill_shape(canvas, x, y, w, h, radii, paint) = begin
   if radii == SQUARE
     Skia.sk_canvas_draw_rect(canvas, rect(x, y, w, h), paint)
+  elseif uniform_radii(radii)
+    Skia.sk_canvas_draw_round_rect(canvas, rect(x, y, w, h), Float32(radii[1]), Float32(radii[2]), paint)
   else
     p = outline(x, y, w, h, radii)
     Skia.sk_canvas_draw_path(canvas, p, paint)
@@ -1882,6 +1912,16 @@ paint!(canvas, e::Edge) = begin
     return
   end
   if one && length(shown) == 4
+    if t == r == b == l && t <= min(w, h) / 2 && uniform_radii(e.radii) && e.radii[1] == e.radii[2] && e.radii[1] >= t
+      # Uniform circular rounded border: draw directly with Skia's analytic GPU RRect stroke instead of SkPathOps + SoftwarePathRenderer
+      rad = Float32(e.radii[1] - t / 2)
+      with_paint(colors[1]) do paint
+        Skia.sk_paint_set_style(paint, Skia.sk_paint_style_t(1))
+        Skia.sk_paint_set_stroke_width(paint, Float32(t))
+        Skia.sk_canvas_draw_round_rect(canvas, rect(x + t / 2, y + t / 2, w - t, h - t), rad, rad, paint)
+      end
+      return
+    end
     made = ring(x, y, w, h, e.radii, e.widths)
     with_paint(paint -> Skia.sk_canvas_draw_path(canvas, made, paint), colors[1])
     Skia.sk_path_delete(made)
@@ -1965,18 +2005,23 @@ paint!(canvas, e::Edge) = begin
   end
 end
 
-paint!(canvas, g::Glyphs) = begin
-  if g.blob == C_NULL
-    builder = Skia.sk_textblob_builder_new()
-    n = length(g.ids)
-    run = unsafe_load(Skia.sk_textblob_builder_alloc_run_pos_h(builder, g.font.raw, Cint(n), 0f0, C_NULL))
-    GC.@preserve g begin
-      unsafe_copyto!(run.glyphs, pointer(g.ids), n)
-      unsafe_copyto!(run.pos, pointer(g.xs), n)
-    end
-    g.blob = Skia.sk_textblob_builder_make(builder)
-    Skia.sk_textblob_builder_delete(builder)
+ensure_blob!(g::Glyphs) = begin
+  g.blob == C_NULL || return g.blob
+  builder = Skia.sk_textblob_builder_new()
+  n = length(g.ids)
+  run = unsafe_load(Skia.sk_textblob_builder_alloc_run_pos_h(builder, g.font.raw, Cint(n), 0f0, C_NULL))
+  GC.@preserve g begin
+    unsafe_copyto!(run.glyphs, pointer(g.ids), n)
+    unsafe_copyto!(run.pos, pointer(g.xs), n)
   end
+  g.blob = Skia.sk_textblob_builder_make(builder)
+  Skia.sk_textblob_builder_delete(builder)
+  g.blob == C_NULL || finalizer(release, g)
+  g.blob
+end
+
+paint!(canvas, g::Glyphs) = begin
+  ensure_blob!(g)
   with_paint(g.color) do paint
     blur = C_NULL
     if g.blur > 0
@@ -2147,6 +2192,17 @@ end
 # Bounded cache of rasterized large radial/conic gradients so Skia CPU doesn't re-evaluate millions of sqrt() pixels per frame
 const GRADIENT_CACHE = Dict{Any,Ptr{Cvoid}}()
 const GRADIENT_KEYS = Any[]
+
+function clear_gradient_cache!()
+  for img in values(GRADIENT_CACHE)
+    img != C_NULL && Skia.sk_image_unref(img)
+  end
+  empty!(GRADIENT_CACHE)
+  empty!(GRADIENT_KEYS)
+  nothing
+end
+
+__init__() = (empty!(GRADIENT_CACHE); empty!(GRADIENT_KEYS); nothing)
 
 cached_gradient(g::Blend, tw::Float64, th::Float64, em::Float64) = begin
   smooth_large = g.kind != :linear && !g.again && tw * th >= 65_536
@@ -2613,9 +2669,14 @@ draw(canvas, l::List; top=-Inf, bottom=Inf, scroll=0.0, at=l.now[]) = begin
   vh = (isfinite(top) && isfinite(bottom)) ? Float64(bottom - top) : NaN
   # A picture that moves shows its picture of the moment `at`, and the list is as it was after
   was, l.now[] = l.now[], at
+  # Reuse one antialiased fill SkPaint for Fill and plain Glyphs (the vast majority of items)
+  fill_paint = Skia.sk_paint_new()
+  Skia.sk_paint_set_antialias(fill_paint, true)
+  Skia.sk_paint_set_style(fill_paint, Skia.sk_paint_style_t(0))
   items = l.items
   n = length(items)
   idx = 1
+  try
   while idx <= n
     i = items[idx]
     if i isa Pin
@@ -2739,9 +2800,37 @@ draw(canvas, l::List; top=-Inf, bottom=Inf, scroll=0.0, at=l.now[]) = begin
         end
       end
     end
-    paint!(canvas, i)
+    if i isa Fill
+      Skia.sk_paint_set_color(fill_paint, i.color)
+      fill_shape(canvas, i.x, i.y, i.w, i.h, i.radii, fill_paint)
+    elseif i isa Glyphs && i.blur == 0.0 && i.stroke == 0.0
+      ensure_blob!(i)
+      Skia.sk_paint_set_color(fill_paint, i.color)
+      Skia.sk_canvas_draw_text_blob(canvas, i.blob, Float32(i.x), Float32(i.y), fill_paint)
+    elseif i isa Edge
+      paint!(canvas, i)
+    elseif i isa Stroke
+      paint!(canvas, i)
+    elseif i isa Clip
+      paint!(canvas, i)
+    elseif i isa Unclip
+      paint!(canvas, i)
+    elseif i isa Move
+      paint!(canvas, i)
+    elseif i isa Unmove
+      paint!(canvas, i)
+    elseif i isa Layer
+      paint!(canvas, i)
+    elseif i isa Unlayer
+      paint!(canvas, i)
+    else
+      paint!(canvas, i)
+    end
     idx += 1
   end
-  l.now[] = was
+  finally
+    Skia.sk_paint_delete(fill_paint)
+    l.now[] = was
+  end
   nothing
 end

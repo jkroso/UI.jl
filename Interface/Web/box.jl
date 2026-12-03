@@ -124,6 +124,8 @@ Base.@kwdef mutable struct Box
   lone::Any = nothing                  # of a box with a place of its own right in a flex box or a grid: that box, and how far across and down the room in its content the box's place in the text is, from 0 at the start to 1 at the end
   cols::Any = nothing                  # of a block in columns: where each column of it is cut from
   notch::NTuple{3,Float64} = (0.0, 0.0, 0.0)   # of a <fieldset> with a <legend>: how far down its border starts, and where the legend cuts the border, from and to
+  layout_memo::Any = nothing           # cached LayoutMemo from the last layout pass (lives on the Box so dead boxes are GC'd immediately)
+  paint_memo::Any = nothing            # cached PaintMemo from the last paint pass
 end
 
 "True for a float or a box with a place of its own: it isn't part of the flow of the box that it's in"
@@ -388,11 +390,49 @@ mutable struct Env
   box_cache::Union{IdDict{Element,Box},Nothing}
   reused::Union{Base.IdSet{Box},Nothing}
   dynamic::Int
+  root::Element
+  svg_look::Union{IdDict{Element,Style},Nothing}
 end
 counters_empty(c::Counters) = c.quotes == 0 && all(isempty, values(c.values))
 
+collect_svg_subtree!(out::IdDict{Element,Style}, e::Element, look) = begin
+  st = get(look, e, nothing)
+  st !== nothing && (out[e] = st)
+  for c in e.children
+    c isa Element && collect_svg_subtree!(out, c, look)
+  end
+  nothing
+end
+
+"Styles of only the `<svg>` subtrees in the document (plus each `<svg>`'s parent, for `<use>` inheritance), so cached `<svg>` boxes never pin the whole page's `Look`."
+svg_look!(env::Env) = begin
+  env.svg_look !== nothing && return env.svg_look
+  out = IdDict{Element,Style}()
+  scan(e::Element) = begin
+    if e.tag == "svg"
+      if e.parent !== nothing
+        ps = get(env.look, e.parent, nothing)
+        ps !== nothing && (out[e.parent] = ps)
+      end
+      collect_svg_subtree!(out, e, env.look)
+    else
+      for c in e.children
+        c isa Element && scan(c)
+      end
+      sr = shadow(e)
+      if sr !== nothing
+        for c in sr.children
+          c isa Element && scan(c)
+        end
+      end
+    end
+  end
+  scan(env.root)
+  env.svg_look = out
+end
+
 "A copy of the style `s`"
-clone(s::Style) = Style((getfield(s, f) for f in fieldnames(Style))...)
+clone(s::Style) = copy(s)
 
 "The text `words` as boxes: one box, or one for each run of small and big letters where the style asks for small capitals"
 texts!(out, words, s::Style, env, link) = begin
@@ -644,7 +684,7 @@ control(e::Element, s::Style, env, link) = begin
     b.fills = w == 0 && h == 0 && !isnan(ratio)
     b.natural = w > 0 && h > 0 ? (w, h) : isnan(ratio) ? (w > 0 ? w : 300.0, h > 0 ? h : 150.0) : w > 0 ? (w, w / ratio) : h > 0 ? (h * ratio, h) : (300.0, 300.0 / ratio)
     b.shape = ratio
-    b.picture = env.look
+    b.picture = svg_look!(env)
     return b
   elseif tag == "canvas"
     return piece(e, s, link; natural=(amount(e, "width", 300.0), amount(e, "height", 150.0)), widget=:canvas)
@@ -918,7 +958,7 @@ for each size of window.
 boxes(doc::Document, look; pictures=no_pictures, films=no_pictures, reels=no_pictures, embeds=no_pictures, at=nothing, wide=1024.0, high=800.0,
       clean=nothing, box_cache=nothing, reused=nothing) = begin
   out = Box[]
-  env = Env(look, pictures, films, reels, embeds, at, Counters(), Float64(wide), Float64(high), IdDict{Style,Style}(), clean, box_cache, reused, 0)
+  env = Env(look, pictures, films, reels, embeds, at, Counters(), Float64(wide), Float64(high), IdDict{Style,Style}(), clean, box_cache, reused, 0, doc.root, nothing)
   add!(out, doc.root, Style(), env, "")
   isempty(out) ? Box(kind=:block, style=Style(display=:block)) : (out[1].kind = :block; out[1])
 end

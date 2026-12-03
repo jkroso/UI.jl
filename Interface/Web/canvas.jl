@@ -156,6 +156,16 @@ end
 # The surface of each <canvas> that something has asked for. A surface goes when Julia frees its element.
 const BOARDS = WeakKeyDict{Element,Board}()
 
+"Drop the canvas surface of `e` and release its Skia surface/image and closures"
+forget!(e::Element) = begin
+  b = pop!(BOARDS, e, nothing)
+  b === nothing && return nothing
+  b.picture = _ -> nothing
+  b.ready = nothing
+  release(b)
+  nothing
+end
+
 "The surface of the <canvas> element `e`. It's made when it's first asked for, and made again, empty, when the element's size has changed."
 board(e::Element; picture=source -> nothing) = begin
   w, h = extent(e)

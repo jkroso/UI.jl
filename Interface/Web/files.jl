@@ -443,7 +443,7 @@ file(f::Files, address::AbstractString; headers::AbstractVector{<:AbstractString
   (got = settle!(f, request_key(address, headers, method, body)); got isa Got ? got : nothing)
 
 "How many files are on their way, or wait their turn. This looks whether each has come."
-coming(f::Files) = count(address -> (job = settle!(f, address); job isa Tuple || job === :queued), collect(keys(f.known)))
+coming(f::Files) = (f.running == 0 && isempty(f.queue)) ? 0 : count(address -> (job = settle!(f, address); job isa Tuple || job === :queued), collect(keys(f.known)))
 
 """
 Drop every file, so that each is asked for again. The files that are on their

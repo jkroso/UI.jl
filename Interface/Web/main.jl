@@ -329,10 +329,11 @@ mutable struct PageCache
   pic_n::Int
   film_n::Int
   boxes::IdDict{Element,Box}
-  layout_cache::IdDict{Box,LayoutMemo}
-  paint_cache::IdDict{Box,Any}
 end
 const PAGE_CACHE = WeakKeyDict{Clock,PageCache}()
+
+"Drop cached page boxes for `clock` (called when a live page closes)"
+forget_page!(clock::Clock) = (delete!(PAGE_CACHE, clock); nothing)
 
 "Lay out the page of a document that's read already. live.jl lays a page out again with this after a script changes its document."
 page(doc::Document; dark=false, wide=700, zoom=1.0, load=src -> nothing, pictures=Pictures(load), css="", fit=false, widest=2000, high=nothing, base="", at=nothing,
@@ -347,7 +348,7 @@ page(doc::Document; dark=false, wide=700, zoom=1.0, load=src -> nothing, picture
     if c === nothing || c.root !== doc.root || c.across != Float64(inner) || c.seen != Float64(seen) ||
        !isequal(c.window, Float64(window)) || c.dark != dark || c.mode != doc.mode || c.pic_n != pn || c.film_n != fn
       c = PageCache(doc.root, Float64(inner), Float64(seen), Float64(window), dark, doc.mode, pn, fn,
-                    IdDict{Element,Box}(), IdDict{Box,LayoutMemo}(), IdDict{Box,Any}())
+                    IdDict{Element,Box}())
       PAGE_CACHE[clock] = c
     end
     c
@@ -375,14 +376,17 @@ page(doc::Document; dark=false, wide=700, zoom=1.0, load=src -> nothing, picture
       sheets = address -> startswith(lowercase(address), "data:") ? inline_bytes(address) : pictures.load(address)
       look = styles(doc, across; extra, high=seen, load=sheets, base=String(base), containers, at, clock, commit=false)
       use_cache = pc !== nothing && Float64(across) == pc.across
+      if use_cache && length(pc.boxes) > length(look.styles) + 64
+        filter!(kv -> haskey(look.styles, kv.first), pc.boxes)
+      end
       clean = (use_cache && !isempty(LAST_CLEAN_ROOTS)) ? copy(LAST_CLEAN_ROOTS) : nothing
+      empty!(LAST_CLEAN_ROOTS)
       reused = use_cache ? Base.IdSet{Box}() : nothing
       layout_skipped = use_cache ? Base.IdSet{Box}() : nothing
       root = boxes(doc, look; pictures=find, films=src -> film(pictures, resolve(from, src)), reels, embeds=src -> embed(pictures, resolve(from, src)), at,
                    wide=across, high=seen, clean, box_cache=use_cache ? pc.boxes : nothing, reused)
       until = look.until
-      tall = layout!(root, across, doc.mode; high=window, reused, layout_cache=use_cache ? pc.layout_cache : nothing,
-                     layout_skipped, paint_cache=use_cache ? pc.paint_cache : nothing)
+      tall = layout!(root, across, doc.mode; high=window, reused, use_cache, layout_skipped)
       (look, root, tall, layout_skipped, use_cache)
     end
     prev_c = clock === nothing ? nothing : last_containers(clock)
@@ -408,7 +412,7 @@ page(doc::Document; dark=false, wide=700, zoom=1.0, load=src -> nothing, picture
       pc.film_n = length(pictures.films)
     end
     (root, tall, Paint.list(root, across, tall; pictures=find, base=from, at, high=seen,
-                            layout_skipped, paint_cache=use_cache ? pc.paint_cache : nothing))
+                            layout_skipped, use_cache))
   end
   root, tall, l = lay(inner, css)
   if fit && Paint.right(l) > inner + 1

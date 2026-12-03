@@ -54,13 +54,12 @@ mutable struct Pass
   high::Float64                  # how high the window is, or NaN for a page that's as tall as its content
   fixed::Vector{Box}             # the boxes that are placed from the window
   reused::Union{Base.IdSet{Box},Nothing}
-  layout_cache::Union{IdDict{Box,LayoutMemo},Nothing}
+  use_cache::Bool
   layout_skipped::Union{Base.IdSet{Box},Nothing}
-  paint_cache::Union{IdDict{Box,Any},Nothing}
   in_reused::Int
 end
-Pass(mode, pending, wide, high, fixed) = Pass(mode, pending, wide, high, fixed, nothing, nothing, nothing, nothing, 0)
-Pass(mode, pending, wide, high, fixed, reused, lc, ls, pc) = Pass(mode, pending, wide, high, fixed, reused, lc, ls, pc, 0)
+Pass(mode, pending, wide, high, fixed) = Pass(mode, pending, wide, high, fixed, nothing, false, nothing, 0)
+Pass(mode, pending, wide, high, fixed, reused, use_cache, ls) = Pass(mode, pending, wide, high, fixed, reused, use_cache, ls, 0)
 
 face(s::Style) = font(s.family, s.size, s.weight, s.italic, s.stretch)
 
@@ -487,10 +486,10 @@ content!(b::Box, p::Pass, flow::Flow, fx, fy) = begin
   s = b.style
   own = contained(b)
   in_floats_empty = own || (isempty(flow.lefts) && isempty(flow.rights))
-  is_reused = p.layout_cache !== nothing && (p.in_reused > 0 || (p.reused !== nothing && b in p.reused))
+  is_reused = p.use_cache && (p.in_reused > 0 || (p.reused !== nothing && b in p.reused))
   if is_reused && in_floats_empty
-    m = get(p.layout_cache, b, nothing)
-    if m !== nothing && b.width == m.width && isequal(b.cbh, m.cbh) && isequal(b.forced, m.forced) &&
+    m = b.layout_memo
+    if m isa LayoutMemo && b.width == m.width && isequal(b.cbh, m.cbh) && isequal(b.forced, m.forced) &&
        b.padding == m.padding && b.border == m.border && b.margin == m.margin && b.item == m.item &&
        p.wide == m.wide && isequal(p.high, m.high) && p.mode == m.mode
       b.height = m.height
@@ -505,7 +504,7 @@ content!(b::Box, p::Pass, flow::Flow, fx, fy) = begin
       return b
     end
   end
-  track_cache = p.layout_cache !== nothing && b.element !== nothing && b.kind == :block && !b.atomic
+  track_cache = p.use_cache && b.element !== nothing && b.kind == :block && !b.atomic
   fl0 = track_cache ? length(flow.lefts) : 0
   fr0 = track_cache ? length(flow.rights) : 0
   anchor = anchors(b)
@@ -580,17 +579,17 @@ content!(b::Box, p::Pass, flow::Flow, fx, fy) = begin
   end
   bumped_reused && (p.in_reused -= 1)
   if track_cache
-    p.paint_cache !== nothing && delete!(p.paint_cache, b)
+    b.paint_memo = nothing
     p.layout_skipped !== nothing && delete!(p.layout_skipped, b)
     had_flow_out = !own && (length(flow.lefts) != fl0 || length(flow.rights) != fr0)
     if in_floats_empty && !had_flow_out
       pend_out = (!anchor && !isempty(p.pending) && length(p.pending[end]) > pend0) ? p.pending[end][pend0+1:end] : Box[]
       fixed_out = length(p.fixed) > fix0 ? p.fixed[fix0+1:end] : Box[]
-      p.layout_cache[b] = LayoutMemo(b.width, b.cbh, b.forced, b.padding, b.border, b.margin, b.item,
-                                     p.wide, p.high, p.mode, b.height, b.sure, b.below, b.baseline, b.first, b.notch,
-                                     pend_out, fixed_out)
+      b.layout_memo = LayoutMemo(b.width, b.cbh, b.forced, b.padding, b.border, b.margin, b.item,
+                                 p.wide, p.high, p.mode, b.height, b.sure, b.below, b.baseline, b.first, b.notch,
+                                 pend_out, fixed_out)
     else
-      delete!(p.layout_cache, b)
+      b.layout_memo = nothing
     end
   end
   b
@@ -975,8 +974,9 @@ end
 finish(L::Liner, ps, used, forced) = begin
   s0 = L.b.style
   quirky = L.p.mode != :standards
-  above, below = -Inf, -Inf
-  grow(top, bottom) = (above = max(above, top); below = max(below, bottom))
+  above = Ref(-Inf)
+  below = Ref(-Inf)
+  grow(top, bottom) = (above[] = max(above[], top); below[] = max(below[], bottom))
   # In a page that isn't of today's kind, the block's own text height counts only for a line that has text right in
   # the block, or that a <br> ended with nothing else in it
   frames = Frame[Frame(nothing, s0, face(s0), 0.0, !quirky || (forced && !any(q -> q.kind in (:text, :atom), ps)), 0.0, false)]
@@ -1040,24 +1040,24 @@ finish(L::Liner, ps, used, forced) = begin
     close(pop!(frames), x, false)
   end
   frames[1].used && grow(strut(s0, frames[1].font)...)
-  isfinite(above) || ((above, below) = (0.0, 0.0))
-  tall = above + below
+  av, bv = isfinite(above[]) ? (above[], below[]) : (0.0, 0.0)
+  tall = av + bv
   for (q, h, how) in later
-    h > tall && (how == :bottom ? (above += h - tall) : (below += h - tall); tall = h)
+    h > tall && (how == :bottom ? (av += h - tall) : (bv += h - tall); tall = h)
   end
   for (q, h, how) in later
-    q.y = how == :top ? -above : below - h
+    q.y = how == :top ? -av : bv - h
   end
   free = L.avail - used
   at = side(s0)
   dx = L.left + (free > 0 && isfinite(free) ? (at == :center ? free / 2 : at == :right ? free : 0.0) : 0.0)
-  base = L.y + above
+  base = L.y + av
   for q in ps
     q.x += dx
     q.y += base
   end
   L.carried = open_now
-  Line{Box}(L.y, tall, above, ps, [Span{Box}(b, l + dx, r + dx, t + base, bt + base, first, last) for (b, l, r, t, bt, first, last) in spans], forced,
+  Line{Box}(L.y, tall, av, ps, [Span{Box}(b, l + dx, r + dx, t + base, bt + base, first, last) for (b, l, r, t, bt, first, last) in spans], forced,
             isfinite(free) ? free : 0.0)
 end
 
@@ -1246,14 +1246,14 @@ read!(L::Liner, k::Box) = begin
     end
   elseif k.kind == :inline
     edges!(k, isfinite(L.cw) ? L.cw : 0.0)
-    push!(L.word, Piece{Box}(:open, k, Char[], Float64[], k.margin[4] + k.border[4] + k.padding[4], 0.0, 0.0, false, 0))
+    push!(L.word, Piece{Box}(:open, k, EMPTY_CHARS, EMPTY_WIDTHS, k.margin[4] + k.border[4] + k.padding[4], 0.0, 0.0, false, 0))
     L.wordw += L.word[end].width
     push!(L.open, k)
     for c in k.children
       read!(L, c)
     end
     pop!(L.open)
-    q = Piece{Box}(:close, k, Char[], Float64[], k.margin[2] + k.border[2] + k.padding[2], 0.0, 0.0, false, 0)
+    q = Piece{Box}(:close, k, EMPTY_CHARS, EMPTY_WIDTHS, k.margin[2] + k.border[2] + k.padding[2], 0.0, 0.0, false, 0)
     # The end of an inline box stays with what's before it
     if isempty(L.word)
       push!(L.cur, q)
@@ -1273,7 +1273,7 @@ read!(L::Liner, k::Box) = begin
       L.measure == :min ? lo : L.measure == :max ? hi : min(hi, max(lo, L.cw))
     end
     wrap && commit!(L)
-    push!(L.word, Piece{Box}(:atom, k, Char[], Float64[], w, 0.0, 0.0, false, 0))
+    push!(L.word, Piece{Box}(:atom, k, EMPTY_CHARS, EMPTY_WIDTHS, w, 0.0, 0.0, false, 0))
     L.wordw += w
     wrap && commit!(L)
     L.spaced = false
@@ -2644,8 +2644,8 @@ Lay out the page whose <html> element has the box `root`, `wide` px wide.
 high the window that the page is seen through is, or NaN for a page that's
 as tall as its content. It gives how tall the page is.
 """
-layout!(root::Box, wide, mode::Symbol=:standards; high=NaN, reused=nothing, layout_cache=nothing, layout_skipped=nothing, paint_cache=nothing) = begin
-  p = Pass(mode, Vector{Box}[], Float64(wide), Float64(high), Box[], reused, layout_cache, layout_skipped, paint_cache)
+layout!(root::Box, wide, mode::Symbol=:standards; high=NaN, reused=nothing, use_cache::Bool=false, layout_skipped=nothing) = begin
+  p = Pass(mode, Vector{Box}[], Float64(wide), Float64(high), Box[], reused, use_cache, layout_skipped)
   root.cbh = p.high
   block_width!(root, Float64(wide), p)
   root.x, root.y = root.margin[4], root.margin[1]

@@ -111,6 +111,8 @@ load!(f::WebFace) = begin
     end
     f.face == C_NULL || break
   end
+  # Once loaded, drop source closures so `@font-face` never pins `Pictures`/`Files` in `web`
+  f.face == C_NULL || empty!(f.sources)
   f.face
 end
 

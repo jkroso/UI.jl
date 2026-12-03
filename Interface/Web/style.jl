@@ -39,13 +39,32 @@ using Base.ScopedValues: ScopedValue, with
 
 # --- lengths ------------------------------------------------------------------------------
 
-struct Len
+const LEN_PX          = 0x00
+const LEN_PCT         = 0x01
+const LEN_EM          = 0x02
+const LEN_AUTO        = 0x03
+const LEN_COMPOUND    = 0x04
+const LEN_MATH        = 0x05
+const LEN_MIN_CONTENT = 0x06
+const LEN_MAX_CONTENT = 0x07
+const LEN_FIT_CONTENT = 0x08
+const LEN_FIT_LIMIT   = 0x09
+const LEN_STRETCH     = 0x0a
+const LEN_CONTENT     = 0x0b
+
+const LEN_HOW_WORDS = (:min_content, :max_content, :fit_content, :fit_limit, :stretch, :content)
+
+struct CompoundLen
   px::Float64
-  pct::Float64    # a share of what the length is a percent of: 0.5 for 50%
-  em::Float64     # so many of the element's font size. It's px by the time the style is made.
-  auto::Bool
-  how::Symbol     # :length, or a word in place of a length: :min_content, :max_content, :fit_content, :stretch, :content
-  math::Any       # nothing, or the `Math` of a length that's the least or the most of several
+  pct::Float64
+  em::Float64
+end
+
+"A CSS length stored in 24 bytes with full Float64 precision so `Style` stays below Julia's 2032-byte GC small-pool cutoff."
+struct Len
+  val::Float64    # px, pct, or em when single-unit; 0.0 otherwise
+  kind::UInt8
+  extra::Any      # nothing for single-unit/auto/keyword; CompoundLen for multi-unit/fit_limit; Math for min/max/calc
 end
 
 "A length that's worked out from others when what a percent is of is known: the least of them, the most, their sum, or one of them made bigger"
@@ -55,36 +74,103 @@ struct Math
   k::Float64
 end
 
-Len(px::Real) = Len(px, 0, 0, false, :length, nothing)
-Len(px, pct, em, auto) = Len(px, pct, em, auto, :length, nothing)
-Len(m::Math) = Len(0, 0, 0, false, :length, m)
-const AUTO = Len(0, 0, 0, true)
-const ZERO = Len(0)
-percent(share) = Len(0, share, 0, false)
+@inline function len_word_kind(how::Symbol)::UInt8
+  how === :min_content ? LEN_MIN_CONTENT :
+  how === :max_content ? LEN_MAX_CONTENT :
+  how === :fit_content ? LEN_FIT_CONTENT :
+  how === :fit_limit ? LEN_FIT_LIMIT :
+  how === :stretch ? LEN_STRETCH :
+  how === :content ? LEN_CONTENT : error("unknown Len keyword: $how")
+end
+
+@inline function Len(px::Real, pct::Real, em::Real, auto::Bool, how::Symbol, math)
+  math !== nothing && return Len(0.0, LEN_MATH, math)
+  if how !== :length
+    k = len_word_kind(how)
+    return k == LEN_FIT_LIMIT ? Len(0.0, LEN_FIT_LIMIT, CompoundLen(Float64(px), Float64(pct), Float64(em))) : Len(0.0, k, nothing)
+  end
+  auto && return Len(0.0, LEN_AUTO, nothing)
+  fpx, fpct, fem = Float64(px), Float64(pct), Float64(em)
+  if fpct == 0.0 && fem == 0.0
+    return Len(fpx, LEN_PX, nothing)
+  elseif fpx == 0.0 && fem == 0.0
+    return Len(fpct, LEN_PCT, nothing)
+  elseif fpx == 0.0 && fpct == 0.0
+    return Len(fem, LEN_EM, nothing)
+  end
+  Len(0.0, LEN_COMPOUND, CompoundLen(fpx, fpct, fem))
+end
+Len(px::Real) = Len(Float64(px), LEN_PX, nothing)
+Len(px::Real, pct::Real, em::Real, auto::Bool) = Len(px, pct, em, auto, :length, nothing)
+Len(m::Math) = Len(0.0, LEN_MATH, m)
+
+@inline function Base.getproperty(l::Len, name::Symbol)
+  k = getfield(l, :kind)
+  if name === :px
+    return k == LEN_PX ? getfield(l, :val) : (k == LEN_COMPOUND || k == LEN_FIT_LIMIT) ? (getfield(l, :extra)::CompoundLen).px : 0.0
+  elseif name === :pct
+    return k == LEN_PCT ? getfield(l, :val) : (k == LEN_COMPOUND || k == LEN_FIT_LIMIT) ? (getfield(l, :extra)::CompoundLen).pct : 0.0
+  elseif name === :em
+    return k == LEN_EM ? getfield(l, :val) : (k == LEN_COMPOUND || k == LEN_FIT_LIMIT) ? (getfield(l, :extra)::CompoundLen).em : 0.0
+  elseif name === :auto
+    return k == LEN_AUTO
+  elseif name === :how
+    return k >= LEN_MIN_CONTENT ? (@inbounds LEN_HOW_WORDS[k - LEN_MIN_CONTENT + 1]) : :length
+  elseif name === :math
+    return k == LEN_MATH ? getfield(l, :extra) : nothing
+  end
+  getfield(l, name)
+end
+
+const AUTO = Len(0.0, LEN_AUTO, nothing)
+const ZERO = Len(0.0, LEN_PX, nothing)
+percent(share) = share == 0 ? ZERO : Len(Float64(share), LEN_PCT, nothing)
 "A word in place of a length, like `min-content`"
-word(how::Symbol) = Len(0, 0, 0, false, how, nothing)
+word(how::Symbol) = Len(0.0, len_word_kind(how), nothing)
 
 solve(m::Math, base) = m.op == :min ? minimum(a -> px(a, base), m.args) : m.op == :max ? maximum(a -> px(a, base), m.args) :
                        m.op == :add ? sum(a -> px(a, base), m.args) : px(m.args[1], base) * m.k
 
 "`l` in px, where a percent is of `base`"
-px(l::Len, base=0.0) = l.math === nothing ? l.px + l.pct * (isfinite(base) ? base : 0.0) : solve(l.math::Math, base)
-isauto(l::Len) = l.auto
-ispercent(l::Len) = l.math === nothing ? l.pct != 0 : any(ispercent, (l.math::Math).args)
+@inline function px(l::Len, base=0.0)
+  k = getfield(l, :kind)
+  k == LEN_PX && return getfield(l, :val)
+  k == LEN_PCT && return getfield(l, :val) * (isfinite(base) ? base : 0.0)
+  k == LEN_MATH && return solve(getfield(l, :extra)::Math, base)
+  if k == LEN_COMPOUND || k == LEN_FIT_LIMIT
+    c = getfield(l, :extra)::CompoundLen
+    return c.px + c.pct * (isfinite(base) ? base : 0.0)
+  end
+  0.0
+end
+@inline isauto(l::Len) = getfield(l, :kind) == LEN_AUTO
+@inline function ispercent(l::Len)
+  k = getfield(l, :kind)
+  k == LEN_PCT && return getfield(l, :val) != 0.0
+  k == LEN_MATH && return any(ispercent, (getfield(l, :extra)::Math).args)
+  (k == LEN_COMPOUND || k == LEN_FIT_LIMIT) && return (getfield(l, :extra)::CompoundLen).pct != 0.0
+  false
+end
 "True for a word in place of a length, like `min-content`"
-iskey(l::Len) = l.how != :length
+@inline iskey(l::Len) = getfield(l, :kind) >= LEN_MIN_CONTENT
 Base.:+(a::Len, b::Len) = a.math === nothing && b.math === nothing ? Len(a.px + b.px, a.pct + b.pct, a.em + b.em, false) : Len(Math(:add, [a, b], 1.0))
 Base.:*(a::Len, k::Real) = a.math === nothing ? Len(a.px * k, a.pct * k, a.em * k, false) : Len(Math(:scale, [a], Float64(k)))
 Base.:-(a::Len, b::Len) = a + b * -1
 
 "`l` with its ems as px, for a font `size` px tall"
 flat(l::Len, size) = begin
-  if l.math === nothing
-    return l.em == 0 ? l : Len(l.px + l.em * size, l.pct, 0, l.auto, l.how, nothing)
+  k = getfield(l, :kind)
+  if k == LEN_EM
+    return Len(getfield(l, :val) * size)
+  elseif k == LEN_COMPOUND || k == LEN_FIT_LIMIT
+    c = getfield(l, :extra)::CompoundLen
+    return c.em == 0.0 ? l : Len(c.px + c.em * size, c.pct, 0.0, false, k == LEN_FIT_LIMIT ? :fit_limit : :length, nothing)
+  elseif k == LEN_MATH
+    m = getfield(l, :extra)::Math
+    out = Len(Math(m.op, Len[flat(a, size) for a in m.args], m.k))
+    return ispercent(out) ? out : Len(px(out))
   end
-  m = l.math::Math
-  out = Len(Math(m.op, Len[flat(a, size) for a in m.args], m.k))
-  ispercent(out) ? out : Len(px(out))
+  l
 end
 
 "What's known of the page while a style is worked out"
@@ -610,7 +696,7 @@ end
 const ANY_TRACK = Track(Size(:auto, ZERO, 0.0), Size(:auto, ZERO, 0.0))
 
 "The columns or the rows that a grid's style gives it"
-struct Template
+mutable struct Template
   tracks::Vector{Track}             # the tracks, up to a `repeat(auto-fill, ...)`
   again::Vector{Track}              # the tracks that are there as often as fits
   after::Vector{Track}              # the tracks after those
@@ -825,15 +911,15 @@ const NO_Z = typemin(Int)
 const Sides{T} = NTuple{4,T}   # the top, the right, the bottom and the left
 sides(x) = (x, x, x, x)
 
-"How an element looks. What a child gets from its parent is under the line."
+"How an element looks. Fields are grouped by alignment so `sizeof(Style)` stays below Julia's 2032-byte GC small-pool cutoff. What a child gets from its parent is listed in `INHERITED`."
 Base.@kwdef mutable struct Style
+  # --- 8-byte aligned fields (non-inherited) ---
   display::Symbol = :inline
   position::Symbol = :static                    # :static, :relative, :absolute, :fixed or :sticky
   float::Symbol = :none
   clear::Symbol = :none
   opacity::Float64 = 1.0
   overflow::Symbol = :visible
-  borderbox::Bool = false                       # the width and the height are of the border, not of the content
   width::Len = AUTO
   height::Len = AUTO
   minwidth::Len = AUTO                          # `auto` is nothing, but for a thing in a flex box, where it's as narrow as the content can be
@@ -851,7 +937,6 @@ Base.@kwdef mutable struct Style
   radiusv::Sides{Len} = sides(ZERO)             # and how far down
   inset::Sides{Len} = sides(AUTO)               # top, right, bottom and left, for an element with a position
   zindex::Int = NO_Z
-  background::UInt32 = 0x00000000
   image::Vector{String} = NO_STRINGS            # the background's pictures, the top one first: each a `url(...)` or a gradient, as it's written
   repeat::Vector{Tuple{Symbol,Symbol}} = ONE_REPEAT   # for each picture, across and down: :repeat, :no_repeat, :space or :round
   bgposition::Vector{Tuple{Len,Len}} = ONE_PLACE
@@ -859,17 +944,13 @@ Base.@kwdef mutable struct Style
   bgclip::Vector{Symbol} = ONE_CLIP             # for each: :border, :padding, :content or :text
   bgorigin::Vector{Symbol} = ONE_ORIGIN
   valign::Tuple{Symbol,Len} = (:baseline, ZERO)
-  decoration::UInt8 = 0x00                      # the lines that this element asks for: 1 under, 2 through, 4 over
   decostyle::Symbol = :solid
-  decocolor::UInt32 = CURRENT
   decothick::Len = AUTO
   tablelayout::Symbol = :auto
   shadow::Vector{Shade} = NO_SHADES
   outline::Len = Len(3)                         # the line round the box, outside its border
   outlinestyle::Symbol = :none
-  outlinecolor::UInt32 = CURRENT
   outlineoffset::Len = ZERO
-  loose::Tuple{Bool,Bool} = (false, false)      # its top and its bottom margin are the ones that a browser gives its tag, which a page with no doctype drops at the edge of a cell
   # A flex box and what's in one
   flexdir::Symbol = :row
   flexwrap::Symbol = :nowrap
@@ -897,7 +978,6 @@ Base.@kwdef mutable struct Style
   colwidth::Len = AUTO
   colrule::Len = Len(3)
   colrulestyle::Symbol = :none
-  colrulecolor::UInt32 = CURRENT
   # A picture's place in its box
   objectfit::Symbol = :fill
   objectat::Tuple{Len,Len} = (percent(0.5), percent(0.5))
@@ -909,7 +989,6 @@ Base.@kwdef mutable struct Style
   origin::Tuple{Len,Len} = (percent(0.5), percent(0.5))
   filter::Vector{Effect} = NO_EFFECTS
   blend::Symbol = :normal
-  isolate::Bool = false
   clippath::String = ""
   mask::String = ""
   # What a part of an element (`::before`) holds, and the counters
@@ -922,17 +1001,12 @@ Base.@kwdef mutable struct Style
   appearance::Symbol = :auto
   container::Symbol = :none                     # :none, :inline_size or :size: rules can ask how big it is
   containername::String = ""
-  # ---------------------------------------------------------------------------------------
-  visible::Bool = true
-  color::UInt32 = 0xff000000
+  # --- 8-byte aligned fields (inherited) ---
   family::Vector{String} = NO_STRINGS
   size::Float64 = 16.0
   sizeword::Int = 4                             # which word the size comes from, 1 for xx-small to 8 for xxx-large, or 0 for none
-  sizefixed::Bool = false                       # the size comes from a length like 16px or 1rem, given here or in a parent
   weight::Int = 400
-  italic::Bool = false
   stretch::Float64 = 100.0                      # how wide its letters are, in percent of the font's normal width: `font-stretch`
-  smallcaps::Bool = false
   lineheight::Tuple{Symbol,Float64} = (:normal, 0.0)   # :normal, :number (so many font sizes) or :px
   align::Symbol = :start                        # :start, :end, :left, :right, :center, :justify, and :wk_left, :wk_center, :wk_right, which move blocks too
   alignlast::Symbol = :auto
@@ -945,27 +1019,42 @@ Base.@kwdef mutable struct Style
   tabsize::Float64 = 8.0
   indent::Len = ZERO
   wrap::Symbol = :normal                        # :normal, :break_word (a long word breaks to fit), :anywhere (and its box can be that narrow) or :all (any word breaks)
-  collapse::Bool = false                        # the borders of a table's cells are one line
   cellspacing::Tuple{Float64,Float64} = (0.0, 0.0)
-  emptycells::Bool = true
   listtype::Symbol = :disc
   listtext::String = ""                         # what a list item shows before it, when the page gives the words
   listimage::String = ""
-  listinside::Bool = false
-  captionbottom::Bool = false
   quotes::String = "auto"
   textshadow::Vector{Shade} = NO_SHADES
   stroke::Len = ZERO                            # the line round each letter
-  strokecolor::UInt32 = CURRENT
-  textfill::UInt32 = CURRENT                    # the colour inside each letter, when it isn't the text's colour
   underoffset::Len = AUTO
   rendering::Symbol = :auto                     # :auto or :pixelated: how a picture is made bigger
-  accent::UInt32 = 0x00000000                   # the colour of a ticked box, or nothing for the system's
-  lines::UInt8 = 0x00                           # the lines that its text is drawn with, from this element and the ones round it
-  linecolor::UInt32 = 0xff000000
   linestyle::Symbol = :solid
   linethick::Float64 = 0.0                      # 0 for as thick as the font says
   vars::VarDict = NO_VARS                       # the page's variables (`--x`), and how an SVG shape is drawn (`fill`, `stroke`)
+  # --- 4-byte aligned fields (packed together) ---
+  background::UInt32 = 0x00000000
+  decocolor::UInt32 = CURRENT
+  outlinecolor::UInt32 = CURRENT
+  colrulecolor::UInt32 = CURRENT
+  color::UInt32 = 0xff000000
+  strokecolor::UInt32 = CURRENT
+  textfill::UInt32 = CURRENT                    # the colour inside each letter, when it isn't the text's colour
+  accent::UInt32 = 0x00000000                   # the colour of a ticked box, or nothing for the system's
+  linecolor::UInt32 = 0xff000000
+  # --- 1-byte aligned fields (packed together) ---
+  decoration::UInt8 = 0x00                      # the lines that this element asks for: 1 under, 2 through, 4 over
+  lines::UInt8 = 0x00                           # the lines that its text is drawn with, from this element and the ones round it
+  borderbox::Bool = false                       # the width and the height are of the border, not of the content
+  loose::Tuple{Bool,Bool} = (false, false)      # its top and its bottom margin are the ones that a browser gives its tag, which a page with no doctype drops at the edge of a cell
+  isolate::Bool = false
+  visible::Bool = true
+  sizefixed::Bool = false                       # the size comes from a length like 16px or 1rem, given here or in a parent
+  italic::Bool = false
+  smallcaps::Bool = false
+  collapse::Bool = false                        # the borders of a table's cells are one line
+  emptycells::Bool = true
+  listinside::Bool = false
+  captionbottom::Bool = false
 end
 
 const INHERITED = (:visible, :color, :family, :size, :sizeword, :sizefixed, :weight, :italic, :stretch, :smallcaps, :lineheight, :align, :alignlast, :direction, :textcase,
@@ -3160,7 +3249,7 @@ mix(a::Vector{Turn}, b::Vector{Turn}, t) = begin
   Turn[Turn(:matrix, ZERO, ZERO, m)]
 end
 
-Base.copy(s::Style) = Style((getfield(s, f) for f in fieldnames(Style))...)
+@eval Base.copy(s::Style) = Style($((:(getfield(s, $(QuoteNode(f)))) for f in fieldnames(Style))...))
 @eval mix!(s::Style, a::Style, b::Style, t) = begin
   $((:(s.$f = mix(a.$f, b.$f, t)) for f in fieldnames(Style))...)
   s
@@ -3755,18 +3844,22 @@ struct CachedSheet
   css::Stylesheet
   index::Index
   contained::Bool
-  imports::Vector{Tuple{String,Any,UInt64}}
+  imports::Vector{Tuple{String,Union{Nothing,WeakRef},UInt64}}
 end
 const SHEET_CACHE = Dict{Tuple{String,String,Float64,Float64,Bool,Bool,Vector{Tuple{String,String}}},CachedSheet}()
-const SINGLE_SHEET_CACHE = Dict{Tuple{String,String,String,Float64,Float64,Bool,Bool},Tuple{Stylesheet,Vector{Tuple{String,Any,UInt64}}}}()
+const SINGLE_SHEET_CACHE = Dict{Tuple{String,String,String,Float64,Float64,Bool,Bool},Tuple{Stylesheet,Vector{Tuple{String,Union{Nothing,WeakRef},UInt64}}}}()
 const STARTING_INDEX_CACHE = IdDict{Vector{Rule},Index}()
 
-function imports_valid(imports::Vector{Tuple{String,Any,UInt64}}, load)
+function imports_valid(imports::Vector{Tuple{String,Union{Nothing,WeakRef},UInt64}}, load)
   for (addr, prev_ref, prev_h) in imports
     got = try load(addr) catch; nothing end
-    if got === prev_ref
+    prev_val = prev_ref === nothing ? nothing : prev_ref.value
+    if prev_ref !== nothing && prev_val !== nothing && got === prev_val
       continue
-    elseif got === nothing || prev_ref === nothing || hash(got) != prev_h
+    elseif got === nothing
+      prev_ref === nothing && continue
+      return false
+    elseif prev_ref === nothing || hash(got) != prev_h
       return false
     end
   end
@@ -3779,15 +3872,18 @@ function parsed_single_sheet(words::String, m::String, from::String, wide::Float
   if hit !== nothing && imports_valid(hit[2], load)
     return hit
   end
-  raw_imports = Tuple{String,Any,UInt64}[]
+  raw_imports = Tuple{String,Union{Nothing,WeakRef},UInt64}[]
   text(address) = begin
     found = load(address)
-    push!(raw_imports, (address, found, found === nothing ? UInt64(0) : hash(found)))
+    push!(raw_imports, (address, found === nothing ? nothing : WeakRef(found), found === nothing ? UInt64(0) : hash(found)))
     found === nothing ? nothing : found isa AbstractString ? String(found) : String(copy(found))
   end
   single = Stylesheet(load=text, supports=known)
   single.wide, single.high = wide, high
   read!(single, words; media=isempty(strip(m)) ? String[] : [m], base=from)
+  # Drop the loader closure and raw import cache so SINGLE_SHEET_CACHE never pins Pictures/Files
+  single.load = _ -> nothing
+  empty!(single.imports)
   length(SINGLE_SHEET_CACHE) >= 128 && empty!(SINGLE_SHEET_CACHE)
   res = (single, raw_imports)
   SINGLE_SHEET_CACHE[skey] = res
@@ -3801,7 +3897,7 @@ cached_sheet_list(sheets::Vector{Tuple{String,String}}, wide::Float64, high::Flo
   if entry !== nothing && imports_valid(entry.imports, load)
     return entry
   end
-  raw_imports = Tuple{String,Any,UInt64}[]
+  raw_imports = Tuple{String,Union{Nothing,WeakRef},UInt64}[]
   css = Stylesheet(load=address -> nothing, supports=known)
   css.wide, css.high = wide, high
   from_s = String(from)
@@ -4218,6 +4314,15 @@ const DOM_EPOCH = Ref(0)
 "Opt document root `root` into incremental style caching (all DOM mutations must report via `dirty_el!`/`dirty_subtree!`/`dirty_all!`)"
 track!(root::Element) = (get!(TRACKED_DIRTY, root) do; DirtyState(); end; nothing)
 
+"Stop tracking `root` and drop any pending dirty element sets so `root` cannot be retained by WeakKeyDict value->key cycles"
+untrack!(root::Element) = begin
+  delete!(TRACKED_DIRTY, root)
+  delete!(TRACKED_SELF, root)
+  delete!(TRACKED_ATTRS, root)
+  delete!(TRACKED_CHILDREN, root)
+  nothing
+end
+
 @inline function dirty_shadow_host!(root::Element, e::Element)
   h = enclosing_shadow_host(e)
   h === nothing || dirty_subtree!(root, h)
@@ -4552,6 +4657,18 @@ const PENDING_MEMO = WeakKeyDict{Clock,StyleMemo}()
 const MEMO_CONTAINERS = WeakKeyDict{Clock,IdDict{Any,Tuple{Float64,Float64,String}}}()
 const PENDING_CONTAINERS = WeakKeyDict{Clock,Union{Nothing,IdDict{Any,Tuple{Float64,Float64,String}}}}()
 const ACTIVE_SHOWN = WeakKeyDict{Clock,Vector{Pair{Any,Shown}}}()
+
+"Release all style memo, container, and animation caches associated with `k`"
+forget_clock!(k::Clock) = begin
+  delete!(STYLE_MEMO, k)
+  delete!(PENDING_MEMO, k)
+  delete!(MEMO_CONTAINERS, k)
+  delete!(PENDING_CONTAINERS, k)
+  delete!(ACTIVE_SHOWN, k)
+  delete!(ACTIVE_ANIMS, k)
+  delete!(PENDING_ANIMS, k)
+  nothing
+end
 
 active_shown(k::Clock) = get(ACTIVE_SHOWN, k, Pair{Any,Shown}[])
 

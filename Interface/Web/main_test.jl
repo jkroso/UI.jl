@@ -681,6 +681,12 @@ end
   end
   under(x) = (k = 4 * (4 * 40 + x); (Int(rgba[k + 1]), Int(rgba[k + 2]), Int(rgba[k + 3])))
   @test all(x -> red(under(x)), (2, 10, 18, 26, 34)) && all(x -> white(under(x)), (6, 14, 22, 30))
+  # Uniform circular rounded border (fast GPU RRect stroke path): border pixels red, outer corner & interior white
+  rounded = Web.page("""<!DOCTYPE html><body style="margin:0"><div style="width:40px;height:40px;border:4px solid red;border-radius:12px;box-sizing:border-box"></div></body>"""; wide=100)
+  @test red(pixel(rounded, 20, 2)) && red(pixel(rounded, 20, 37)) && red(pixel(rounded, 2, 20)) && red(pixel(rounded, 37, 20))
+  @test white(pixel(rounded, 0, 0)) && white(pixel(rounded, 39, 39)) && white(pixel(rounded, 20, 20))
+  # Compact Style/Len layout keeps Style inside Julia's 2032-byte GC small-object pool
+  @test sizeof(Styles.Len) == 24 && sizeof(Styles.Style) <= 2032
 end
 
 @testset "a video of another site" begin

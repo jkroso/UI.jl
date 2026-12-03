@@ -67,10 +67,19 @@ end
 
 # A page that moves is laid out again no sooner than this many seconds after the last time (60 fps)
 const FRAME = 1 / 60
+const HTML_HASHES = WeakKeyDict{View,Tuple{String,UInt}}()
+
+html_hash(v::View) = begin
+  hit = get(HTML_HASHES, v, nothing)
+  hit !== nothing && hit[1] === v.html && return hit[2]
+  h = hash(v.html)
+  HTML_HASHES[v] = (v.html, h)
+  h
+end
 
 "The page of `v`, laid out for its HTML, its width and its zoom as they are now"
 page!(v::View) = begin
-  want = (hash(v.html), Float64(flt(v.wide)), v.zoom, v.fit, v.css, v.high, v.base, v.dark)
+  want = (html_hash(v), Float64(flt(v.wide)), v.zoom, v.fit, v.css, v.high, v.base, v.dark)
   v.scripts && return running!(v, want)
   if v.live !== nothing
     close(v.live)

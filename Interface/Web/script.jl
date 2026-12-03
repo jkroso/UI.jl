@@ -72,6 +72,7 @@ using Base.ScopedValues: with
 @use "./form" sent
 @use "./window" WINDOW
 @use "./context" => Drawing
+@use "./canvas" => CanvasMod
 @use "./module" Converted script_of wrapped LOADER
 @use "./gl" giveback!
 
@@ -202,7 +203,35 @@ Scripts(doc::Document; load=address -> nothing, base="", say=(level, text) -> no
   s
 end
 
-Base.close(s::Scripts) = (empty!(s.hooks); close(s.js))
+Base.close(s::Scripts) = begin
+  for n in values(s.nodes)
+    n isa Element && n.tag == "canvas" && CanvasMod.forget!(n)
+  end
+  delete!(HAS_PARENT, s)
+  delete!(ON_POST_PARENT, s)
+  delete!(ON_POST_FRAME, s)
+  delete!(VISUAL_DIRTY, s)
+  delete!(SVG_ATTR_DIRTY, s)
+  empty!(s.hooks)
+  empty!(s.nodes)
+  empty!(s.numbers)
+  empty!(s.ran)
+  empty!(s.contents)
+  empty!(s.selectors)
+  empty!(s.pending)
+  empty!(s.composited)
+  s.scroll = (y...) -> 0.0
+  s.focused = _ -> nothing
+  s.place = _ -> NTuple{4,Float64}[]
+  s.at = (_, _) -> nothing
+  s.computed = (_, _) -> nothing
+  s.window = () -> (1024.0, 768.0)
+  s.load = _ -> nothing
+  s.go = nothing
+  close(s.js)
+  giveback!()
+  nothing
+end
 Base.isopen(s::Scripts) = isopen(s.js)
 
 "Add a line to the log of `s`"
