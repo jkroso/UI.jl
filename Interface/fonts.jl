@@ -142,6 +142,7 @@ skia_font(family::AbstractString, size, subfamily::AbstractString="") = begin
       if named !== nothing
         face, typeface = named
         raw = Skia.sk_font_new_with_values(typeface, sz, 1f0, 0f0)
+        Skia.sk_typeface_unref(typeface)
         slant = face.italic ? Skia.SK_FONT_STYLE_SLANT_ITALIC : Skia.SK_FONT_STYLE_SLANT_UPRIGHT
         weight = Skia.sk_font_style_weight_t(clamp(100round(Int, face.weight / 100), 100, 900))   # one of the nine that Skia names
         return SkiaFont(String(family), weight, slant, sz, raw)
@@ -169,9 +170,11 @@ installed_font(family::String, size::Float32, weight::Integer, italic::Bool) = b
   typeface = match_typeface(family, weight, slant)
   # As in CSS, a family with no medium weight gives its regular one for 500, where Skia would give its bold
   if weight == 500 && typeface != C_NULL && registered_weight(typeface) > 500
+    Skia.sk_typeface_unref(typeface)
     typeface = match_typeface(family, 400, slant)
   end
   raw = Skia.sk_font_new_with_values(typeface, size, 1f0, 0f0)
+  typeface == C_NULL || Skia.sk_typeface_unref(typeface)
   SkiaFont(family, Skia.sk_font_style_weight_t(weight), slant, size, raw)
 end
 

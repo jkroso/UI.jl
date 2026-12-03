@@ -34,13 +34,13 @@ export draw, ui, hittest, emit, rect, scene, clipboard, clipboard!,
        frame_stats, FrameStats, semantic_source, viewport, redraw_in!, MouseScroll, Pinch, placed!,
        popups, with_clip, with_round_clip, Bubble, sync_mouse!, popup_at, frame, changed!, click_starts!, click_ends!
 
-@use "./Interface/image" image_source image_aspect ImageSource register_image has_image
+@use "./Interface/image" image_source image_aspect ImageSource register_image has_image forget_image!
 @use "./Interface/fonts" register_font skia_font installed_faces weight_of weight_name isitalic
 @use "./Interface/window" fills_screen fill_screen! hide_titlebar! place_window_buttons! fade_window_buttons! drag_window! dark_mode set_dark! system_menu onpinch watch_pinch! watch_swipes! swipe_button click_button! watch_drops! scrolled_by_wheel nswindow
 @use "./Interface/save" save_png save_scene
 @use "./Interface/inspector" LayoutInspector toggle_inspector!
 
-export image_source, image_aspect, ImageSource, register_image, has_image,
+export image_source, image_aspect, ImageSource, register_image, has_image, forget_image!,
        register_font, skia_font, installed_faces, weight_of, weight_name, isitalic,
        fills_screen, fill_screen!, hide_titlebar!, place_window_buttons!, fade_window_buttons!, drag_window!,
        dark_mode, set_dark!, system_menu, onpinch, watch_pinch!, watch_swipes!, swipe_button, click_button!, watch_drops!, scrolled_by_wheel, nswindow,

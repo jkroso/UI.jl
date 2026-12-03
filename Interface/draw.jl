@@ -1174,6 +1174,7 @@ onclose(w::Window) = begin
   delete!(_hovered, id)
   delete!(_cursor_shape, id)
   delete!(_captured, id)
+  delete!(_clicks, id)
   delete!(_scroll_drag, id)
   delete!(_hovered_scroll, id)
   delete!(_wheel, id)

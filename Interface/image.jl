@@ -42,10 +42,17 @@ register_image(key::AbstractString, bytes::Vector{UInt8}) = (_images[String(key)
 "True when `key` was added with `register_image`, or its file was already decoded"
 has_image(key::AbstractString) = haskey(_images, key)
 
+"Drop the cached image for `key` and release its Skia pixels."
+forget_image!(key::AbstractString) = begin
+  old = pop!(_images, String(key), nothing)
+  old === nothing || old.raw == C_NULL || Skia.sk_image_unref(old.raw)
+  nothing
+end
+
 "Width ÷ height of the image at `path`"
 image_aspect(path::AbstractString) = begin
   src = image_source(path)
   src.width / src.height
 end
 
-export image_source, image_aspect, ImageSource, register_image, has_image
+export image_source, image_aspect, ImageSource, register_image, has_image, forget_image!

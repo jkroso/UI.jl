@@ -546,6 +546,7 @@ natural_width(ui::Text) =
 
 "Skia's own height of a capital letter in a font, in px. It's looked up once for each font."
 const cap_heights = IdDict{SkiaFont,px}()
+__init__() = empty!(cap_heights)
 cap_height(f::SkiaFont) = get!(() -> px(font_metrics(f).capHeight), cap_heights, f)::px
 skia_cap_height(t::Text) = cap_height(font(t))
 
