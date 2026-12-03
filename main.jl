@@ -46,7 +46,7 @@ export image_source, image_aspect, ImageSource, register_image, has_image,
        dark_mode, set_dark!, system_menu, onpinch, watch_pinch!, watch_swipes!, swipe_button, click_button!, watch_drops!, scrolled_by_wheel, nswindow,
        save_png, save_scene, LayoutInspector, toggle_inspector!
 
-@use "./Interface/Semantic" Button ButtonGroup TextInput Checkbox Toggle Slider ElasticSlider ProgressBar RadioGroup Select Item Menu Dropdown SVG SVGPath Icon AbstractSatellite Tooltip KeyCombo Table TableHeader TableRow TableCell ListTree ItemGroup ColorPicker Inspector inspect Link STLViewer AudioPlayer VideoPlayer AudioRecorder Mermaid
+@use "./Interface/Semantic" Button ButtonGroup TextInput Checkbox Toggle Slider ElasticSlider ProgressBar RadioGroup Select Item Menu Dropdown SVG SVGPath Icon AbstractSatellite Tooltip KeyCombo Table TableHeader TableRow TableCell ListTree ItemGroup ColorPicker Inspector inspect Link STLViewer WorldView World play! has_life AudioPlayer VideoPlayer AudioRecorder Mermaid
 @use "./Interface/Semantic/Menu" onselect
 @use "./Interface/Semantic/Icon" load_icon icon_cache
 @use "./Interface/Semantic/SVG" parse_svg_file render_svg
@@ -59,6 +59,6 @@ export Button, ButtonGroup, TextInput, Checkbox, Toggle, Slider, ElasticSlider, 
        Icon, load_icon, icon_cache, AbstractSatellite, Tooltip, KeyCombo,
        Table, TableHeader, TableRow, TableCell, ListTree, ItemGroup,
        ColorPicker, Inspector, inspect, Link,
-       STLViewer, Mesh, read_stl, read_3mf, read_gltf, read_model, show!, load!,
+       STLViewer, Mesh, read_stl, read_3mf, read_gltf, read_model, show!, load!, WorldView, World, play!, has_life,
        AudioPlayer, VideoPlayer, toggle!, pause!, speed!, card_bottom, controls_show, has_picture,
        AudioRecorder, record!, stop!, Mermaid
