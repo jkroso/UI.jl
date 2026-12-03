@@ -23,6 +23,9 @@
 # bottom row straight down, and its middle column is the way that -z points.
 # Going right in the picture turns towards x.
 #
+# A node can be a camera too. The first camera of the scene is how the file
+# wants the model to be seen at first. A camera looks along its node's -z.
+#
 # JSON is read here, with no library, so that an app needs nothing more to read
 # a model.
 
@@ -376,10 +379,13 @@ mutable struct Model
   sky::Int                        # which of `pictures` shows the whole sky round the model, or 0 for none
   sun::Vec                        # the way to the light that shines on the model, or (0, 0, 0) for none
   sunlight::Vec                   # how much red, green and blue light it gives
+  eye::Vec                        # where the file's camera is
+  gaze::Vec                       # the way the camera looks, or (0, 0, 0) when the file has none
+  fov::Float32                    # how much the camera sees from the bottom of its view to the top, in radians, or 0 when it doesn't say
 end
 
 Model(points, normals, places, tints, made_of, materials, pictures) =
-  Model(points, normals, places, tints, made_of, materials, pictures, 0, (0f0, 0f0, 0f0), (0f0, 0f0, 0f0))
+  Model(points, normals, places, tints, made_of, materials, pictures, 0, (0f0, 0f0, 0f0), (0f0, 0f0, 0f0), (0f0, 0f0, 0f0), (0f0, 0f0, 0f0), 0f0)
 Model() = Model(Vec[], Vec[], UV[], Vec[], Int32[], Material[PLAIN], Vector{UInt8}[])
 
 "Make `list` as long as `points`, with `blank` for the corners it has nothing for"
@@ -460,6 +466,21 @@ shine!(out::Model, f::File, n, m::Matrix{Float64}) = begin
   out
 end
 
+"Note the camera that node `n` holds, if it's the first. It looks along the node's -z."
+aim!(out::Model, f::File, n, m::Matrix{Float64}) = begin
+  out.gaze == (0f0, 0f0, 0f0) || return out
+  cameras = get(f.json, "cameras", [])
+  0 <= n < length(cameras) || return out
+  to = (-m[1, 3], -m[2, 3], -m[3, 3])
+  len = sqrt(to[1]^2 + to[2]^2 + to[3]^2)
+  len > 0 || return out
+  out.eye = Float32.((m[1, 4], m[2, 4], m[3, 4]))
+  out.gaze = Float32.(to ./ len)
+  fov = get(under(cameras[Int(n)+1], "perspective"), "yfov", 0)
+  out.fov = fov isa Real && 0 < fov < π ? Float32(fov) : 0f0
+  out
+end
+
 "Add the mesh of node `n`, and of each node under it"
 walk!(out::Model, f::File, n, above::Matrix{Float64}, deep=1) = begin
   deep > 200 && error("The nodes go round in a ring")
@@ -470,6 +491,8 @@ walk!(out::Model, f::File, n, above::Matrix{Float64}, deep=1) = begin
   end
   light = get(under(under(node, "extensions"), "KHR_lights_punctual"), "light", nothing)
   light isa Real && shine!(out, f, Int(light), m)
+  camera = get(node, "camera", nothing)
+  camera isa Real && aim!(out, f, Int(camera), m)
   for child in get(node, "children", []); walk!(out, f, child, m, deep + 1) end
   out
 end

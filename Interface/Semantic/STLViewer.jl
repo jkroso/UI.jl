@@ -22,6 +22,11 @@
 # of. The viewer shows it with its own colours, metals and pictures, in the
 # light of a studio: `STLViewer("satellite.glb")`.
 #
+# A glTF file can hold a camera too. Then the viewer starts as the camera sees
+# the model: from the same side, as high, and as big. It still turns the model
+# round its middle. A viewer made with a turn, a tilt or a zoom of its own
+# keeps them.
+#
 # Drag to turn the model. Hold ⌘ and scroll to make it bigger or smaller. It
 # grows towards the mouse, so you can go close to one part of it, and a drag
 # then turns it round that part. Hold ⇧ and drag, or drag with the middle
@@ -235,9 +240,11 @@ struct Mesh
   normals::Vector{Vec}        # one for each triangle: the way its face points
   size::Vec                   # how wide, deep and tall the model is, in the units of its file
   look::Union{Nothing,Look}   # what the surface is made of, or nothing for a file that doesn't say. Then it's all the viewer's one colour.
+  seen::Union{Nothing,NTuple{3,Float64}}   # the turn, tilt and zoom at which the file's own camera sees the model, or nothing
 end
 
-Mesh(corners, normals, size) = Mesh(corners, normals, size, nothing)
+Mesh(corners, normals, size) = Mesh(corners, normals, size, nothing, nothing)
+Mesh(corners, normals, size, look) = Mesh(corners, normals, size, look, nothing)
 
 """
 The triangles among `points` that have an area, the way each one faces, and
@@ -259,7 +266,11 @@ faces(points::Vector{Vec}) = begin
   corners, normals, kept
 end
 
-"`points`, moved and scaled to fit in a ball of radius 1 round the origin, and how wide, deep and tall they were"
+"""
+`points`, moved and scaled to fit in a ball of radius 1 round the origin, how
+wide, deep and tall they were, where their middle was and how far it was to
+the furthest of them
+"""
 fitted(points::Vector{Vec}) = begin
   length(points) >= 3 || error("The file has no triangles")
   lo = reduce((a, b) -> min.(a, b), points)
@@ -267,7 +278,23 @@ fitted(points::Vector{Vec}) = begin
   middle = (lo .+ hi) ./ 2
   reach = sqrt(maximum(p -> dot(p .- middle, p .- middle), points))
   reach > 0 && isfinite(reach) || error("The model has no size")
-  map!(p -> (p .- middle) ./ reach, points, points), hi .- lo
+  map!(p -> (p .- middle) ./ reach, points, points), hi .- lo, middle, reach
+end
+
+"""
+The turn, tilt and zoom at which the viewer sees a model as a camera at `eye`
+sees it, when it looks the way `gaze` does and sees `fov` radians from the
+bottom of its view to the top. The model's middle is at `middle`, and
+`reach` from its furthest point. The viewer turns the model round its middle,
+so the zoom makes the model as big as the camera sees it where its gaze goes
+nearest to the middle.
+"""
+seen_from(eye::Vec, gaze::Vec, fov, middle::Vec, reach) = begin
+  turn = mod(atand(gaze[1], gaze[2]), 360)
+  tilt = asind(clamp(-gaze[3], -1f0, 1f0))
+  far = dot(middle .- eye, gaze) / reach
+  zoom = fov > 0 && far > 0 ? clamp(EYE / (FIT * sqrt(EYE^2 - 1) * 2far * tan(fov / 2)), SMALLEST, BIGGEST) : 1.0
+  Float64.((turn, tilt, zoom))
 end
 
 Mesh(points::Vector{Vec}) = begin
@@ -283,7 +310,8 @@ picture that `before` has too is taken from it, and so is its sky. Then a
 model that code makes again, as a number changes, is ready at once.
 """
 Mesh(g::GLTF.Model, before=nothing) = begin
-  fit, size = fitted(g.points)
+  fit, size, middle, reach = fitted(g.points)
+  seen = g.gaze == (0f0, 0f0, 0f0) ? nothing : seen_from(g.eye, g.gaze, g.fov, middle, reach)
   corners, normals, kept = faces(fit)
   old = before isa Mesh ? before.look : nothing
   textures = map(g.pictures) do bytes
@@ -298,7 +326,7 @@ Mesh(g::GLTF.Model, before=nothing) = begin
     Sky(textures[g.sky], g.sun, g.sunlight)
   end
   look = Look(g.normals, g.places, g.tints, g.made_of, [readable(m, textures) for m in g.materials], textures, g.pictures, sky)
-  Mesh(corners, normals, size, length(kept) == length(g.made_of) ? look : chosen(look, kept))
+  Mesh(corners, normals, size, length(kept) == length(g.made_of) ? look : chosen(look, kept), seen)
 end
 
 triangles(m::Mesh) = length(m.normals)
@@ -766,7 +794,10 @@ function shade!(pixels::Vector{UInt32}, which::Vector{Int32}, w::Int, rows::Unit
       bx, by = cx + focal * dot(right, b) * ib, cy - focal * dot(up, b) * ib
       qx, qy = cx + focal * dot(right, c) * ic, cy - focal * dot(up, c) * ic
       area = (bx - ax) * (qy - ay) - (qx - ax) * (by - ay)
+      # `see!` finds a triangle in 64 bits. One that's only a line in the view can have no area here, in 32. Then
+      # its last corner stands for all of it.
       k = 1 / area
+      isfinite(k) || (k = 0f0)
       # A face is lit on the side that the eye sees, whichever way the file says it points
       flat = mesh.normals[t]
       dot(flat, near) * EYE - dot(flat, a) < 0 && (flat = .-flat)
@@ -780,7 +811,8 @@ function shade!(pixels::Vector{UInt32}, which::Vector{Int32}, w::Int, rows::Unit
         du1, dv1, du2, dv2 = ub[1] - ua[1], ub[2] - ua[2], uc[1] - ua[1], uc[2] - ua[2]
         det = du1 * dv2 - du2 * dv1
         # How much of a picture the triangle holds, against how many pixels of the view it covers
-        spread = det != 0 ? log2(abs(det) / abs(area)) / 2 : -100f0
+        spread = det != 0 && k != 0 ? log2(abs(det * k)) / 2 : -100f0
+        isfinite(spread) || (spread = -100f0)
         if m.bumps.image != 0 && det != 0
           # The ways across and down the picture, as they lie on the triangle
           e1, e2 = b .- a, c .- a
@@ -794,6 +826,8 @@ function shade!(pixels::Vector{UInt32}, which::Vector{Int32}, w::Int, rows::Unit
     wb = ((qx - x) * (ay - y) - (ax - x) * (qy - y)) * k
     pa, pb, pc = wa * ia, wb * ib, (1 - wa - wb) * ic
     s = 1 / (pa + pb + pc)
+    # Beside a triangle that's thinner than a pixel the shares can run past any number. Then its last corner stands for it.
+    isfinite(s) || ((pa, pb, pc, s) = (0f0, 0f0, ic, 1 / ic))
     la, lb, lc = pa * s, pb * s, pc * s
     at = a .* la .+ b .* lb .+ c .* lc
     n = unit(na .* la .+ nb .* lb .+ nc .* lc, flat)
@@ -940,7 +974,11 @@ about(::Any) = ""
 describe(v::STLViewer) = begin
   t, k = theme(v), scale(theme(v))
   model = load!(v)
-  v.home === nothing && (v.home = (v.turn, v.tilt, v.zoom, v.shift))
+  if v.home === nothing
+    # A file with a camera starts as the camera sees it, unless the viewer was made with a view of its own
+    model isa Mesh && model.seen !== nothing && (v.turn, v.tilt, v.zoom) == (35.0, 22.0, 1.0) && ((v.turn, v.tilt, v.zoom) = model.seen)
+    v.home = (v.turn, v.tilt, v.zoom, v.shift)
+  end
   # A model that has just stopped needs one more frame, to draw it in full
   (turning(v) || sketched(v)) && redraw_in!(v, SETTLE / 2)
   grow = GrowType.Grow

@@ -593,6 +593,38 @@ let v = STLViewer(joinpath(dir, "sky.glb"), tilt=0.0), w = Window(Box(width(400p
   @test v.zoom > 1 && picture(v)[2, 2] == top
 end
 
+# A file can hold a camera. The viewer then starts as the camera sees the model: from its side, as high and as big.
+# This one is 100 from the middle of the box, level with it, at its +x side, and looks back along -x.
+camera_text(far, fov=0.5) = replace(box_text(), "\"nodes\": [{\"mesh\": 0}, {\"mesh\": 0, \"translation\": [0, 100, 0]}]" =>
+  """"nodes": [{"mesh": 0}, {"camera": 0, "translation": [$(10 + far), 15, 20], "rotation": [0, 0.7071068, 0, 0.7071068]}],
+  "cameras": [{"type": "perspective", "perspective": {"yfov": $fov, "znear": 1}}]""")
+glb(joinpath(dir, "camera.glb"), camera_text(100), box_bytes)
+glb(joinpath(dir, "far camera.glb"), camera_text(200), box_bytes)
+
+let g = GLTF.model(joinpath(dir, "camera.glb"))
+  # It looks along the box's -x, which is -x in the viewer too
+  @test all(isapprox.(g.gaze, (-1f0, 0f0, 0f0), atol=1f-5)) && g.fov == 0.5f0
+  @test GLTF.model(joinpath(dir, "box.glb")).gaze == (0f0, 0f0, 0f0)
+  turn, tilt, zoom = read_gltf(joinpath(dir, "camera.glb")).seen
+  @test isapprox(turn, 270, atol=1e-3) && isapprox(tilt, 0, atol=1e-3)
+  # Twice as far away, the model is half as big
+  @test isapprox(read_gltf(joinpath(dir, "far camera.glb")).seen[3], zoom / 2, rtol=1e-4)
+  @test read_gltf(joinpath(dir, "box.glb")).seen === nothing
+end
+
+let v = STLViewer(joinpath(dir, "camera.glb")), w = Window(Box(width(400px), v), size=(440px, 440px))
+  frame(w)
+  @test (v.turn, v.tilt, v.zoom) == read_gltf(joinpath(dir, "camera.glb")).seen
+  # Two clicks put it back as the camera saw it
+  v.turn, v.zoom = 10.0, 3.0
+  stl.reset!(v)
+  @test (v.turn, v.tilt, v.zoom) == read_gltf(joinpath(dir, "camera.glb")).seen
+  # A viewer that's made with a turn, a tilt or a zoom of its own keeps it
+  own = STLViewer(joinpath(dir, "camera.glb"), turn=120.0)
+  frame(Window(Box(width(400px), own), size=(440px, 440px)))
+  @test (own.turn, own.tilt, own.zoom) == (120.0, 22.0, 1.0)
+end
+
 # A model that code makes has no file. The viewer takes the bytes of a .glb file, and a newer model the same way.
 let sky = read(joinpath(dir, "sky.glb")), box = read(joinpath(dir, "box.glb"))
   @test GLTF.model(box).points == GLTF.model(joinpath(dir, "box.glb")).points
