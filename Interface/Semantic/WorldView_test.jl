@@ -149,6 +149,10 @@ let v = WorldView(world, fill=true), w = Window(Box(width(grow=GrowType.Grow), h
   frame(w)
   @test far(v.eye, (0, 0, 30)) ≈ gap / exp(0.7) rtol=1e-3
   @test near(shows(v, (0, 0, 30)), at)
+  # A flick of the trackpad out stops ten times the world's size from its middle, where the view still draws
+  for _ in 1:60; holding(() -> onscroll(w, Vec2{px}(0px, -3px)), w, (Keys.cmd,)) end
+  frame(w)
+  @test far(v.eye, (0, 0, 15)) ≈ 10 * far((-100, -100, 0), (100, 100, 30)) rtol=1e-3
   # Two clicks go back to where you started
   click!(w, (240, 160)); click!(w, (240, 160))
   @test (v.eye, v.yaw, v.pitch, v.fov) == v.home

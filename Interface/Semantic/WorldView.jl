@@ -334,13 +334,31 @@ in_view(seen, (x0, y0, x1, y1), z0, z1) = begin
 end
 
 const BALL = 0.4f0   # metres from your eyes to the nearest that a wall comes, as you fly
+const ROAM = 10f0    # how far from the middle of the world you can go, in times the world's size across
+
+"""
+`p`, or the point nearest it that's no further from the middle of the world
+than `ROAM` times the world's size. Each scroll out takes you some times as far,
+so with no end a flick of the trackpad took you millions of km away. There the
+way you look was lost in the size of where you are, and the view couldn't draw.
+"""
+in_reach(v::WorldView, p) = begin
+  v.box === nothing && return Vec(p)
+  lo, hi = v.box
+  middle = (lo .+ hi) ./ 2
+  most = ROAM * max(sqrt(dot3(hi .- lo, hi .- lo)), 1f0)
+  o = Vec(p) .- middle
+  d = sqrt(dot3(o, o))
+  d <= most ? Vec(p) : Vec(middle .+ o .* (most / d))
+end
 
 """
 Fly in a line to `to`, or as near as the ground and walls let you, sliding
 along them. You go in steps of a fifth of a metre, so you don't pass through
-something thin.
+something thin. You can't go further from the world than `in_reach` lets you.
 """
 go!(v::WorldView, to) = begin
+  to = in_reach(v, to)
   s = solid(v)
   s === nothing && return (v.eye = Vec(to); v)
   d = Vec(to) .- v.eye
