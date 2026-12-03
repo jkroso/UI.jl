@@ -19,7 +19,28 @@ for ex in Meta.parseall(read(get(ENV, "HOT_RELOAD_FILE", joinpath(@__DIR__, "hot
   any(part -> occursin(part, string(ex)), WINDOW_PARTS) && continue
   Core.eval(@__MODULE__, ex)
 end
+const saved = Ref(false)
 restart!() = (restart[] = true)
+
+"Write `text` to `path` with a strictly newer mtime so fast tests never collide on filesystem timestamps"
+save_file(path, text) = begin
+  old = isfile(path) ? mtime(path) : 0.0
+  mkpath(dirname(path))
+  write(path, text)
+  # Ensure mtime advances even if two writes happen within the same filesystem tick
+  while mtime(path) == old
+    sleep(0.005)
+    write(path, text)
+  end
+  path
+end
+
+"Run `f` with stdout and stderr silenced"
+quiet(f) = with_logger(NullLogger()) do
+  redirect_stdio(stdout=devnull, stderr=devnull) do
+    f()
+  end
+end
 
 "A folder of files that use each other as an app's files do, with `gap` as the value of the constant that they all use"
 app_in(dir, gap) = begin
@@ -106,4 +127,267 @@ end
   @test value(dir, "faces.jl", :TALL) == 12 && value(dir, "user.jl", :ROOM) == 102
   # No constant changed, so no file that uses flow.jl ran a line again
   @test occursin("1 change", said) && !occursin("that use", said)
+  # Adding a closure inside a function creates compiler `#` bindings, which must not trigger downstream reloads
+  save_file(joinpath(dir, "flow.jl"), "@use \"./look\" exports...\nexport wide\nwide() = sum(x -> x * GAP, (1, 2, 3))\n")
+  said2 = mktemp() do path, io
+    redirect_stdout(io) do
+      update!(sources[joinpath(dir, "flow.jl")])
+    end
+    flush(io)
+    read(path, String)
+  end
+  @test ask(dir, "flow.jl", :wide) == 12
+  @test occursin("1 change", said2) && !occursin("that use", said2)
+end
+
+@testset "a newly added file is watched, re-exported through base.jl, and hot-reloads on later edits" begin
+  dir = app_in(realpath(mktempdir()), 1)
+  Kip.require(joinpath(dir, "app.jl"))
+  track!()
+  restart[] = false
+
+  # Create a new file after startup and wire it into base.jl
+  extra = save_file(joinpath(dir, "extra.jl"), "export EXTRA, bonus\nconst EXTRA = 7\nbonus() = EXTRA * 2\n")
+  save_file(joinpath(dir, "base.jl"), """
+    @use "./look" => LowLook exports...
+    @use "./flow" => LowFlow exports...
+    @use "./extra" => LowExtra exports...
+    for low in (LowLook, LowFlow, LowExtra), name in names(low)
+      name === nameof(low) || Core.eval(@__MODULE__, Expr(:export, name))
+    end
+    """)
+  @test changed_on_disk()
+  quiet(reload!)
+  @test !restart[]
+  @test haskey(sources, extra)
+  @test !changed_on_disk()
+  # Newly imported bindings reached base.jl AND downstream user.jl
+  @test value(dir, "base.jl", :EXTRA) == 7
+  @test value(dir, "user.jl", :EXTRA) == 7
+  @test ask(dir, "user.jl", :bonus) == 14
+
+  # Edit the newly added file: update an existing constant AND add a brand-new export
+  save_file(extra, "export EXTRA, EXTRA2, bonus\nconst EXTRA = 20\nconst EXTRA2 = 99\nbonus() = EXTRA * 3\n")
+  @test changed_on_disk()
+  quiet(reload!)
+  @test !restart[]
+  @test !changed_on_disk()
+  @test value(dir, "extra.jl", :EXTRA) == 20
+  @test value(dir, "base.jl", :EXTRA) == 20 && value(dir, "base.jl", :EXTRA2) == 99
+  @test value(dir, "user.jl", :EXTRA) == 20 && value(dir, "user.jl", :EXTRA2) == 99
+  @test ask(dir, "user.jl", :bonus) == 60
+end
+
+@testset "adding @use before the new file exists recovers automatically when the file is created" begin
+  dir = app_in(realpath(mktempdir()), 1)
+  Kip.require(joinpath(dir, "app.jl"))
+  track!()
+  restart[] = false
+
+  # Save flow.jl referencing a file and a folder module that do not exist yet
+  save_file(joinpath(dir, "flow.jl"), """
+    @use "./look" exports...
+    @use "./added" ADD_VAL
+    @use "./subpkg" SUB_VAL
+    export wide, combined
+    const COMBINED = GAP + ADD_VAL + SUB_VAL
+    wide() = GAP * 2
+    combined() = COMBINED
+    """)
+  quiet(reload!)
+  @test any(sources[joinpath(dir, "flow.jl")].failed)
+  @test !changed_on_disk()   # must not spin while waiting for files
+
+  # Creating the first file retries, loads & tracks it, while still waiting for subpkg
+  added = save_file(joinpath(dir, "added.jl"), "export ADD_VAL\nconst ADD_VAL = 10\n")
+  @test changed_on_disk()
+  quiet(reload!)
+  @test haskey(sources, added)
+  @test !changed_on_disk()
+
+  # Creating the empty folder alone must not trigger a premature retry
+  mkdir(joinpath(dir, "subpkg"))
+  @test !changed_on_disk()
+
+  # Creating subpkg/main.jl completes the @use and retries the dependent const automatically
+  submain = save_file(joinpath(dir, "subpkg", "main.jl"), "export SUB_VAL\nconst SUB_VAL = 100\n")
+  @test changed_on_disk()
+  quiet(reload!)
+  @test haskey(sources, submain)
+  @test !any(sources[joinpath(dir, "flow.jl")].failed)
+  @test !changed_on_disk()
+  @test value(dir, "flow.jl", :COMBINED) == 111
+  @test ask(dir, "flow.jl", :combined) == 111
+end
+
+@testset "a new file with a syntax or runtime error on first load recovers cleanly when fixed" begin
+  dir = app_in(realpath(mktempdir()), 1)
+  Kip.require(joinpath(dir, "app.jl"))
+  track!()
+
+  # 1. Syntax error on first load
+  bad_parse = save_file(joinpath(dir, "bad_parse.jl"), "export PVAL\nconst PVAL = (1 +\n")
+  save_file(joinpath(dir, "flow.jl"), """
+    @use "./look" exports...
+    @use "./bad_parse" PVAL
+    export wide, pval
+    wide() = GAP * 2
+    pval() = PVAL
+    """)
+  quiet(reload!)
+  @test !haskey(Kip.modules, bad_parse)   # half-loaded module was cleaned up
+  @test !haskey(sources, bad_parse)
+  @test !changed_on_disk()
+
+  save_file(bad_parse, "export PVAL\nconst PVAL = 42\n")
+  @test changed_on_disk()
+  quiet(reload!)
+  @test haskey(sources, bad_parse)
+  @test !any(sources[joinpath(dir, "flow.jl")].failed)
+  @test ask(dir, "flow.jl", :pval) == 42
+
+  # 2. Runtime error partway through a new file (lines after the error never ran)
+  bad_run = save_file(joinpath(dir, "bad_run.jl"), "export R1, R2\nconst R1 = undefined_symbol_xyz\nconst R2 = 55\n")
+  save_file(joinpath(dir, "flow.jl"), """
+    @use "./look" exports...
+    @use "./bad_parse" PVAL
+    @use "./bad_run" R1 R2
+    export wide, pval, rsum
+    wide() = GAP * 2
+    pval() = PVAL
+    rsum() = R1 + R2
+    """)
+  quiet(reload!)
+  @test !haskey(Kip.modules, bad_run)     # half-loaded module was cleaned up
+  @test !haskey(sources, bad_run)
+  @test !changed_on_disk()
+
+  save_file(bad_run, "export R1, R2\nconst R1 = 44\nconst R2 = 55\n")
+  @test changed_on_disk()
+  quiet(reload!)
+  @test haskey(sources, bad_run)
+  @test !any(sources[joinpath(dir, "flow.jl")].failed)
+  @test ask(dir, "flow.jl", :rsum) == 99  # both R1 and R2 ran cleanly
+end
+
+@testset "chained new files recover when the deepest missing file is created" begin
+  dir = app_in(realpath(mktempdir()), 1)
+  Kip.require(joinpath(dir, "app.jl"))
+  track!()
+
+  chain_a = save_file(joinpath(dir, "chain_a.jl"), "@use \"./chain_b\" BVAL\nexport AVAL\nconst AVAL = BVAL + 1\n")
+  save_file(joinpath(dir, "flow.jl"), """
+    @use "./look" exports...
+    @use "./chain_a" AVAL
+    export wide, aval
+    wide() = GAP * 2
+    aval() = AVAL
+    """)
+  quiet(reload!)
+  @test !haskey(Kip.modules, chain_a)
+  @test !changed_on_disk()
+
+  chain_b = save_file(joinpath(dir, "chain_b.jl"), "export BVAL\nconst BVAL = 30\n")
+  @test changed_on_disk()
+  quiet(reload!)
+  @test haskey(sources, chain_a) && haskey(sources, chain_b)
+  @test !any(sources[joinpath(dir, "flow.jl")].failed)
+  @test ask(dir, "flow.jl", :aval) == 31
+end
+
+@testset "bracketed @use tracks newly added files and propagates their edits" begin
+  dir = app_in(realpath(mktempdir()), 1)
+  Kip.require(joinpath(dir, "app.jl"))
+  track!()
+
+  sub = joinpath(dir, "sub")
+  p = save_file(joinpath(sub, "p.jl"), "export P\nconst P = 3\n")
+  q = save_file(joinpath(sub, "q.jl"), "export Q\nconst Q = 4\n")
+  save_file(joinpath(dir, "flow.jl"), """
+    @use "./look" exports...
+    @use $(repr(sub)) [
+      "./p" P
+      "./q" Q
+    ]
+    export wide, pq
+    wide() = GAP * 2
+    pq() = P + Q
+    """)
+  quiet(reload!)
+  @test haskey(sources, p) && haskey(sources, q)
+  @test ask(dir, "flow.jl", :pq) == 7
+
+  save_file(p, "export P\nconst P = 10\n")
+  quiet(reload!)
+  @test ask(dir, "flow.jl", :pq) == 14
+end
+
+@testset "a new file with a struct does not restart on add, and restarts users when fields change" begin
+  dir = app_in(realpath(mktempdir()), 1)
+  Kip.require(joinpath(dir, "app.jl"))
+  track!()
+  restart[] = false
+
+  nt = save_file(joinpath(dir, "newtypes.jl"), "export Box\nstruct Box\n  w::Int\nend\n")
+  save_file(joinpath(dir, "flow.jl"), """
+    @use "./look" exports...
+    @use "./newtypes" Box
+    export wide, make_box
+    wide() = GAP * 2
+    make_box() = Box(GAP)
+    """)
+  quiet(reload!)
+  @test !restart[]
+  @test haskey(sources, nt)
+  b1 = ask(dir, "flow.jl", :make_box)
+  @test b1.w == 1
+
+  # Now change Box's fields in the newly added file
+  save_file(nt, "export Box\nstruct Box\n  w::Int\n  h::Int\nend\nBox(w) = Box(w, 2)\n")
+  quiet(reload!)
+  @test restart[]
+  b2 = ask(dir, "flow.jl", :make_box)
+  @test b2.w == 1 && b2.h == 2
+  restart[] = false
+end
+
+@testset "dynamically Kip.required new files are noticed by the watcher and hot-reloaded" begin
+  dir = app_in(realpath(mktempdir()), 1)
+  Kip.require(joinpath(dir, "app.jl"))
+  track!()
+  @test !changed_on_disk()
+
+  lazy = save_file(joinpath(dir, "lazy.jl"), "export ping\nping() = 1\n")
+  Kip.require(lazy)
+  @test changed_on_disk()   # watcher notices Kip.modules grew without waiting for a redraw
+  quiet(reload!)
+  @test haskey(sources, lazy)
+  @test !changed_on_disk()
+  @test ask(dir, "lazy.jl", :ping) == 1
+
+  save_file(lazy, "export ping\nping() = 2\n")
+  @test changed_on_disk()
+  quiet(reload!)
+  @test ask(dir, "lazy.jl", :ping) == 2
+end
+
+@testset "simultaneous edit orders stale files by their new @use dependencies" begin
+  dir = app_in(realpath(mktempdir()), 1)
+  zzz = save_file(joinpath(dir, "zzz.jl"), "export Z1\nconst Z1 = 1\n")
+  Kip.require(joinpath(dir, "app.jl"))
+  Kip.require(zzz)
+  track!()
+
+  # flow.jl sorts alphabetically BEFORE zzz.jl, and adds a brand-new @use for a brand-new symbol in zzz.jl
+  save_file(zzz, "export Z1, Z2\nconst Z1 = 1\nconst Z2 = 77\n")
+  save_file(joinpath(dir, "flow.jl"), """
+    @use "./look" exports...
+    @use "./zzz" Z2
+    export wide, z2
+    wide() = GAP * 2
+    z2() = Z2
+    """)
+  quiet(reload!)
+  @test !any(sources[joinpath(dir, "flow.jl")].failed)
+  @test ask(dir, "flow.jl", :z2) == 77
 end

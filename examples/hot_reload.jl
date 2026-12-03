@@ -22,6 +22,9 @@
 #   - If the file doesn't parse, none of it changes until you fix it.
 #   - An error while the window draws or handles input is printed once, and the
 #     window keeps its last picture. Save a fix and it carries on.
+#   - If you add a new file and `@use` it (in either order), the new file is
+#     watched as soon as it loads. If a `@use` fails because its file doesn't
+#     exist yet or has an error, saving the file retries it automatically.
 #   - A method you delete stays until you restart.
 #
 # Kip loads each file from its source here, not from its compiled caches, so that
@@ -58,10 +61,16 @@ mutable struct Source
   mod::Module
   mtime::Float64
   exprs::Vector{Tuple{LineNumberNode,Any}}
+  failed::BitVector
 end
+Source(path, mod, mtime, exprs) = Source(path, mod, mtime, exprs, falses(length(exprs)))
 
 const sources = Dict{String,Source}()
-# The watcher reads `sources` on its own thread
+# Files a failed @use is waiting on (path => mtime when last seen; 0.0 if it doesn't exist yet)
+const pending = Dict{String,Float64}()
+# Modules Kip started loading on another thread that haven't finished `make_root!` yet
+const in_flight = Tuple{String,Module}[]
+# The watcher reads `sources`, `pending` and `in_flight` on its own thread
 const watching = ReentrantLock()
 # Set by the watcher when a file changes. The next frame loads it.
 const saved = Threads.Atomic{Bool}(false)
@@ -149,30 +158,142 @@ mentions(ex::Symbol, names) = ex in names
 mentions(ex::Expr, names) = any(a -> mentions(a, names), ex.args)
 mentions(_, names) = false
 
-"The watched file that `ex`, an @use line in `src`, loads"
-use_target(src, ex) = begin
-  Meta.isexpr(ex, :macrocall) && ex.args[1] === Symbol("@use") && length(ex.args) >= 3 || return nothing
-  p = ex.args[3]
-  Meta.isexpr(p, :call) && p.args[1] === :(=>) && (p = p.args[2])
-  Meta.isexpr(p, :...) && (p = p.args[1])
-  p isa String && (startswith(p, ".") || startswith(p, "/")) || return nothing
-  file = try
-    first(Kip.complete(startswith(p, "/") ? p : normpath(dirname(src.path), p)))
-  catch
-    return nothing
+inbrackets(ex) = Meta.isexpr(ex, (:vcat, :hcat, :vect))
+bracket_rows(ex) =
+  if Meta.isexpr(ex, (:hcat, :vect))
+    [ex.args]
+  else
+    [Meta.isexpr(a, :row) ? a.args : Any[a] for a in ex.args if !(a isa LineNumberNode)]
   end
-  haskey(sources, file) ? file : nothing
+
+spec_string(x) = begin
+  Meta.isexpr(x, :call) && length(x.args) >= 2 && x.args[1] === :(=>) && (x = x.args[2])
+  Meta.isexpr(x, :...) && !isempty(x.args) && (x = x.args[1])
+  x isa String ? x : nothing
+end
+
+"Resolve a `@use` path string relative to `dir` to a local filesystem path, or `nothing` if immutable/remote"
+resolve_spec(dir, p) = begin
+  startswith(p, "~/") && (p = homedir() * p[2:end])
+  if startswith(p, "/")
+    p
+  elseif startswith(p, ".")
+    normpath(dir, p)
+  else
+    m = match(Kip.gh_shorthand, p)
+    m === nothing && return nothing
+    user, repo, tag, sub = m.captures
+    local_repo = Kip.findrepo(user, repo)
+    local_repo === nothing && return nothing
+    repo_key = joinpath(Kip.repos, user, repo)
+    tag_key = tag === nothing ? nothing : String(tag)
+    pkg = get(Kip.checkouts, (repo_key, realpath(local_repo), tag_key), nothing)
+    if pkg === nothing
+      for ((k_repo, _, k_tag), v) in Kip.checkouts
+        k_repo == repo_key && k_tag == tag_key && (pkg = v; break)
+      end
+    end
+    pkg === nothing && (pkg = realpath(local_repo))
+    startswith(pkg, Kip.refs) && return nothing
+    sub === nothing ? pkg : joinpath(pkg, sub)
+  end
+end
+
+"The four paths Kip tries when completing `path` to a `.jl` file"
+candidates(path) = begin
+  name = Kip.pkgname(path)
+  (path, path * ".jl", joinpath(path, "main.jl"), joinpath(path, "src", name * ".jl"))
+end
+
+"The existing file that Kip would complete `path` to, or `nothing`"
+complete_file(path) = begin
+  for c in candidates(path)
+    isfile(c) && return realpath(c)
+  end
+  nothing
+end
+
+"The resolved local base paths that `ex`, an `@use` expression in `dir`, refers to"
+use_paths(dir, ex) = begin
+  out = String[]
+  add_spec(s) = (p = resolve_spec(dir, s); p === nothing || push!(out, p))
+  walk(x) = begin
+    x isa Expr || return
+    if Meta.isexpr(x, :macrocall) && !isempty(x.args) && x.args[1] === Symbol("@use") && length(x.args) >= 3
+      base = spec_string(x.args[3])
+      base === nothing && return
+      rest = [a for a in x.args[4:end] if !(a isa LineNumberNode)]
+      (isempty(rest) || !all(inbrackets, rest)) && add_spec(base)
+      for a in rest
+        inbrackets(a) || continue
+        for row in bracket_rows(a)
+          isempty(row) && continue
+          sub = spec_string(row[1])
+          sub === nothing && continue
+          if startswith(base, ".") || startswith(base, "/") || startswith(base, "~/")
+            resolved_base = resolve_spec(dir, base)
+            resolved_base === nothing && continue
+            sub_path = startswith(sub, "/") ? sub : startswith(sub, "~/") ? homedir() * sub[2:end] : normpath(resolved_base, sub)
+            push!(out, sub_path)
+          else
+            add_spec(normpath(base, sub))
+          end
+        end
+      end
+    elseif x.head in (:block, :if, :elseif, :toplevel)
+      foreach(walk, x.args)
+    end
+  end
+  walk(ex)
+  unique!(out)
+end
+
+"The module aliases (`=> Mod`) bound by an `@use` expression"
+use_aliases(ex) = begin
+  out = Set{Symbol}()
+  add_alias(x) = Meta.isexpr(x, :call) && length(x.args) == 3 && x.args[1] === :(=>) && x.args[3] isa Symbol && push!(out, x.args[3])
+  walk(x) = begin
+    x isa Expr || return
+    if Meta.isexpr(x, :macrocall) && !isempty(x.args) && x.args[1] === Symbol("@use") && length(x.args) >= 3
+      add_alias(x.args[3])
+      for a in x.args[4:end]
+        inbrackets(a) || continue
+        for row in bracket_rows(a)
+          isempty(row) || add_alias(row[1])
+        end
+      end
+    elseif x.head in (:block, :if, :elseif, :toplevel)
+      foreach(walk, x.args)
+    end
+  end
+  walk(ex)
+  out
+end
+
+"Whether `ex` imports names with a splat (`exports...` or `path...`)"
+uses_splat(ex::Expr) = ex.head === :... || any(uses_splat, ex.args)
+uses_splat(_) = false
+
+"The watched files that `ex`, an `@use` line in `src`, loads"
+use_targets(src, ex) = begin
+  out = String[]
+  for base in use_paths(dirname(src.path), ex)
+    file = complete_file(base)
+    file !== nothing && haskey(sources, file) && push!(out, file)
+  end
+  unique!(out)
 end
 
 "Every watched file, each one after the files it uses"
-load_order() = begin
+load_order(exprs_of=s -> s.exprs) = begin
   order, done = Source[], Set{String}()
   visit(s) = begin
     s.path in done && return
     push!(done, s.path)
-    for (_, ex) in s.exprs
-      p = use_target(s, ex)
-      p === nothing || visit(sources[p])
+    for (_, ex) in exprs_of(s)
+      for p in use_targets(s, ex)
+        visit(sources[p])
+      end
     end
     push!(order, s)
   end
@@ -180,30 +301,106 @@ load_order() = begin
   order
 end
 
-"Watch each file Kip has loaded that you can change. Kip's copies of GitHub packages never change."
-track!() =
-  for (path, mod) in Kip.modules
-    isabspath(path) && isfile(path) && !startswith(path, Kip.refs) && !haskey(sources, path) || continue
-    exprs = try top_level(path) catch; continue end
-    s = Source(path, mod, mtime(path), exprs)
-    lock(() -> sources[path] = s, watching)
+"Stale watched files ordered using their current on-disk `@use` dependencies"
+stale_order() = begin
+  fresh = Dict{String,Vector{Tuple{LineNumberNode,Any}}}()
+  for s in values(sources)
+    isfile(s.path) && mtime(s.path) != s.mtime || continue
+    try fresh[s.path] = top_level(s.path) catch end
   end
+  [s for s in load_order(s -> get(fresh, s.path, s.exprs)) if isfile(s.path) && mtime(s.path) != s.mtime]
+end
 
 # How many files Kip had loaded when `track!` last ran
 const loaded = Ref(0)
+
+"Watch each file Kip has loaded that you can change. Kip's copies of GitHub packages never change."
+track!() = begin
+  added = String[]
+  waiting = Tuple{String,Module}[]
+  for (path, mod) in collect(Kip.modules)
+    isabspath(path) && isfile(path) && !startswith(path, Kip.refs) && !haskey(sources, path) || continue
+    if parentmodule(mod) !== mod
+      push!(waiting, (path, mod))
+      continue
+    end
+    exprs = try top_level(path) catch; continue end
+    s = Source(path, mod, mtime(path), exprs)
+    lock(() -> sources[path] = s, watching)
+    push!(added, path)
+  end
+  lock(watching) do
+    empty!(in_flight)
+    append!(in_flight, waiting)
+  end
+  loaded[] = length(Kip.modules)
+  added
+end
 
 """
 Watch the files Kip loaded since the last look. An example can load a file
 while it runs, as Ladder does for the code in a `ui` block.
 """
 track_new!() = begin
-  n = length(Kip.modules)
-  n == loaded[] && return
-  loaded[] = n
-  before = length(sources)
-  track!()
-  length(sources) > before && say("Watching ", plural(length(sources) - before, "more file", "more files"), " that the example loaded")
+  has_ready = lock(watching) do
+    any(((_, m),) -> parentmodule(m) === m, in_flight)
+  end
+  length(Kip.modules) == loaded[] && !has_ready && return String[]
+  added = track!()
+  isempty(added) || say("Watching ", plural(length(added), "more file", "more files"), " that the example loaded")
+  added
 end
+
+pending_mtime(p) = isfile(p) ? mtime(p) : 0.0
+
+"Collect missing or failed `@use` target paths from `ex` (and recursively from any untracked files it points to)"
+pending_for!(out, dir, ex, visited) =
+  for base in use_paths(dir, ex)
+    file = complete_file(base)
+    if file === nothing
+      for c in candidates(base)
+        p = normpath(c)
+        out[p] = pending_mtime(p)
+      end
+    elseif !haskey(sources, file) && !(file in visited)
+      push!(visited, file)
+      out[file] = pending_mtime(file)
+      exprs = try top_level(file) catch; continue end
+      for (_, sub_ex) in exprs
+        pending_for!(out, dirname(file), sub_ex, visited)
+      end
+    end
+  end
+
+"Rebuild the set of missing or broken files that failed `@use` lines are waiting for"
+refresh_pending!() = begin
+  next = Dict{String,Float64}()
+  visited = Set{String}()
+  for s in values(sources)
+    any(s.failed) || continue
+    for (i, (_, ex)) in enumerate(s.exprs)
+      s.failed[i] || continue
+      pending_for!(next, dirname(s.path), ex, visited)
+    end
+  end
+  lock(watching) do
+    empty!(pending)
+    merge!(pending, next)
+  end
+end
+
+pending_ready() =
+  lock(watching) do
+    any(((p, t),) -> (mt = pending_mtime(p); mt > 0.0 && mt != t), pending)
+  end
+
+"Whether a watched file changed, a pending file appeared or changed, or Kip loaded a new file"
+changed_on_disk() =
+  lock(watching) do
+    any(s -> isfile(s.path) && mtime(s.path) != s.mtime, values(sources)) ||
+    any(((p, t),) -> (mt = pending_mtime(p); mt > 0.0 && mt != t), pending) ||
+    any(((_, m),) -> parentmodule(m) === m, in_flight)
+  end || length(Kip.modules) != loaded[]
 
 # --- running code ------------------------------------------------------------
 
@@ -216,8 +413,21 @@ Logging.shouldlog(l::Quiet, level, _module, args...) = _module !== Base.Docs && 
 Logging.handle_message(l::Quiet, args...; kwargs...) = Logging.handle_message(l.next, args...; kwargs...)
 Logging.catch_exceptions(l::Quiet) = Logging.catch_exceptions(l.next)
 
+"Drop any newly-created Kip module that failed before `make_root!` so retrying loads it cleanly"
+drop_half_loaded!(before_mods) = begin
+  dropped = String[]
+  for (p, m) in collect(Kip.modules)
+    if !(p in before_mods) && parentmodule(m) !== m
+      delete!(Kip.modules, p)
+      push!(dropped, p)
+    end
+  end
+  dropped
+end
+
 "Run `ex` in `src`'s module, as if Julia were including the file. Return whether it worked."
-run!(src, line, ex) =
+run!(src, line, ex) = begin
+  before_mods = Set(keys(Kip.modules))
   try
     with_logger(Quiet(current_logger())) do
       task_local_storage(:SOURCE_PATH, src.path) do
@@ -226,33 +436,51 @@ run!(src, line, ex) =
     end
     true
   catch e
-    report("$(short(src.path)):$(line.line) failed", e, catch_backtrace())
+    dropped = drop_half_loaded!(before_mods)
+    report("$(short(src.path)):$(line.line) failed", e, catch_backtrace(), dropped)
     false
   end
+end
+
+internal(n::Symbol) = startswith(String(n), '#')
 
 "Each name in `m` and its value now. New code only sees new values, hence invokelatest."
 values_in(m) = Base.invokelatest() do
   Dict{Symbol,Any}(n => getglobal(m, n) for n in names(m, all=true) if isdefinedglobal(m, n))
 end
 
+exports_in(m) = Base.invokelatest() do
+  Set{Symbol}(names(m))
+end
+
 """
 Run the top-level expressions in `src` that `picks` chooses. Then run each later
-statement that uses a name they defined or changed, or a name in `given`.
+statement that uses a name they defined, added or changed, or a name in `given`.
 
 Julia 1.13 doesn't always drop the code it compiled with a constant's old value.
 Code that picks between constants, like `use!(dark ? DARK : LIGHT)`, keeps the
-old ones. So when a constant changes, each definition that uses it runs again too.
+old ones. So when a constant changes or appears, each definition that uses it
+runs again too.
 """
 rerun!(src, picks, given=Set{Symbol}()) = begin
   before = values_in(src.mod)
+  exports_before = exports_in(src.mod)
+  length(src.failed) == length(src.exprs) || (src.failed = falses(length(src.exprs)))
   changed() = Set(n for (n, v) in values_in(src.mod) if haskey(before, n) && before[n] !== v)
+  added() = Set(n for (n, _) in values_in(src.mod) if !haskey(before, n) && !internal(n))
   hot = Set{Symbol}(given)
   ran = falses(length(src.exprs))
   run(i) = begin
     line, ex = src.exprs[i]
-    run!(src, line, ex)
+    prev_added = length(added())
+    ok = run!(src, line, ex)
+    src.failed[i] = !ok
     ran[i] = true
-    union!(hot, defines(ex), changed())
+    now_added = added()
+    union!(hot, defines(ex), changed(), now_added)
+    # If an `@use "..." => Mod exports...` line brought in new bindings, mark its
+    # module alias hot so re-export loops like `for low in (Mod, ...)` run again.
+    length(now_added) > prev_added && union!(hot, use_aliases(ex))
   end
   picked = also = 0
   for (i, (_, ex)) in enumerate(src.exprs)
@@ -264,14 +492,23 @@ rerun!(src, picks, given=Set{Symbol}()) = begin
       run(i)
     end
   end
-  constants = changed()
+  c = changed()
+  a = added()
+  rebind = union(c, a)
   for (i, (_, ex)) in enumerate(src.exprs)
-    ran[i] || statement(ex) || !mentions(ex, constants) || (also += 1; run(i))
+    ran[i] || statement(ex) || !mentions(ex, rebind) || (also += 1; run(i))
   end
-  (; before, hot, changed=changed(), picked, also)
+  c = changed()
+  a = added()
+  exports_after = exports_in(src.mod)
+  exported_new = union(setdiff(exports_after, exports_before), intersect(a, exports_after))
+  (; before, hot, changed=c, added=a, exported_new, picked, also)
 end
 
 plural(n, one, many) = n == 1 ? "1 $one" : "$n $many"
+watch_summary(paths) =
+  length(paths) <= 3 ? join(short.(paths), ", ", " and ") :
+                       short(paths[1]) * " and " * plural(length(paths) - 1, "other file", "other files")
 
 "Run what changed in `src` since it last ran, and what uses it"
 update!(src) = begin
@@ -284,27 +521,63 @@ update!(src) = begin
   # An editor that writes a file in two steps can leave it empty for a moment
   isempty(exprs) && !isempty(src.exprs) && return
   left = Dict{Any,Int}()
-  foreach(((_, ex),) -> (k = bare(ex); left[k] = get(left, k, 0) + 1), src.exprs)
+  for (i, (_, ex)) in enumerate(src.exprs)
+    i <= length(src.failed) && src.failed[i] && continue
+    k = bare(ex)
+    left[k] = get(left, k, 0) + 1
+  end
   picks = map(exprs) do (_, ex)
     k = bare(ex)
     n = get(left, k, 0)
     n > 0 && (left[k] = n - 1)
     n == 0
   end
+  had_failed = any(src.failed)
   src.exprs = exprs
-  any(picks) || return say("$(short(src.path)): no code changed")
+  src.failed = falses(length(exprs))
+  if !any(picks)
+    had_failed && refresh_pending!()
+    return say("$(short(src.path)): no code changed")
+  end
   t = time()
   r = rerun!(src, picks)
+  added_files = track!()
   say("Reloaded $(short(src.path)) in $(round(time() - t, digits=2)) s: ", plural(r.picked, "change", "changes"),
       r.also == 0 ? "" : ", and " * plural(r.also, "line that uses them", "lines that use them"))
-  structs = [n for n in r.changed if r.before[n] isa Type]
+  isempty(added_files) || say("Watching ", watch_summary(added_files))
+  structs = [n for n in r.changed if haskey(r.before, n) && r.before[n] isa Type]
   isempty(structs) ? spread!(src, r) : reload_users!(src, structs)
+  refresh_pending!()
+end
+
+"Retry the expressions in `src` that failed on an earlier reload"
+retry!(src) = begin
+  picks = copy(src.failed)
+  any(picks) || return
+  t = time()
+  r = rerun!(src, picks)
+  added_files = track!()
+  say("Retried $(short(src.path)) in $(round(time() - t, digits=2)) s: ", plural(r.picked, "line", "lines"),
+      r.also == 0 ? "" : ", and " * plural(r.also, "line that uses them", "lines that use them"))
+  isempty(added_files) || say("Watching ", watch_summary(added_files))
+  structs = [n for n in r.changed if haskey(r.before, n) && r.before[n] isa Type]
+  isempty(structs) ? spread!(src, r) : reload_users!(src, structs)
+  refresh_pending!()
+end
+
+"Retry failed expressions in watched files after a pending file appears or changes"
+retry_failed!() = begin
+  for s in load_order()
+    any(s.failed) || continue
+    retry!(s)
+    restart[] && break
+  end
 end
 
 """
 Run again the parts of the files that use `src` that used a name that changed
-in it: their @use lines for `src`, then the statements that use those names.
-Then do the same for the files that use those files, and so on.
+or appeared in it: their @use lines for `src`, then the statements that use
+those names. Then do the same for the files that use those files, and so on.
 
 Each file runs once, after every file that it uses, with what changed in all
 of them. Most files of an app use its file of constants both themselves and
@@ -313,23 +586,36 @@ reaches it, or it would keep the old value of a constant.
 """
 spread!(src, r) = begin
   # What changed in each file so far, for the files that use it
-  passed = Dict{String,Any}(src.path => (; changed=r.changed, hot=r.hot))
+  passed = Dict{String,Any}(src.path => (; changed=r.changed, added=r.added, exported_new=r.exported_new, hot=r.hot))
   for g in load_order()
     haskey(passed, g.path) && continue
-    targets = [use_target(g, ex) for (_, ex) in g.exprs]
-    from = unique!(String[p for p in targets if p !== nothing && haskey(passed, p)])
+    targets = [use_targets(g, ex) for (_, ex) in g.exprs]
+    from = unique!(String[p for ps in targets for p in ps if haskey(passed, p)])
     isempty(from) && continue
-    picks = [p !== nothing && haskey(passed, p) && !isempty(passed[p].changed) for p in targets]
+    picks = map(enumerate(g.exprs)) do (i, (_, ex))
+      (i <= length(g.failed) && g.failed[i]) && return true
+      ps = targets[i]
+      any(ps) do p
+        haskey(passed, p) || return false
+        info = passed[p]
+        !isempty(info.changed) ||
+          (uses_splat(ex) && !isempty(info.exported_new)) ||
+          (!isempty(info.added) && mentions(ex, info.added))
+      end
+    end
     given = mapreduce(p -> passed[p].hot, union, from, init=Set{Symbol}())
     r2 = rerun!(g, picks, given)
-    r2.picked + r2.also == 0 && continue
+    added_files = track!()
+    r2.picked + r2.also == 0 && isempty(added_files) && continue
     # The file that you saved is named first, and a long list is cut short
     names = short.(sort!(from, by=p -> p != src.path))
     used = length(names) <= 3 ? join(names, ", ", " and ") : names[1] * " and " * plural(length(names) - 1, "other file", "other files")
     say("Reloaded $(short(g.path)): ", plural(r2.picked + r2.also, "line", "lines"), " that use ", used)
-    structs = [n for n in r2.changed if r2.before[n] isa Type]
+    isempty(added_files) || say("Watching ", watch_summary(added_files))
+    structs = [n for n in r2.changed if haskey(r2.before, n) && r2.before[n] isa Type]
     isempty(structs) || return reload_users!(g, structs)
-    passed[g.path] = (; changed=r2.changed, hot=union(setdiff(r2.hot, given), r2.changed))
+    passed[g.path] = (; changed=r2.changed, added=r2.added, exported_new=r2.exported_new,
+                        hot=union(setdiff(r2.hot, given), r2.changed, r2.added))
   end
 end
 
@@ -345,11 +631,12 @@ reload_users!(src, structs) = begin
   affected = Set([src.path])
   order = load_order()
   for s in order
-    any(((_, ex),) -> use_target(s, ex) in affected, s.exprs) && push!(affected, s.path)
+    any(((_, ex),) -> any(in(affected), use_targets(s, ex)), s.exprs) && push!(affected, s.path)
   end
   for s in order
     s.path in affected || continue
     rerun!(s, trues(length(s.exprs)))
+    track!()
     # Kip runs a file's __init__ after it loads it
     Base.invokelatest(isdefinedglobal, s.mod, :__init__) && Base.invokelatest(getglobal(s.mod, :__init__))
   end
@@ -360,24 +647,33 @@ end
 reload!() = begin
   saved[] = false
   last_problem[] = ""
-  stale = [s for s in load_order() if isfile(s.path) && mtime(s.path) != s.mtime]
+  track_new!()
+  did = false
+  pending_changed = pending_ready()
+  stale = stale_order()
   for s in stale
     t = mtime(s.path)
     lock(() -> s.mtime = t, watching)
     update!(s)
+    did = true
     restart[] && break
   end
+  if !restart[] && pending_changed
+    retry_failed!()
+    did = true
+  end
   track!()
-  foreach(invalidate_layout!, shown)
+  refresh_pending!()
+  did && foreach(invalidate_layout!, shown)
 end
 
 # --- the window --------------------------------------------------------------
 
 "Print an error, and the places in the watched files it went through"
-report(what, e, bt) = begin
+report(what, e, bt, extra=String[]) = begin
   say(stderr, what, ":\n  ", replace(sprint(showerror, e), "\n" => "\n  "))
   bt === nothing && return
-  frames = unique(f -> (f.file, f.line), [f for f in stacktrace(bt) if haskey(sources, string(f.file))])
+  frames = unique(f -> (f.file, f.line), [f for f in stacktrace(bt) if haskey(sources, string(f.file)) || string(f.file) in extra])
   for f in first(frames, 5)
     say(stderr, "  in ", f.func, " at ", short(string(f.file)), ":", f.line)
   end
@@ -400,6 +696,27 @@ const closed = Ref(0.0)
 const setters = (GLFW.SetKeyCallback, GLFW.SetMouseButtonCallback, GLFW.SetCursorPosCallback, GLFW.SetScrollCallback,
                  GLFW.SetDropCallback, GLFW.SetFramebufferSizeCallback, GLFW.SetWindowSizeCallback, GLFW.SetWindowPosCallback)
 
+"Drop half-loaded Kip modules referenced in a failed dynamic load, and watch them for a fix"
+recover_dynamic_load!(e, bt) = begin
+  err = e
+  files = Set{String}()
+  while err isa LoadError
+    isabspath(err.file) && isfile(err.file) && push!(files, realpath(err.file))
+    err = err.error
+  end
+  for f in stacktrace(bt)
+    p = string(f.file)
+    isabspath(p) && isfile(p) && push!(files, realpath(p))
+  end
+  for p in files
+    m = get(Kip.modules, p, nothing)
+    if m !== nothing && parentmodule(m) !== m
+      delete!(Kip.modules, p)
+      lock(() -> pending[p] = mtime(p), watching)
+    end
+  end
+end
+
 """
 Catch the errors from the input handlers that MiniFB gave GLFW. An error would
 otherwise end the window's loop and close it.
@@ -407,10 +724,15 @@ otherwise end the window's loop and close it.
 guard_input!(w) =
   for set in setters
     inner = Ref{Any}(nothing)
-    inner[] = set(w.glfw[1], (args...) -> try
-      inner[](args...)
-    catch e
-      window_error("The window couldn't handle that input", e, catch_backtrace())
+    inner[] = set(w.glfw[1], (args...) -> begin
+      n_before = length(Kip.modules)
+      try
+        inner[](args...)
+      catch e
+        bt = catch_backtrace()
+        length(Kip.modules) > n_before && recover_dynamic_load!(e, bt)
+        window_error("The window couldn't handle that input", e, bt)
+      end
     end)
     inner[] === nothing && set(w.glfw[1], nothing)
   end
@@ -443,10 +765,13 @@ MiniFB.redraw(w::MiniFB.Window) = begin
   end
   saved[] && reload!()
   restart[] && return
+  n_before = length(Kip.modules)
   try
     invoke(MiniFB.redraw, Tuple{MiniFB.AbstractWindow}, w)
   catch e
-    window_error("The window couldn't draw, so it shows its last picture until you save a fix", e, catch_backtrace())
+    bt = catch_backtrace()
+    length(Kip.modules) > n_before && recover_dynamic_load!(e, bt)
+    window_error("The window couldn't draw, so it shows its last picture until you save a fix", e, bt)
   end
   # After the frame, since drawing it can load files, and the window may not draw again for a while
   track_new!()
@@ -482,9 +807,7 @@ end
 # Checking a file's time is quick, so the watcher can look 4 times a second
 Threads.@spawn :default while true
   nap(25)
-  lock(watching) do
-    any(s -> mtime(s.path) != s.mtime, values(sources))
-  end || continue
+  changed_on_disk() || continue
   # Editors can write a file in more than one step. Give them time to finish.
   nap(5)
   saved[] = true
