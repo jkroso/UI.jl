@@ -84,12 +84,15 @@ squares(f, a, b, c, lo, n) = begin
   end
 end
 
-Solid(w::World) = begin
+Solid(w::World) = Solid(w.parts, w.fences)
+
+"What you can't go through in `parts` and `fences`, like a tile's detail"
+Solid(parts::Vector{Part}, fences::Vector{Shape}) = begin
   pieces = Piece[]
-  for p in w.parts
+  for p in parts
     isempty(p.at) ? push!(pieces, Piece(p.shape, nothing)) : foreach(a -> push!(pieces, Piece(p.shape, a)), p.at)
   end
-  foreach(s -> push!(pieces, Piece(s, nothing)), w.fences)
+  foreach(s -> push!(pieces, Piece(s, nothing)), fences)
   filter!(p -> triangles(p.shape) > 0, pieces)
   first = cumsum([0; [triangles(p.shape) for p in pieces]])[1:end-1]
   # The squares cover the triangles that aren't wide
@@ -231,4 +234,19 @@ out_of(s::Solid, centre, radius; level=false) = begin
   c
 end
 
-export Solid, floor_under, roof_over, out_of
+"Several solids that stop you as one does, like a world's and its tiles' in detail"
+struct Solids
+  list::Vector{Solid}
+end
+
+floor_under(s::Solids, p) = maximum(x -> floor_under(x, p), s.list, init=-Inf32)
+roof_over(s::Solids, p) = minimum(x -> roof_over(x, p), s.list, init=Inf32)
+out_of(s::Solids, centre, radius; level=false) = begin
+  c = Vec(Float32.(centre))
+  for _ in 1:2, x in s.list
+    c = out_of(x, c, radius; level)
+  end
+  c
+end
+
+export Solid, Solids, floor_under, roof_over, out_of

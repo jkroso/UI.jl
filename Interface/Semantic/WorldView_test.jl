@@ -269,6 +269,59 @@ let red = Shape(block((-3, -3, 0), (3, 3, 6))), at = Place[], asked = Float64[]
   @test v2.clock == v.clock && v2.playing
 end
 
+# Water mirrors what stands over it: a red tower north of a pool shows in the pool, and the pool elsewhere is dark
+let water = Part(Shape(square((-100f0, -100f0), (100f0, 0f0), 0.5f0)), Coat(colour=(0.02, 0.034, 0.028), water=true)),
+    red = Part(Shape(block((-10, 5, 0), (10, 25, 40))), Coat(colour=(0.9, 0.03, 0.03)))
+  v = WorldView(World([Part(field, Coat(colour=(0.3, 0.45, 0.2), rough=0.9)), water, red]), fill=true)
+  w = Window(Box(width(grow=GrowType.Grow), height(grow=GrowType.Grow), v), size=(480px, 320px))
+  frame(w)
+  v.eye, v.yaw, v.pitch = (0f0, -80f0, 10f0), 0.0, 12.0
+  frame(w)
+  save_png(joinpath(out, "water.png"), w)
+  p = pixels(joinpath(out, "water.png"))
+  k = size(p, 2) / 480
+  rgb(x) = (Int(x >> 16 & 0xff), Int(x >> 8 & 0xff), Int(x & 0xff))
+  colour(q) = (s = shows(v, q); rgb(p[round(Int, s[2] * k), round(Int, s[1] * k)]))
+  # the eye's ray to the tower's mirror image at (0, 5, -19) meets the water 52 m south of its edge
+  mirrored, plain = colour((0, -52.2, 0.5)), colour((16, -52.2, 0.5))
+  @test mirrored[1] > mirrored[2] + 10 && plain[1] < plain[3]
+end
+
+# Grass grows on a lawn whose coat has blades, near the eye only
+let grass = joinpath(out, "grass.png")
+  save_png(grass, Window(Box(width(grow=GrowType.Grow), height(grow=GrowType.Grow), background("seagreen")), size=(16px, 16px)))
+  seen(blades, z) = begin
+    lawn = Coat(pattern=read(grass), size=2f0, top=true, blades=blades)
+    v = WorldView(World([Part(field, lawn)]), fill=true)
+    w = Window(Box(width(grow=GrowType.Grow), height(grow=GrowType.Grow), v), size=(320px, 200px))
+    sorted!(w, v)
+    v.eye, v.yaw, v.pitch = (0f0, 0f0, Float32(z)), 0.0, 30.0
+    frame(w); frame(w)
+    file = joinpath(out, "blades-$blades-$z.png")
+    save_png(file, w)
+    pixels(file)
+  end
+  differ(a, b) = count(i -> sum(abs(Int(a[i] >> s & 0xff) - Int(b[i] >> s & 0xff)) for s in (0, 8, 16)) > 24, eachindex(a)) / length(a)
+  @test differ(seen(true, 1.6), seen(false, 1.6)) > 0.05
+  @test differ(seen(true, 60), seen(false, 60)) == 0
+end
+
+# A coat with sway leans each copy of its part in the wind, more as time goes on, and one without it stands still
+let seen(sway, clock) = begin
+    pole = Part(Shape(block((-0.5, -0.5, 0), (0.5, 0.5, 20))), Coat(colour=(0.9, 0.03, 0.03), sway=sway), [place((0, 0, 0)), place((6, 0, 0))], Vec[])
+    v = WorldView(World([Part(field, Coat(colour=(0.3, 0.45, 0.2), rough=0.9)), pole]), fill=true)
+    w = Window(Box(width(grow=GrowType.Grow), height(grow=GrowType.Grow), v), size=(240px, 240px))
+    frame(w)
+    v.eye, v.yaw, v.pitch, v.clock = (3f0, -40f0, 10f0), 0.0, 5.0, clock
+    frame(w)
+    file = joinpath(out, "sway-$sway-$clock.png")
+    save_png(file, w)
+    pixels(file)
+  end
+  @test seen(0.2, 0.0) != seen(0.2, 1.3)
+  @test seen(0, 0.0) == seen(0, 1.3)
+end
+
 # A world with no life never asks for another frame
 let v = WorldView(world, fill=true)
   frame(Window(Box(width(grow=GrowType.Grow), height(grow=GrowType.Grow), v), size=(200px, 100px)))

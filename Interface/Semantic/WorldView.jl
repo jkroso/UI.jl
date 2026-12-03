@@ -9,8 +9,8 @@
 @use "../abstract" SemanticUI describe focus theme handled sized carry! window_of onblur
 @use "../draw" draw cursor rect redraw_in! MouseScroll Pinch onpinch
 @use "./STLViewer" show! load! density smooth
-@use "./World" World Shape Part Coat Camera Place Vec place bounds triangles
-@use "./Solid" Solid floor_under roof_over out_of
+@use "./World" World Shape Part Coat Camera Place Vec Tile Detail place bounds triangles moved
+@use "./Solid" Solid Solids floor_under roof_over out_of
 @use "../fonts" skia_font
 @use "./WorldGL" Drawer render! readback depth free! dot3 cross3 unit3 look perspective
 
@@ -45,6 +45,12 @@
 # another thread sorts by where they are (see Solid.jl) each time the world
 # changes. Until that's done, you fly through everything, and as you walk you
 # stand still.
+#
+# A big world can come in tiles (see `Tile` in World.jl). Each tile near where
+# you are, or near the point you look at, has its detail made on another
+# thread, nearest first, and drawn once it's ready. Until then, and once you're
+# far away again, the tile's plain parts stand in for it. Only the tiles in
+# view are drawn.
 #
 # A world with parts that move, like boats on a canal (see `life` in World.jl),
 # plays as soon as it shows: its clock goes on while the view is on the screen.
@@ -119,6 +125,9 @@ end
   locked::Any = nothing           # while the mouse turns your head: where the hidden pointer is kept, and its window
   solid::Any = nothing            # the world that's sorted last, and what you can't go through in it
   sorting::Any = nothing          # the world that's being sorted, and the task that sorts it
+  made::Dict{Int,Task} = Dict{Int,Task}()   # for each tile with its detail, the task that makes it and what stops you in it
+  made_for::Any = nothing         # the world whose tiles those are
+  heights::Vector{NTuple{2,Float32}} = NTuple{2,Float32}[]   # how low and high each tile's parts go
   playing::Bool = true            # the parts of the world that move, move
   clock::Float64 = 0.0            # how many seconds the world has played
   ticked::Float64 = 0.0           # when the clock last went on, or 0 before the first frame
@@ -137,7 +146,7 @@ WorldView(world::World; kwargs...) = show!(WorldView(; kwargs...), world)
 show!(v::WorldView, world::World) = (v.world = world; v.box = bounds(world); v.path = ""; v)
 
 "True when the world of `v` has parts that move"
-has_life(v::WorldView) = v.world isa World && v.world.life !== nothing
+has_life(v::WorldView) = v.world isa World && (v.world.life !== nothing || !isempty(v.world.tiles))
 
 "Start the clock of the world of `v`, so its parts move, or stop it with `on` false"
 play!(v::WorldView, on::Bool=true) = (v.playing = on; redraw_in!(v, 0); v)
@@ -149,14 +158,17 @@ for the next frame. A frame that comes after a long wait moves the clock a
 tenth of a second, so nothing jumps.
 """
 moving!(v::WorldView, world::World) = begin
-  world.life === nothing && return ()
+  lives = [d.life for d in details(v) if d.life !== nothing]
+  world.life === nothing && isempty(lives) && return ()
   now = time()
   if v.playing
     v.ticked > 0 && (v.clock += clamp(now - v.ticked, 0.0, 0.1))
     redraw_in!(v, 1 / 60)
   end
   v.ticked = now
-  world.life(v.clock)
+  out = world.life === nothing ? Part[] : collect(Part, world.life(v.clock))
+  for l in lives; append!(out, l(v.clock)) end
+  out
 end
 
 "Read the file, if it hasn't been read or has changed since"
@@ -219,7 +231,106 @@ solid(v::WorldView) = begin
   if istaskdone(task) && !istaskfailed(task) && (v.solid === nothing || v.solid[1] !== world)
     v.solid = (world, fetch(task))
   end
-  v.solid === nothing ? nothing : v.solid[2]
+  v.solid === nothing && return nothing
+  isempty(v.made) && return v.solid[2]
+  Solids([v.solid[2]; [fetch(t)[2] for t in values(v.made) if ready(t)]])
+end
+
+# --- tiles ---------------------------------------------------------------------
+
+ready(t::Task) = istaskdone(t) && !istaskfailed(t)
+
+"""
+The point of the ground that you look at, or nothing when it's too far off to
+matter: looking down, where your gaze meets the ground, if that's within three
+times `reach`; looking level from low down, half of `reach` ahead.
+"""
+looked_at(v::WorldView, reach) = begin
+  g, ground = gaze(v), v.box[1][3]
+  up = v.eye[3] - ground
+  if g[3] < -0.03f0
+    t = up / -g[3]
+    t > 2.9f0 * reach ? nothing : v.eye .+ g .* t
+  else
+    up > 0.9f0 * reach ? nothing : v.eye .+ unit3((g[1], g[2], 0f0)) .* (0.5f0 * reach)
+  end
+end
+
+"How far the point `p` is from the box of tile `t`, seen from above"
+apart(t::Tile, p) = hypot(max(t.box[1] - p[1], 0f0, p[1] - t.box[3]), max(t.box[2] - p[2], 0f0, p[2] - t.box[4]))
+
+"""
+Make the detail of each tile that wants it, two at a time and nearest first,
+and let go of the detail of tiles that you've gone far from. A tile wants its
+detail while you look at a point within its reach, or you're within 0.6 of its
+reach, less as you go up. It lets it go only once you're half as far again.
+"""
+tiles!(v::WorldView, world::World) = begin
+  isempty(world.tiles) && return
+  if v.made_for !== world
+    empty!(v.made)
+    v.made_for = world
+    v.heights = map(world.tiles) do t
+      zs = Float32[p[3] for part in t.far if isempty(part.at) for p in part.shape.points]
+      for part in t.far, a in part.at, p in part.shape.points; push!(zs, moved(a, p)[3]) end
+      isempty(zs) ? (0f0, 0f0) : extrema(zs)
+    end
+  end
+  ground = v.box[1][3]
+  up = max(0f0, v.eye[3] - ground - 40f0)
+  wants = Tuple{Float32,Int}[]
+  for (k, t) in enumerate(world.tiles)
+    focus = looked_at(v, t.reach)
+    df = focus === nothing ? Inf32 : apart(t, focus)
+    dc = hypot(apart(t, v.eye), up)
+    if haskey(v.made, k)
+      df > 1.5f0 * t.reach && dc > 1.1f0 * t.reach && delete!(v.made, k)
+    elseif df < t.reach || dc < 0.58f0 * t.reach
+      push!(wants, (min(df, dc), k))
+    end
+  end
+  busy = count(t -> !istaskdone(t), values(v.made))
+  for (_, k) in sort!(wants)
+    busy >= 2 && break
+    t = world.tiles[k]
+    v.made[k] = errormonitor(Threads.@spawn begin
+      d = t.near()::Detail
+      (d, Solid(d.parts, d.fences))
+    end)
+    busy += 1
+  end
+  # Look again soon while detail is being made
+  busy > 0 && redraw_in!(v, 0.1)
+end
+
+"The detail of the tiles that have it ready"
+details(v::WorldView) = (fetch(t)[1] for t in values(v.made) if ready(t))
+
+"""
+The parts to draw: the world's own, and each tile's in view, in detail where
+it's ready. A tile is in view when its box, made 40 m bigger for the shadows it
+casts, is inside the view `seen`.
+"""
+shown(v::WorldView, world::World, seen) = begin
+  isempty(world.tiles) && return world.parts
+  out = copy(world.parts)
+  for (k, t) in enumerate(world.tiles)
+    task = get(v.made, k, nothing)
+    z0, z1 = v.heights[k]
+    in_view(seen, t.box, z0 - 1f0, z1 + 25f0) || continue
+    append!(out, task !== nothing && ready(task) ? fetch(task)[1].parts : t.far)
+  end
+  out
+end
+
+"Is any of the box from (x0, y0, z0) to (x1, y1, z1), and 40 m round it, in the view `seen`?"
+in_view(seen, (x0, y0, x1, y1), z0, z1) = begin
+  m = 40f0
+  cs = [seen * Float32[x, y, z, 1] for x in (x0 - m, x1 + m), y in (y0 - m, y1 + m), z in (z0, z1)]
+  for (i, sg) in ((1, 1), (1, -1), (2, 1), (2, -1), (3, 1))
+    all(c -> sg * c[i] > c[4], cs) && return false
+  end
+  true
 end
 
 const BALL = 0.4f0   # metres from your eyes to the nearest that a wall comes, as you fly
@@ -412,13 +523,16 @@ gpu_of(ctx) = begin
   nothing
 end
 
+"How high the surface under the eye is, or -Inf before the world's solid is sorted"
+under(v::WorldView) = (s = solid(v); s === nothing ? -Inf32 : floor_under(s, v.eye))
+
 "Draw the world in the window's own OpenGL context, and give Skia the picture as an image on the graphics card"
 on_card(v::WorldView, g, world, area, w, h, moving) = begin
   ctx = current_context()
   sweep!(g)
   d = drawer!(v, g)
   seen, focus, reach = camera(v, w, h)
-  render!(d, world, seen, v.eye, w, h; focus, reach, moving)
+  render!(d, world, seen, v.eye, w, h; focus, reach, moving, parts=shown(v, world, seen), clock=v.clock, under=under(v))
   # Skia must set all of its OpenGL state again, since the world was drawn with other state
   Skia.gr_direct_context_reset(g.context)
   v.last = (ctx, d, area, seen)
@@ -440,7 +554,7 @@ read_back(v::WorldView, world, area, w, h, moving) = begin
   pixels = within(own) do
     sweep!(:own)
     d = drawer!(v, :own)
-    render!(d, world, seen, v.eye, w, h; focus, reach, moving)
+    render!(d, world, seen, v.eye, w, h; focus, reach, moving, parts=shown(v, world, seen), clock=v.clock, under=under(v))
     v.last = (own, d, area, seen)
     readback(d)
   end
@@ -471,6 +585,7 @@ draw(ctx, size, ui::ConcreteRect, v::WorldView) = begin
   world = v.world
   world isa World || return
   solid(v)   # sorted from the first frame, so it's ready when you move
+  tiles!(v, world)
   # Each frame moves you while a key that moves you is down. A frame can draw a view without describing it again.
   step!(v)
   watch!(v)
