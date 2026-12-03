@@ -310,6 +310,13 @@ function shift_places!(l::Live, p::Page, root_el::Element, dx::Float64, dy::Floa
       end
     end
   end
+  if !isempty(p.list.fields)
+    for el in sub
+      fw = get(p.list.fields, el, nothing)
+      fw === nothing && continue
+      p.list.fields[el] = [(before=w.before, top=w.top + dy, tall=w.tall, edges=w.edges .+ dx, letters=w.letters, from=w.from, seen=w.seen) for w in fw]
+    end
+  end
   nothing
 end
 

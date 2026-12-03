@@ -275,10 +275,11 @@ mutable struct List
   link_mark::Int                              # and how many links
   pinned::Int                                 # how many `position: fixed` boxes are open
   composited::IdDict{Element,Tuple{Union{Move,Nothing},Union{Layer,Nothing},Box,Float64,Float64}}   # fast-path transform/opacity handles
+  fields::IdDict{Element,Vector{Words}}       # each form field's own words, for caret placement
 end
 List(items, links, words, wide, tall, background, pictures, before, line, behind, clips, orders, heading, mark, still, corners, matrix, met, base, places, floats, now, seen) =
   List(items, links, words, wide, tall, background, pictures, before, line, behind, clips, orders, heading, mark, still, corners, matrix, met, base, places, floats, now, seen, 0, 0, 0,
-       IdDict{Element,Tuple{Union{Move,Nothing},Union{Layer,Nothing},Box,Float64,Float64}}())
+       IdDict{Element,Tuple{Union{Move,Nothing},Union{Layer,Nothing},Box,Float64,Float64}}(), IdDict{Element,Vector{Words}}())
 
 const SAME = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
 "The move `a` after the move `b`"
@@ -861,7 +862,7 @@ emit!(l::List, b::Box, ox, oy; cuts=nothing) = begin
       end
       i0 = length(l.items); p0 = length(l.places); k0 = length(l.links); w0 = length(l.words)
       ord0 = length(l.orders[end].pieces); fl0 = length(l.floats[end])
-      c0 = length(COMP_LOG); sp0 = length(SP_LOG); sl0 = length(SL_LOG)
+      c0 = length(COMP_LOG); sp0 = length(SP_LOG); sl0 = length(SL_LOG); f0 = length(FIELD_LOG)
       had_svg0 = haskey(SVG_LOOK, l)
       bumped_sk = is_sk && PAINT_IN_SKIPPED[] == 0
       bumped_sk && (PAINT_IN_SKIPPED[] += 1)
@@ -882,7 +883,8 @@ emit!(l::List, b::Box, ox, oy; cuts=nothing) = begin
                           length(COMP_LOG) > c0 ? COMP_LOG[c0+1:end] : Pair{Element,Tuple{Union{Move,Nothing},Union{Layer,Nothing},Box,Float64,Float64}}[],
                           length(SP_LOG) > sp0 ? SP_LOG[sp0+1:end] : Pair{Element,Stick}[],
                           length(SL_LOG) > sl0 ? SL_LOG[sl0+1:end] : Pair{Tuple{Float64,Float64,Float64,Float64,String},Stick}[],
-                          svgl)
+                          svgl,
+                          length(FIELD_LOG) > f0 ? FIELD_LOG[f0+1:end] : Pair{Element,Vector{Words}}[])
       else
         delete!(pc, b)
       end
@@ -926,6 +928,7 @@ emit!(l::List, b::Box, ox, oy; cuts=nothing) = begin
   c0 = (whole && can_cache && isempty(open)) ? length(COMP_LOG) : 0
   sp0 = (whole && can_cache && isempty(open)) ? length(SP_LOG) : 0
   sl0 = (whole && can_cache && isempty(open)) ? length(SL_LOG) : 0
+  f0 = (whole && can_cache && isempty(open)) ? length(FIELD_LOG) : 0
   had_svg0 = (whole && can_cache && isempty(open)) ? haskey(SVG_LOOK, l) : true
   bumped_sk_w = is_sk_w && PAINT_IN_SKIPPED[] == 0
   bumped_sk_w && (PAINT_IN_SKIPPED[] += 1)
@@ -954,7 +957,8 @@ emit!(l::List, b::Box, ox, oy; cuts=nothing) = begin
                         length(COMP_LOG) > c0 ? COMP_LOG[c0+1:end] : Pair{Element,Tuple{Union{Move,Nothing},Union{Layer,Nothing},Box,Float64,Float64}}[],
                         length(SP_LOG) > sp0 ? SP_LOG[sp0+1:end] : Pair{Element,Stick}[],
                         length(SL_LOG) > sl0 ? SL_LOG[sl0+1:end] : Pair{Tuple{Float64,Float64,Float64,Float64,String},Stick}[],
-                        svgl)
+                        svgl,
+                        length(FIELD_LOG) > f0 ? FIELD_LOG[f0+1:end] : Pair{Element,Vector{Words}}[])
     else
       delete!(pc, b)
     end
@@ -999,6 +1003,7 @@ struct PaintMemo
   sp::Vector{Pair{Element,Stick}}
   sl::Vector{Pair{Tuple{Float64,Float64,Float64,Float64,String},Stick}}
   svg_look::Any
+  fields::Vector{Pair{Element,Vector{Words}}}
 end
 
 const PAINT_SKIPPED = Ref{Union{Base.IdSet{Box},Nothing}}(nothing)
@@ -1007,6 +1012,7 @@ const PAINT_IN_SKIPPED = Ref{Int}(0)
 const COMP_LOG = Pair{Element,Tuple{Union{Move,Nothing},Union{Layer,Nothing},Box,Float64,Float64}}[]
 const SP_LOG = Pair{Element,Stick}[]
 const SL_LOG = Pair{Tuple{Float64,Float64,Float64,Float64,String},Stick}[]
+const FIELD_LOG = Pair{Element,Vector{Words}}[]
 
 @inline function replay_paint_side_effects!(l::List, pm::PaintMemo)
   if !isempty(pm.comp)
@@ -1030,6 +1036,12 @@ const SL_LOG = Pair{Tuple{Float64,Float64,Float64,Float64,String},Stick}[]
     end
   end
   pm.svg_look === nothing || haskey(SVG_LOOK, l) || (SVG_LOOK[l] = pm.svg_look)
+  if !isempty(pm.fields)
+    for kv in pm.fields
+      l.fields[kv.first] = kv.second
+      push!(FIELD_LOG, kv)
+    end
+  end
   nothing
 end
 
@@ -1384,12 +1396,15 @@ draw!(l::List, b::Box, ox, oy) = begin
   cb_bot = is_root_cb ? max(y + h - b.border[3] - b.padding[3], l.tall) : y + h - b.border[3] - b.padding[3]
   anc_sc = (!is_root_cb && s.overflow == :hidden) || (!isempty(CB_STACK) && CB_STACK[end][3])
   push!(CB_STACK, (cb_top, cb_bot, anc_sc))
+  is_field = b.element !== nothing && (b.element.tag == "input" || b.element.tag == "textarea")
+  w_field = is_field ? length(l.words) : 0
   if b.cols === nothing
     inside!(l, b, x, y, cx, cy)
   else
     # Text in columns is laid out as one column: each column of the page is a piece of it, moved to its place
     cols = b.cols
     saved, links, words = l.items, length(l.links), length(l.words)
+    had_fields = isempty(l.fields) ? nothing : Base.IdSet{Element}(keys(l.fields))
     l.items = Item[]
     inside!(l, b, x, y, cx, cy)
     made = l.items
@@ -1410,16 +1425,31 @@ draw!(l::List, b::Box, ox, oy) = begin
       mx, my = by(column(k.top))
       l.links[j] = (left=k.left + mx, top=k.top + my, wide=k.wide, tall=k.tall, url=k.url, fixed=k.fixed)
     end
-    for j in words+1:length(l.words)
-      k = l.words[j]
+    shift_col_word(k) = begin
       col = column(k.top)
       mx, my = by(col)
       # A column is cut to its own part of the page, inside what cuts the box of the columns
       o = isempty(l.seen) ? OPEN : l.seen[end]
       x0, y0, cw, ch = around(l, cx + mx - cols.gap / 2, cy, cols.wide + cols.gap, cols.ends[col] - cols.starts[col] + 0.01)
-      l.words[j] = (before=k.before, top=k.top + my, tall=k.tall, edges=k.edges .+ mx, letters=k.letters, from=k.from,
-                    seen=(max(o[1], x0), max(o[2], y0), min(o[3], x0 + cw), min(o[4], y0 + ch)))
+      (before=k.before, top=k.top + my, tall=k.tall, edges=k.edges .+ mx, letters=k.letters, from=k.from,
+       seen=(max(o[1], x0), max(o[2], y0), min(o[3], x0 + cw), min(o[4], y0 + ch)))
     end
+    for j in words+1:length(l.words)
+      l.words[j] = shift_col_word(l.words[j])
+    end
+    if !isempty(l.fields)
+      for el in collect(keys(l.fields))
+        had_fields !== nothing && el in had_fields && continue
+        fw = map(shift_col_word, l.fields[el])
+        l.fields[el] = fw
+        PAINT_CACHE[] !== nothing && push!(FIELD_LOG, el => fw)
+      end
+    end
+  end
+  if is_field && length(l.words) > w_field
+    fw = l.words[w_field+1:end]
+    l.fields[b.element] = fw
+    PAINT_CACHE[] !== nothing && push!(FIELD_LOG, b.element => fw)
   end
   pop!(CB_STACK)
   # The arrows of a list of choices
@@ -1570,12 +1600,12 @@ list(root::Box, wide, tall; pictures=src -> nothing, base="", at=nothing, high=N
   PAINT_SKIPPED[] = layout_skipped
   PAINT_CACHE[] = paint_cache
   PAINT_IN_SKIPPED[] = 0
-  empty!(COMP_LOG); empty!(SP_LOG); empty!(SL_LOG)
+  empty!(COMP_LOG); empty!(SP_LOG); empty!(SL_LOG); empty!(FIELD_LOG)
   try
     piece!(l, root, 0.0, 0.0)
   finally
     empty!(CB_STACK)
-    empty!(COMP_LOG); empty!(SP_LOG); empty!(SL_LOG)
+    empty!(COMP_LOG); empty!(SP_LOG); empty!(SL_LOG); empty!(FIELD_LOG)
     PAINT_SKIPPED[] = prev_ps
     PAINT_CACHE[] = prev_pc
     PAINT_IN_SKIPPED[] = prev_isk

@@ -474,6 +474,11 @@ const COMING = 0xff2a78d6     # the line at the top while a page is on its way
 draw(ctx, size, ui::ConcreteRect, b::Browser) = begin
   p = b.view.page
   p === nothing && return
+  e = field(b)
+  if e !== nothing && focused(b)
+    l = live(b)
+    l !== nothing && Live.is_place_stale(l, e) && (p = b.view.page = Live.page!(l; need_places=true, place_target=e, tick=false))
+  end
   s = scrolled(b)
   left, top, wide, high = Float64(flt(ui.left)), Float64(flt(ui.top)), Float64(flt(ui.width)), Float64(flt(ui.height))
   with_clip(ctx, ui.left, ui.top, ui.width, ui.height) do
@@ -486,7 +491,6 @@ draw(ctx, size, ui::ConcreteRect, b::Browser) = begin
         s - tall <= y <= s + high && patch(ctx, left + x, top - s + y, across, tall, colour)
       end
     end
-    e = field(b)
     if e !== nothing && focused(b)
       stops = caret_stops(b, e)
       lo, hi = extrema((clamp(b.caret, 0, length(stops) - 1), clamp(b.anchor, 0, length(stops) - 1)))
@@ -745,34 +749,30 @@ top of its line and how tall its line is, in px of the page as it's drawn.
 The page's own layout of the text says where each letter is.
 """
 caret_stops(b::Browser, e::Element) = begin
+  l = live(b)
+  l !== nothing && Live.is_place_stale(l, e) && (b.view.page = Live.page!(l; need_places=true, place_target=e, tick=false))
   p = b.view.page
   idx = findfirst(q -> q.element === e, p.list.places)
   idx === nothing && return [(0.0, 0.0, 0.0)]
   q = p.list.places[idx]
-  s, vh = scrolled(b), Float64(flt(b.high))
-  dy = q.fixed ? s : Web.Paint.sticky_shift(p.list, q.element, s / p.zoom, vh / p.zoom) * p.zoom
-  left, top, wide, tall = q.left * p.zoom, q.top * p.zoom + dy, q.wide * p.zoom, q.tall * p.zoom
-  # The letters that the page drew in the field's box, in order
+  s, vh, z = scrolled(b), Float64(flt(b.high)), p.zoom
+  dy = q.fixed ? s : Web.Paint.sticky_shift(p.list, q.element, s / z, vh / z) * z
+  left, top, wide, tall = q.left * z, q.top * z + dy, q.wide * z, q.tall * z
+  # The letters that the page drew for this field itself, in order
   letters = NTuple{4,Float64}[]   # left, right, top, tall
-  for w in p.words
-    wtop = w.top + dy
-    top - 1 <= wtop + w.tall / 2 <= top + tall + 1 || continue
+  for w in get(p.list.fields, e, ())
+    wtop, wtall = w.top * z + dy, w.tall * z
     for i in eachindex(w.letters)
-      left - 1 <= (w.edges[i] + w.edges[i+1]) / 2 <= left + wide + 1 && push!(letters, (w.edges[i], w.edges[i+1], wtop, w.tall))
+      push!(letters, (w.edges[i] * z, w.edges[i+1] * z, wtop, wtall))
     end
   end
   value = Forms.value(e)
   k = box_of(b, e)
-  z = p.zoom
   # Where the text starts: inside the field's border and padding
   home = k === nothing ? (left + 4z, top + 3z, max(tall - 6z, 8z)) :
-         (left + (k.border[4] + k.padding[4]) * z, top + (k.border[1] + k.padding[1]) * z, max(8.0, min(tall, 1.25 * k.style.size) * z))
-  if isempty(value)
-    # What shows in an empty field is its hint, and the caret is where the hint starts
-    isempty(letters) || (home = (home[1], letters[1][3], letters[1][4]))
-    return [home]
-  end
+         (left + (k.border[4] + k.padding[4]) * z, top + (k.border[1] + k.padding[1]) * z, max(8.0, min(tall, 1.25 * k.style.size * z)))
   isempty(letters) || (home = (letters[1][1], letters[1][3], letters[1][4]))
+  isempty(value) && return [home]
   stops = [home]
   j = 0
   for c in value

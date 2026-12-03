@@ -831,3 +831,61 @@ end
   @test res !== nothing && res.text == "{\"ok\":1}"
   @test any(hs -> "Origin: https://app.example.com" in hs, seen_hdrs)
 end
+
+@testset "caret lines up with a field's own text over background content and transforms" begin
+  html = """<!DOCTYPE html><body style="margin:0;font:16px/24px sans-serif">
+    <div style="margin-top:150px;margin-left:280px;font-size:20px;line-height:28px">Expanding button group subtitle text here<br>Second line of background text behind the modal</div>
+    <div id=modal style="position:fixed;top:145px;left:50%;transform:translateX(-50%);width:620px;background:#1a1a1a">
+      <div id=panel style="padding:16px 20px;transform:translateY(20px)">
+        <input id=q value="some sear" placeholder="Search" style="width:460px;height:18px;font:13px/18px sans-serif;padding:0;border:0">
+      </div>
+    </div>
+    <div style="height:2000px"></div>
+    <script>
+      window.movePanel = t => { document.getElementById('panel').style.transform = t }
+    </script>
+  </body>"""
+  b = Browser(html=html, wide=1000px, high=800px)
+  w = Window(b, size=(1000px, 800px))
+  frame(w); frame(w)
+  l = b.view.live
+  q = byid(l.doc, "q")
+  # Caret stops match the input's own word ("some sear"), not the larger background heading behind the fixed modal
+  input_word() = only(filter(wd -> String(wd.letters) == "some sear", b.view.page.words))
+  iw = input_word()
+  stops = Browsers.caret_stops(b, q)
+  @test length(stops) == 10
+  @test isapprox(stops[1][1], iw.edges[1]; atol=0.5) && isapprox(stops[end][1], iw.edges[end]; atol=0.5)
+  @test isapprox(stops[1][2], iw.top; atol=0.5) && isapprox(stops[1][3], iw.tall; atol=0.5)
+  # Scrolling the page underneath keeps the fixed input's caret lined up with its own text
+  scroll!(b, 600)
+  frame(w)
+  stops_s = Browsers.caret_stops(b, q)
+  @test isapprox(stops_s[1][1], iw.edges[1]; atol=0.5) && isapprox(stops_s[end][1], iw.edges[end]; atol=0.5)
+  @test isapprox(stops_s[1][2], iw.top + 600; atol=0.5) && isapprox(stops_s[1][3], iw.tall; atol=0.5)
+  # Pure-translate composited transform shifts the field's caret along with it
+  scroll!(b, 0)
+  frame(w)
+  y0 = stops[1][2]
+  Live.evaluate(l, "movePanel('translateY(0px)')")
+  Browsers.wake!(b); frame(w)
+  stops_t = Browsers.caret_stops(b, q)
+  @test isapprox(stops_t[1][1], iw.edges[1]; atol=0.5) && isapprox(stops_t[end][1], iw.edges[end]; atol=0.5)
+  @test isapprox(stops_t[1][2], y0 - 20; atol=0.5)
+  # Non-translate composited transform (scale + translate) refreshes field geometry so the caret stays aligned
+  Live.evaluate(l, "movePanel('scale(0.95) translateY(10px)')")
+  Browsers.wake!(b); frame(w)
+  stops_sc = Browsers.caret_stops(b, q)
+  iw_sc = input_word()
+  @test isapprox(stops_sc[1][1], iw_sc.edges[1]; atol=0.5) && isapprox(stops_sc[end][1], iw_sc.edges[end]; atol=0.5)
+  @test isapprox(stops_sc[1][2], iw_sc.top; atol=0.5) && isapprox(stops_sc[1][3], iw_sc.tall; atol=0.5)
+  # Empty input with placeholder uses the placeholder's vertical position, not background text
+  Live.evaluate(l, "movePanel('none')")
+  Browsers.set!(b, q, "")
+  frame(w)
+  stops_e = Browsers.caret_stops(b, q)
+  ph = only(filter(wd -> String(wd.letters) == "Search", b.view.page.words))
+  @test length(stops_e) == 1 && isapprox(stops_e[1][1], ph.edges[1]; atol=0.5)
+  @test isapprox(stops_e[1][2], ph.top; atol=0.5) && isapprox(stops_e[1][3], ph.tall; atol=0.5)
+  close(w)
+end
