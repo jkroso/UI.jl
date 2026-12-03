@@ -457,6 +457,17 @@ let card = Bubble(content=Box(width(60px), height(40px)), target=(40px, 0px, 20p
   @test findfirst(last, row) < findfirst(x -> white(x, 18), 40:50)
 end
 
+# A bubble's arrow meets its box with no gap, wherever in a pixel the box's edge is. The page
+# showed through the pixel where they met when that edge was part of the way across it.
+let alpha(pixels, x, y) = reinterpret(UInt32, pixels[y, x]) >> 24
+  for at in (20px, 20.25px, 20.5px, 20.75px), line in (nothing, colorant"black")
+    tip = Bubble(content=Box(width(40px), height(40px)), target=(0px, 35px, 10px, 10px), placement=:right,
+                 fill=colorant"white", line=line, shade=Shadow())
+    pixels = paint(Box(width(80px), height(80px), padding(at, 20px), tip), (80px, 80px))
+    @test all(x -> alpha(pixels, x, 40) == 0xff, 19:24)   # from inside the arrow to inside the box
+  end
+end
+
 # A `Menu` of `Item`s tells `onselect` which item was clicked
 const chosen = Int[]
 onselect(::Menu, i::Int) = push!(chosen, i)

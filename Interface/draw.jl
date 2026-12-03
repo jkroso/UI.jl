@@ -831,20 +831,26 @@ end
 
 draw(ctx, size, ui::ConcreteRect, b::Bubble) = b.line === nothing ? draw_arrow(ctx, ui, b) : draw_card(ctx, ui, b)
 
-"A tooltip's arrow: a triangle of its colour, out from the edge of its box"
+"""
+A tooltip's arrow: a triangle of its colour, out from the edge of its box. Its base goes
+1px into the box. When the box's edge is between two pixels, the box covers half of the
+pixel there and the arrow the other half, and the page showed through the pair of them.
+"""
 draw_arrow(ctx, ui, b::Bubble) = begin
   (;left, top, width, height) = ui
-  a = b.arrow
+  a, d = b.arrow, 1px
   cx, cy = arrow_point(b, ui)
   path(ctx, close=true, background=b.fill) do p
     if b.placement == :bottom
-      move_to(p, (cx - a, top)); line_to(p, (cx, top - a)); line_to(p, (cx + a, top))
+      move_to(p, (cx - a, top + d)); line_to(p, (cx - a, top)); line_to(p, (cx, top - a)); line_to(p, (cx + a, top)); line_to(p, (cx + a, top + d))
     elseif b.placement == :top
-      move_to(p, (cx - a, top + height)); line_to(p, (cx, top + height + a)); line_to(p, (cx + a, top + height))
+      bottom = top + height
+      move_to(p, (cx - a, bottom - d)); line_to(p, (cx - a, bottom)); line_to(p, (cx, bottom + a)); line_to(p, (cx + a, bottom)); line_to(p, (cx + a, bottom - d))
     elseif b.placement == :right
-      move_to(p, (left, cy - a)); line_to(p, (left - a, cy)); line_to(p, (left, cy + a))
+      move_to(p, (left + d, cy - a)); line_to(p, (left, cy - a)); line_to(p, (left - a, cy)); line_to(p, (left, cy + a)); line_to(p, (left + d, cy + a))
     else
-      move_to(p, (left + width, cy - a)); line_to(p, (left + width + a, cy)); line_to(p, (left + width, cy + a))
+      right = left + width
+      move_to(p, (right - d, cy - a)); line_to(p, (right, cy - a)); line_to(p, (right + a, cy)); line_to(p, (right, cy + a)); line_to(p, (right - d, cy + a))
     end
   end
 end
@@ -880,15 +886,21 @@ card_outline(b::Bubble, ui, inset) = begin
   p
 end
 
-"A card's arrow, and one line round the card and its arrow together"
+"""
+A card's arrow, and one line round the card and its arrow together. The box's background
+has filled the box already, so only the arrow is filled in, and the 1px of the box at its
+base, as a tooltip's arrow is (see `draw_arrow`). It's clear of the rest of what's in the box.
+"""
 draw_card(ctx, ui, b::Bubble) = begin
-  # The box's background has filled the box already, so the arrow is filled in only outside it, clear of what's in the box
+  (;left, top, width, height) = ui
+  cx, cy = arrow_point(b, ui)
+  half, out = b.arrow + ARROW_BEND + 1px, b.arrow + 1px   # half how wide the arrow's base is with its bends, and how far it sticks out
+  strip = b.placement == :bottom ? (cx - half, top - out, 2half, out + 1px) :
+          b.placement == :top ? (cx - half, top + height - 1px, 2half, out + 1px) :
+          b.placement == :right ? (left - out, cy - half, out + 1px, 2half) :
+                                  (left + width - 1px, cy - half, out + 1px, 2half)
   shape = card_outline(b, ui, 0px)
-  Skia.sk_canvas_save(ctx)
-  inside = Ref(Skia.sk_rect_t(flt(ui.left), flt(ui.top), flt(ui.left + ui.width), flt(ui.top + ui.height)))
-  Skia.sk_canvas_clip_rect_with_operation(ctx, inside, Skia.SK_CLIP_OP_DIFFERENCE, false)
-  fill_path(ctx, shape, b.fill)
-  Skia.sk_canvas_restore(ctx)
+  with_clip(() -> fill_path(ctx, shape, b.fill), ctx, strip...)
   Skia.sk_path_delete(shape)
   # The line runs along the middle of the edge's outer pixel, as a border's does
   edge = card_outline(b, ui, 0.5px)
