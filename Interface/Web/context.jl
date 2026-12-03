@@ -570,18 +570,11 @@ function createImageBitmap(from, x, y, w, h) {
 
 // --- pictures that a script waits for -----------------------------------------------------
 
-// An <img> says when its picture is read, a moment after its `src` is set, and how big the picture itself is
-const said = Object.getOwnPropertyDescriptor(HTMLImageElement.prototype, 'src')
-if (said && said.set) {
-  Object.defineProperty(HTMLImageElement.prototype, 'src', {...said, set(v) {
-    said.set.call(this, v)
-    setTimeout(() => { flushDOM(); this.dispatchEvent(new Event(native.size(this[ID]) == null ? 'error' : 'load')) }, 0)
-  }})
-}
+// An <img> reports its decoded dimensions once loaded (load/error events are dispatched asynchronously by window.js loadImage)
 Object.defineProperties(HTMLImageElement.prototype, {
   naturalWidth: {configurable: true, get() { flushDOM(); return (native.size(this[ID]) || [0, 0])[0] }},
   naturalHeight: {configurable: true, get() { flushDOM(); return (native.size(this[ID]) || [0, 0])[1] }},
-  complete: {configurable: true, get() { flushDOM(); return !this.getAttribute('src') || native.size(this[ID]) != null }},
+  complete: {configurable: true, get() { if (this._imgComplete === false) return false; flushDOM(); return !this.getAttribute('src') || native.size(this[ID]) != null }},
 })
 // A <video> that a script starts, stops and moves. It shows its pictures and makes no sound.
 const flag = name => ({configurable: true, enumerable: true, get() { return this.hasAttribute(name) }, set(v) { v ? this.setAttribute(name, '') : this.removeAttribute(name) }})

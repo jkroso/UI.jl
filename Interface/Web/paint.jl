@@ -26,7 +26,7 @@
 @use "./dom" Element attr
 @use "./url" resolve
 @use "./style" Style Len Turn Shade Effect px isauto ispercent border colour alpha argb terms len flat PLAIN CURRENT NO_Z
-@use "./text" Font font drawn normal
+@use "./text" Font font drawn ascii_glyphs normal
 @use "./box" Box Piece Span Line floats placed flexes grids
 @use "./svg" => Svg
 @use "./canvas" Board found image!
@@ -169,6 +169,15 @@ struct Drawing <: Item
   look::Any
 end
 
+"A live `<iframe>` child document painted clipped inside its content rectangle"
+struct Subframe <: Item
+  x::Float64; y::Float64; w::Float64; h::Float64
+  list::Any
+end
+
+# Side table mapping live `<iframe>` elements to their latest painted child `List`
+const FRAME_LISTS = WeakKeyDict{Element,Any}()
+
 "From here to the `Unclip` that matches, nothing is drawn outside the rectangle, or outside the SVG path `path`, which is from the rectangle's corner"
 struct Clip <: Item
   x::Float64; y::Float64; w::Float64; h::Float64
@@ -203,6 +212,28 @@ struct Unmove <: Item end
 "From here to the `Unpin` that matches, what's drawn stays in the window when the page scrolls"
 struct Pin <: Item end
 struct Unpin <: Item end
+
+"From here to the `Unstick` that matches, what's drawn sticks vertically within its containing block as the page scrolls"
+struct Stick <: Item
+  y::Float64
+  h::Float64
+  top::Float64
+  bottom::Float64
+  cb_top::Float64
+  cb_bot::Float64
+end
+struct Unstick <: Item end
+
+@inline function sticky_dy(st::Stick, scroll::Float64, vh::Float64)
+  if !isnan(st.top)
+    max_dy = max(0.0, st.cb_bot - (st.y + st.h))
+    return clamp(scroll + st.top - st.y, 0.0, max_dy)
+  elseif !isnan(st.bottom) && isfinite(vh)
+    min_dy = min(0.0, st.cb_top - st.y)
+    return clamp((scroll + vh - st.bottom) - (st.y + st.h), min_dy, 0.0)
+  end
+  0.0
+end
 
 const Link = @NamedTuple{left::Float64, top::Float64, wide::Float64, tall::Float64, url::String, fixed::Bool}
 # Where the border of an element's box is on the page. An element in lines of text has one of these for each line that it's in.
@@ -319,13 +350,25 @@ point(v) = begin
   (something(share(ws[1], true), 0.5), something(share(ws[2], false), 0.5))
 end
 
+const GRADIENT_PARSE_CACHE = Dict{String,Union{Blend,Nothing}}()
+
 """
 The gradient that `v` writes with `linear-gradient(...)`, `radial-gradient(...)`
 or `conic-gradient(...)`, or one of these that starts again
 (`repeating-...`), or nothing
 """
 gradient(v) = begin
-  m = match(r"^(-webkit-|-moz-|-o-)?(repeating-)?(linear|radial|conic)-gradient\((.*)\)$"is, strip(v))
+  key = String(strip(v))
+  hit = get(GRADIENT_PARSE_CACHE, key, missing)
+  hit !== missing && return hit
+  res = _parse_gradient(key)
+  length(GRADIENT_PARSE_CACHE) >= 512 && empty!(GRADIENT_PARSE_CACHE)
+  GRADIENT_PARSE_CACHE[key] = res
+  res
+end
+
+_parse_gradient(v::String) = begin
+  m = match(r"^(-webkit-|-moz-|-o-)?(repeating-)?(linear|radial|conic)-gradient\((.*)\)$"is, v)
   m === nothing && return nothing
   old = m[1] !== nothing
   kind = Symbol(lowercase(m[3]))
@@ -391,8 +434,10 @@ first_word(s) = (ws = terms(s); isempty(ws) ? "" : lowercase(ws[1]))
 
 "The picture that a background or a mask names, as it's written: the file of an `image-set(...)` that's for a screen like a Mac's"
 chosen(v) = begin
-  m = match(r"^(?:-webkit-)?image-set\((.*)\)$"is, strip(v))
-  m === nothing && return String(strip(v))
+  sv = strip(v)
+  (startswith(sv, "linear-gradient(") || startswith(sv, "radial-gradient(") || startswith(sv, "conic-gradient(") || startswith(sv, "url(")) && return String(sv)
+  m = match(r"^(?:-webkit-)?image-set\((.*)\)$"is, sv)
+  m === nothing && return String(sv)
   best, most = "", -1.0
   for part in split_top(m[1])
     ws = terms(strip(part))
@@ -427,24 +472,34 @@ Add what's behind and round a box with the style `s`: its shadow, its
 background and its border. `widths` is how thick each side of its border is,
 and `padding` how much room is in it.
 """
-decorate!(l::List, s::Style, x, y, w, h, widths=ntuple(i -> border(s, i), 4), padding=(0.0, 0.0, 0.0, 0.0); background=true) = begin
+decorate!(l::List, s::Style, x, y, w, h, widths=(border(s, 1), border(s, 2), border(s, 3), border(s, 4)), padding=(0.0, 0.0, 0.0, 0.0); background=true) = begin
   (s.visible && w > 0 && h > 0) || return
   # A side with no line is no border
-  widths = ntuple(i -> s.borderstyle[i] in (:none, :hidden) ? 0.0 : widths[i], 4)
+  bs = s.borderstyle
+  w1 = (bs[1] == :none || bs[1] == :hidden) ? 0.0 : widths[1]
+  w2 = (bs[2] == :none || bs[2] == :hidden) ? 0.0 : widths[2]
+  w3 = (bs[3] == :none || bs[3] == :hidden) ? 0.0 : widths[3]
+  w4 = (bs[4] == :none || bs[4] == :hidden) ? 0.0 : widths[4]
+  has_border = w1 > 0.0 || w2 > 0.0 || w3 > 0.0 || w4 > 0.0
+  has_bg = background && (alpha(s.background) > 0 || !isempty(s.image))
+  has_outline = s.outlinestyle != :none && s.outline.px > 0 && alpha(s.outlinecolor) > 0
+  (has_border || has_bg || !isempty(s.shadow) || has_outline) || return
+  bw = (w1, w2, w3, w4)
   radii = corners(s, w, h)
   isempty(s.shadow) || shadows!(l, s.shadow, x, y, w, h, radii, s.color)
-  background && backgrounds!(l, s, x, y, w, h, radii, widths, padding)
-  isempty(s.shadow) || shadows!(l, s.shadow, x + widths[4], y + widths[1], w - widths[2] - widths[4], h - widths[1] - widths[3], inner(radii, widths), s.color; inset=true)
-  if any(>(0), widths)
+  has_bg && backgrounds!(l, s, x, y, w, h, radii, bw, padding)
+  isempty(s.shadow) || shadows!(l, s.shadow, x + w4, y + w1, w - w2 - w4, h - w1 - w3, inner(radii, bw), s.color; inset=true)
+  if has_border
     g = occursin("gradient(", s.borderimage) ? gradient(first(terms(s.borderimage))) : nothing
     if g !== nothing
-      push!(l.items, Ring(x, y, w, h, radii, widths, g, s.size))
+      push!(l.items, Ring(x, y, w, h, radii, bw, g, s.size))
     else
       colors = map(c -> c isa UInt32 ? c : s.color, s.bordercolor)
-      any(i -> widths[i] > 0 && alpha(colors[i]) > 0, 1:4) && push!(l.items, Edge(x, y, w, h, radii, widths, colors, s.borderstyle))
+      ((w1 > 0 && alpha(colors[1]) > 0) || (w2 > 0 && alpha(colors[2]) > 0) || (w3 > 0 && alpha(colors[3]) > 0) || (w4 > 0 && alpha(colors[4]) > 0)) &&
+        push!(l.items, Edge(x, y, w, h, radii, bw, colors, bs))
     end
   end
-  if s.outlinestyle != :none && s.outline.px > 0 && alpha(s.outlinecolor) > 0
+  if has_outline
     d = s.outline.px + s.outlineoffset.px
     ow = s.outline.px
     push!(l.items, Edge(x - d, y - d, w + 2d, h + 2d, outer(radii, d), (ow, ow, ow, ow), ntuple(_ -> s.outlinecolor, 4), ntuple(_ -> s.outlinestyle, 4)))
@@ -514,11 +569,18 @@ end
 glyphs!(l::List, f::Font, chars, widths, x, y, color; blur=0.0, stroke=0.0) = begin
   run = nothing
   at = 0.0
-  for (c, w) in zip(chars, widths)
-    use, id, _ = drawn(f, c)
+  tbl = ascii_glyphs(f)
+  n = length(chars)
+  @inbounds for i in 1:n
+    c = chars[i]
+    w = widths[i]
+    u = UInt32(c)
+    use, id, _ = u < 0x80 ? tbl[u + 1] : drawn(f, c)
     if id != 0
       if run === nothing || run.font !== use
-        run = Glyphs(x + at, y, 0.0, use, UInt16[], Float32[], color, blur, stroke, C_NULL)
+        ids = UInt16[]; sizehint!(ids, n - i + 1)
+        xs = Float32[]; sizehint!(xs, n - i + 1)
+        run = Glyphs(x + at, y, 0.0, use, ids, xs, color, blur, stroke, C_NULL)
         finalizer(release, run)
         push!(l.items, run)
       end
@@ -583,24 +645,60 @@ end
 
 "Note where the text of the piece `q` is, so that it can be selected"
 words!(l::List, line, q::Piece, x, top, tall) = begin
-  edges = Float64[x]
-  for w in q.widths
-    push!(edges, edges[end] + w)
-  end
-  if l.matrix != SAME
-    # Text that's moved or made bigger is where it's drawn. Text that's turned is in the rectangle round it.
-    x0, y0, w0, h0 = around(l, edges[1], top, edges[end] - edges[1], tall)
-    wide = max(edges[end] - edges[1], 1e-9)
-    edges = [x0 + (e - edges[1]) / wide * w0 for e in edges]
-    top, tall = y0, h0
-  end
+  ws = q.widths
+  nw = length(ws)
   seen = isempty(l.seen) ? OPEN : l.seen[end]
   last = isempty(l.words) ? nothing : l.words[end]
+  if l.matrix == SAME
+    if last !== nothing && l.line === line && isempty(l.before) && abs(last.edges[end] - x) < 0.5 && last.seen == seen
+      # Zero-temp-allocation fast path: extend `last.edges` directly
+      le = last.edges
+      cur = Float64(x)
+      @inbounds for i in 1:nw
+        cur += ws[i]
+        push!(le, cur)
+      end
+      append!(last.letters, q.chars)
+      ntop = min(last.top, top)
+      l.words[end] = (before=last.before, top=ntop, tall=max(last.top + last.tall, top + tall) - ntop,
+                      edges=le, letters=last.letters, from=last.from, seen=seen)
+    else
+      edges = Vector{Float64}(undef, nw + 1)
+      cur = Float64(x)
+      @inbounds edges[1] = cur
+      @inbounds for i in 1:nw
+        cur += ws[i]
+        edges[i + 1] = cur
+      end
+      from = last === nothing ? 0 : last.from + length(last.letters)
+      before = last === nothing ? "" : l.before
+      push!(l.words, (before=before, top=top, tall=tall, edges=edges, letters=copy(q.chars), from=from, seen=seen))
+    end
+    l.line = line
+    l.before = ""
+    return
+  end
+  edges = Vector{Float64}(undef, nw + 1)
+  cur = Float64(x)
+  @inbounds edges[1] = cur
+  @inbounds for i in 1:nw
+    cur += ws[i]
+    edges[i + 1] = cur
+  end
+  # Text that's moved or made bigger is where it's drawn. Text that's turned is in the rectangle round it.
+  x0, y0, w0, h0 = around(l, edges[1], top, edges[end] - edges[1], tall)
+  wide = max(edges[end] - edges[1], 1e-9)
+  e1 = edges[1]
+  invw = w0 / wide
+  @inbounds for i in 1:nw+1
+    edges[i] = x0 + (edges[i] - e1) * invw
+  end
+  top, tall = y0, h0
   if last !== nothing && l.line === line && isempty(l.before) && abs(last.edges[end] - edges[1]) < 0.5 && last.seen == seen
-    # It goes on from the words before it
     append!(last.edges, @view edges[2:end])
     append!(last.letters, q.chars)
-    l.words[end] = (before=last.before, top=min(last.top, top), tall=max(last.top + last.tall, top + tall) - min(last.top, top),
+    ntop = min(last.top, top)
+    l.words[end] = (before=last.before, top=ntop, tall=max(last.top + last.tall, top + tall) - ntop,
                     edges=last.edges, letters=last.letters, from=last.from, seen=seen)
   else
     from = last === nothing ? 0 : last.from + length(last.letters)
@@ -706,7 +804,9 @@ apart(b::Box) = begin
   b.kind in (:text, :break) && return false
   (s.position != :static && s.zindex != NO_Z) || s.position in (:fixed, :sticky) || (b.item && s.zindex != NO_Z) || s.opacity < 1 ||
     !isempty(s.transform) || !isempty(s.translate) || !isempty(s.rotate) || !isempty(s.scale) || !isempty(s.filter) || s.blend != :normal || s.isolate ||
-    !isempty(s.clippath) || !isempty(s.mask) || (b.element !== nothing && b.element.parent === nothing)
+    !isempty(s.clippath) || !isempty(s.mask) ||
+    (b.element !== nothing && (b.element.parent === nothing ||
+      (!isempty(b.element.attrs) && (st = attr(b.element, "style"); !isempty(st) && (occursin("transform", st) || occursin("opacity", st) || occursin("filter", st))))))
 end
 
 "The rectangle that the items are in, or nothing when one of them is moved"
@@ -718,7 +818,7 @@ bounds(items) = begin
     i isa Move && return nothing
     i isa Glyphs ? grow(i.x - i.font.size, i.y - 2i.font.size, i.w + 2i.font.size, 3i.font.size) :
     i isa Shadow ? (i.inset || (far = abs(i.dx) + abs(i.dy) + i.spread + 3i.blur; grow(i.x - far, i.y - far, i.w + 2far, i.h + 2far))) :
-    i isa Union{Fill,Edge,Picture,Backing,Ring,Stroke,Widget,Drawing} ? grow(i.x, i.y, i.w, i.h) : nothing
+    i isa Union{Fill,Edge,Picture,Sketch,Moving,Backing,Ring,Stroke,Widget,Drawing,Subframe} ? grow(i.x, i.y, i.w, i.h) : nothing
   end
   isfinite(x0) ? (x0, y0, x1 - x0, y1 - y0) : (0.0, 0.0, 0.0, 0.0)
 end
@@ -731,18 +831,104 @@ it's in is kept apart, and drawn when its turn comes.
 emit!(l::List, b::Box, ox, oy; cuts=nothing) = begin
   s = b.style
   whole = apart(b)
-  (whole || (b.kind != :text && (s.position != :static || s.float != :none))) || return draw!(l, b, ox, oy)
+  pc = PAINT_CACHE[]
+  can_cache = pc !== nothing && cuts === nothing && b.element !== nothing && b.kind == :block && !b.atomic && l.behind !== b && !haskey(l.still, b)
+  if !(whole || (b.kind != :text && (s.position != :static || s.float != :none)))
+    if can_cache
+      ps = PAINT_SKIPPED[]
+      is_sk = PAINT_IN_SKIPPED[] > 0 || (ps !== nothing && b in ps)
+      cb_top = isempty(CB_STACK) ? NaN : CB_STACK[end][1]
+      cb_bot = isempty(CB_STACK) ? NaN : CB_STACK[end][2]
+      vh = VIEW_HIGH[]
+      if is_sk
+        pm = get(pc, b, nothing)
+        if pm isa PaintMemo && !pm.whole && pm.ox == ox && pm.oy == oy && pm.w == b.width && pm.h == b.height &&
+           pm.matrix == l.matrix && pm.pinned == l.pinned && pm.no_clips == isempty(l.clips) && (pm.no_clips || pm.seen == l.seen) &&
+           isequal(pm.cb_top, cb_top) && isequal(pm.cb_bot, cb_bot) && isequal(pm.vh, vh)
+          append!(l.items, pm.items)
+          append!(l.places, pm.places)
+          append!(l.links, pm.links)
+          append!(l.words, pm.words)
+          if !isempty(pm.pieces)
+            ord = l.orders[end].pieces
+            for pc_it in pm.pieces
+              push!(ord, (pc_it[1], pc_it[2], (l.met += 1), pc_it[4], pc_it[5], pc_it[6]))
+            end
+          end
+          replay_paint_side_effects!(l, pm)
+          return nothing
+        end
+      end
+      i0 = length(l.items); p0 = length(l.places); k0 = length(l.links); w0 = length(l.words)
+      ord0 = length(l.orders[end].pieces); fl0 = length(l.floats[end])
+      c0 = length(COMP_LOG); sp0 = length(SP_LOG); sl0 = length(SL_LOG)
+      had_svg0 = haskey(SVG_LOOK, l)
+      bumped_sk = is_sk && PAINT_IN_SKIPPED[] == 0
+      bumped_sk && (PAINT_IN_SKIPPED[] += 1)
+      draw!(l, b, ox, oy)
+      bumped_sk && (PAINT_IN_SKIPPED[] -= 1)
+      if length(l.floats[end]) == fl0 && (length(l.items) - i0 >= 2 || length(l.orders[end].pieces) > ord0)
+        svgl = (!had_svg0 && haskey(SVG_LOOK, l)) ? SVG_LOOK[l] : nothing
+        pcs = if length(l.orders[end].pieces) > ord0
+          v = l.orders[end].pieces[ord0+1:end]
+          length(v) > 1 && sort!(v; by=x -> (x[1], x[2], x[3]), alg=MergeSort)
+          v
+        else
+          Tuple{Int,Int,Int,Vector{Item},Vector{Place},Vector{Link}}[]
+        end
+        pc[b] = PaintMemo(false, ox, oy, b.width, b.height, l.matrix, l.pinned, isempty(l.clips),
+                          isempty(l.clips) ? NTuple{4,Float64}[] : copy(l.seen), cb_top, cb_bot, vh,
+                          l.items[i0+1:end], l.places[p0+1:end], l.links[k0+1:end], l.words[w0+1:end], pcs,
+                          length(COMP_LOG) > c0 ? COMP_LOG[c0+1:end] : Pair{Element,Tuple{Union{Move,Nothing},Union{Layer,Nothing},Box,Float64,Float64}}[],
+                          length(SP_LOG) > sp0 ? SP_LOG[sp0+1:end] : Pair{Element,Stick}[],
+                          length(SL_LOG) > sl0 ? SL_LOG[sl0+1:end] : Pair{Tuple{Float64,Float64,Float64,Float64,String},Stick}[],
+                          svgl)
+      else
+        delete!(pc, b)
+      end
+      return nothing
+    end
+    return draw!(l, b, ox, oy)
+  end
   order = l.orders[end]
   # It's drawn before the boxes in it that are kept apart too
   met = (l.met += 1)
+  limit = cuts === nothing ? length(l.clips) : max(order.clips, min(cuts, length(l.clips)))
+  open = l.clips[order.clips+1:limit]
+  is_sk_w = false
+  if whole && can_cache && isempty(open)
+    ps = PAINT_SKIPPED[]
+    is_sk_w = PAINT_IN_SKIPPED[] > 0 || (ps !== nothing && b in ps)
+    cb_top = isempty(CB_STACK) ? NaN : CB_STACK[end][1]
+    cb_bot = isempty(CB_STACK) ? NaN : CB_STACK[end][2]
+    vh = VIEW_HIGH[]
+    if is_sk_w
+      pm = get(pc, b, nothing)
+      if pm isa PaintMemo && pm.whole && pm.ox == ox && pm.oy == oy && pm.w == b.width && pm.h == b.height &&
+         pm.matrix == l.matrix && pm.pinned == l.pinned && pm.no_clips == isempty(l.clips) && (pm.no_clips || pm.seen == l.seen) &&
+         isequal(pm.cb_top, cb_top) && isequal(pm.cb_bot, cb_bot) && isequal(pm.vh, vh)
+        z = s.zindex == NO_Z || (s.position == :static && !b.item) ? 0 : s.zindex
+        push!(order.pieces, (z < 0 ? 1 : 4, z, met, pm.items, pm.places, pm.links))
+        append!(l.words, pm.words)
+        replay_paint_side_effects!(l, pm)
+        return nothing
+      end
+    end
+  end
   saved, saved_places, saved_links = l.items, l.places, l.links
   l.items, l.places, l.links = Item[], Place[], Link[]
   # What cuts the text here cuts this too. A box with a place of its own is cut only by what cuts the box that it's placed from.
-  limit = cuts === nothing ? length(l.clips) : max(order.clips, min(cuts, length(l.clips)))
-  open = l.clips[order.clips+1:limit]
   append!(l.items, open)
-  kept = l.seen
-  l.seen = l.seen[1:limit]
+  kept_clips, kept_seen = l.clips, l.seen
+  l.clips = l.clips[1:limit]
+  l.seen = l.seen[1:min(limit, length(l.seen))]
+  w0 = (whole && can_cache && isempty(open)) ? length(l.words) : 0
+  c0 = (whole && can_cache && isempty(open)) ? length(COMP_LOG) : 0
+  sp0 = (whole && can_cache && isempty(open)) ? length(SP_LOG) : 0
+  sl0 = (whole && can_cache && isempty(open)) ? length(SL_LOG) : 0
+  had_svg0 = (whole && can_cache && isempty(open)) ? haskey(SVG_LOOK, l) : true
+  bumped_sk_w = is_sk_w && PAINT_IN_SKIPPED[] == 0
+  bumped_sk_w && (PAINT_IN_SKIPPED[] += 1)
   if whole
     piece!(l, b, ox, oy)
   else
@@ -751,10 +937,28 @@ emit!(l::List, b::Box, ox, oy; cuts=nothing) = begin
     draw!(l, b, ox, oy)
     foreach(f -> append!(l.items, f), pop!(l.floats))
   end
+  bumped_sk_w && (PAINT_IN_SKIPPED[] -= 1)
   foreach(_ -> push!(l.items, Unclip()), open)
-  l.seen = kept
+  l.clips, l.seen = kept_clips, kept_seen
   made, made_places, made_links = l.items, l.places, l.links
   l.items, l.places, l.links = saved, saved_places, saved_links
+  if whole && can_cache && isempty(open)
+    if length(made) >= 2
+      cb_top = isempty(CB_STACK) ? NaN : CB_STACK[end][1]
+      cb_bot = isempty(CB_STACK) ? NaN : CB_STACK[end][2]
+      svgl = (!had_svg0 && haskey(SVG_LOOK, l)) ? SVG_LOOK[l] : nothing
+      pc[b] = PaintMemo(true, ox, oy, b.width, b.height, l.matrix, l.pinned, isempty(l.clips),
+                        isempty(l.clips) ? NTuple{4,Float64}[] : copy(l.seen), cb_top, cb_bot, VIEW_HIGH[],
+                        made, made_places, made_links, l.words[w0+1:end],
+                        Tuple{Int,Int,Int,Vector{Item},Vector{Place},Vector{Link}}[],
+                        length(COMP_LOG) > c0 ? COMP_LOG[c0+1:end] : Pair{Element,Tuple{Union{Move,Nothing},Union{Layer,Nothing},Box,Float64,Float64}}[],
+                        length(SP_LOG) > sp0 ? SP_LOG[sp0+1:end] : Pair{Element,Stick}[],
+                        length(SL_LOG) > sl0 ? SL_LOG[sl0+1:end] : Pair{Tuple{Float64,Float64,Float64,Float64,String},Stick}[],
+                        svgl)
+    else
+      delete!(pc, b)
+    end
+  end
   z = s.zindex == NO_Z || (s.position == :static && !b.item) ? 0 : s.zindex
   if s.position == :static && s.float != :none && !whole
     # A float is drawn with the box that it's in, after the boxes of that box's text
@@ -767,10 +971,85 @@ emit!(l::List, b::Box, ox, oy; cuts=nothing) = begin
   nothing
 end
 
+const STICKY_PLACES = WeakKeyDict{List,IdDict{Element,Stick}}()
+const STICKY_LINKS = WeakKeyDict{List,Dict{Tuple{Float64,Float64,Float64,Float64,String},Stick}}()
+const SVG_LOOK = WeakKeyDict{List,Any}()
+const CB_STACK = Tuple{Float64,Float64,Bool}[]
+const VIEW_HIGH = Ref{Float64}(NaN)
+
+struct PaintMemo
+  whole::Bool
+  ox::Float64
+  oy::Float64
+  w::Float64
+  h::Float64
+  matrix::NTuple{6,Float64}
+  pinned::Int
+  no_clips::Bool
+  seen::Vector{NTuple{4,Float64}}
+  cb_top::Float64
+  cb_bot::Float64
+  vh::Float64
+  items::Vector{Item}
+  places::Vector{Place}
+  links::Vector{Link}
+  words::Vector{Words}
+  pieces::Vector{Tuple{Int,Int,Int,Vector{Item},Vector{Place},Vector{Link}}}
+  comp::Vector{Pair{Element,Tuple{Union{Move,Nothing},Union{Layer,Nothing},Box,Float64,Float64}}}
+  sp::Vector{Pair{Element,Stick}}
+  sl::Vector{Pair{Tuple{Float64,Float64,Float64,Float64,String},Stick}}
+  svg_look::Any
+end
+
+const PAINT_SKIPPED = Ref{Union{Base.IdSet{Box},Nothing}}(nothing)
+const PAINT_CACHE = Ref{Union{IdDict{Box,Any},Nothing}}(nothing)
+const PAINT_IN_SKIPPED = Ref{Int}(0)
+const COMP_LOG = Pair{Element,Tuple{Union{Move,Nothing},Union{Layer,Nothing},Box,Float64,Float64}}[]
+const SP_LOG = Pair{Element,Stick}[]
+const SL_LOG = Pair{Tuple{Float64,Float64,Float64,Float64,String},Stick}[]
+
+@inline function replay_paint_side_effects!(l::List, pm::PaintMemo)
+  if !isempty(pm.comp)
+    for kv in pm.comp
+      l.composited[kv.first] = kv.second
+      push!(COMP_LOG, kv)
+    end
+  end
+  if !isempty(pm.sp)
+    sp = get!(() -> IdDict{Element,Stick}(), STICKY_PLACES, l)
+    for kv in pm.sp
+      sp[kv.first] = kv.second
+      push!(SP_LOG, kv)
+    end
+  end
+  if !isempty(pm.sl)
+    sl = get!(() -> Dict{Tuple{Float64,Float64,Float64,Float64,String},Stick}(), STICKY_LINKS, l)
+    for kv in pm.sl
+      sl[kv.first] = kv.second
+      push!(SL_LOG, kv)
+    end
+  end
+  pm.svg_look === nothing || haskey(SVG_LOOK, l) || (SVG_LOOK[l] = pm.svg_look)
+  nothing
+end
+
+@inline function sticky_shift(l::List, el::Element, scroll::Real, vh::Real=NaN)
+  mp = get(STICKY_PLACES, l, nothing)
+  mp === nothing && return 0.0
+  st = get(mp, el, nothing)
+  st === nothing ? 0.0 : sticky_dy(st, Float64(scroll), Float64(vh))
+end
+
+@inline function link_sticky_shift(l::List, k::Link, scroll::Real, vh::Real=NaN; zoom::Real=1.0)
+  mp = get(STICKY_LINKS, l, nothing)
+  mp === nothing && return 0.0
+  st = get(mp, (k.left / zoom, k.top / zoom, k.wide / zoom, k.tall / zoom, k.url), nothing)
+  st === nothing ? 0.0 : sticky_dy(st, Float64(scroll / zoom), Float64(vh / zoom)) * zoom
+end
+
 "Add the box `b` as one piece, with what's in it in its own order: see `apart`"
 piece!(l::List, b::Box, ox, oy) = begin
   s = b.style
-  s.opacity <= 0 && return
   dx, dy = nudge(s)
   x, y = ox + b.x + dx, oy + b.y + dy
   at = get(l.still, b, nothing)
@@ -779,6 +1058,15 @@ piece!(l::List, b::Box, ox, oy) = begin
     b.still[2] && (y = at[2])
   end
   w, h = b.width, b.height
+  st = if s.position == :sticky && l.pinned == 0 && !isempty(CB_STACK) && !CB_STACK[end][3] && (!isauto(s.inset[1]) || !isauto(s.inset[3]))
+    vh = VIEW_HIGH[]
+    top_off = isauto(s.inset[1]) ? NaN : px(s.inset[1], isnan(vh) ? 0.0 : vh)
+    bot_off = isauto(s.inset[3]) ? NaN : px(s.inset[3], isnan(vh) ? 0.0 : vh)
+    cb_top, cb_bot, _ = CB_STACK[end]
+    Stick(y, h, top_off, bot_off, cb_top, cb_bot)
+  else
+    nothing
+  end
   m = matrix(s, x, y, w, h)
   saved, saved_places, saved_links, was = l.items, l.places, l.links, l.matrix
   l.items, l.places, l.links = Item[], Place[], Link[]
@@ -796,39 +1084,82 @@ piece!(l::List, b::Box, ox, oy) = begin
   floats = pop!(l.floats)
   order = pop!(l.orders)
   # What has a z-index under 0 is drawn over the box's own background and under its text
-  sort!(order.pieces; by=x -> (x[1], x[2], x[3]), alg=MergeSort)
   own, own_places, own_links = l.items, l.places, l.links
-  cut = min(l.mark, length(own))
-  made = own[1:cut]
-  foreach(p -> p[1] == 1 && append!(made, p[4]), order.pieces)
-  append!(made, @view own[cut+1:end])
-  foreach(f -> append!(made, f), floats)
-  foreach(p -> p[1] != 1 && append!(made, p[4]), order.pieces)
-  pcut = min(l.place_mark, length(own_places))
-  made_places = own_places[1:pcut]
-  foreach(p -> p[1] == 1 && append!(made_places, p[5]), order.pieces)
-  append!(made_places, @view own_places[pcut+1:end])
-  foreach(p -> p[1] != 1 && append!(made_places, p[5]), order.pieces)
-  lcut = min(l.link_mark, length(own_links))
-  made_links = own_links[1:lcut]
-  foreach(p -> p[1] == 1 && append!(made_links, p[6]), order.pieces)
-  append!(made_links, @view own_links[lcut+1:end])
-  foreach(p -> p[1] != 1 && append!(made_links, p[6]), order.pieces)
+  if isempty(order.pieces) && isempty(floats)
+    made, made_places, made_links = own, own_places, own_links
+  else
+    length(order.pieces) > 1 && sort!(order.pieces; by=x -> (x[1], x[2], x[3]), alg=MergeSort)
+    has_neg = any(p -> p[1] == 1, order.pieces)
+    if !has_neg
+      made, made_places, made_links = own, own_places, own_links
+      foreach(f -> append!(made, f), floats)
+      for p in order.pieces
+        append!(made, p[4])
+        append!(made_places, p[5])
+        append!(made_links, p[6])
+      end
+    else
+      cut = min(l.mark, length(own))
+      made = own[1:cut]
+      foreach(p -> p[1] == 1 && append!(made, p[4]), order.pieces)
+      append!(made, @view own[cut+1:end])
+      foreach(f -> append!(made, f), floats)
+      foreach(p -> p[1] != 1 && append!(made, p[4]), order.pieces)
+      pcut = min(l.place_mark, length(own_places))
+      made_places = own_places[1:pcut]
+      foreach(p -> p[1] == 1 && append!(made_places, p[5]), order.pieces)
+      append!(made_places, @view own_places[pcut+1:end])
+      foreach(p -> p[1] != 1 && append!(made_places, p[5]), order.pieces)
+      lcut = min(l.link_mark, length(own_links))
+      made_links = own_links[1:lcut]
+      foreach(p -> p[1] == 1 && append!(made_links, p[6]), order.pieces)
+      append!(made_links, @view own_links[lcut+1:end])
+      foreach(p -> p[1] != 1 && append!(made_links, p[6]), order.pieces)
+    end
+  end
   l.heading, l.mark, l.place_mark, l.link_mark = heading, mark, place_mark, link_mark
   l.items, l.places, l.links, l.matrix = saved, saved_places, saved_links, was
   append!(l.places, made_places)
   append!(l.links, made_links)
   # The piece, in what changes how it's drawn
   pin && push!(l.items, Pin())
-  mv = m == SAME ? nothing : Move(m)
+  st === nothing || push!(l.items, st)
+  st_attr = (b.element !== nothing && !isempty(b.element.attrs)) ? attr(b.element, "style") : ""
+  has_inline_tr = !isempty(st_attr) && occursin("transform", st_attr)
+  has_inline_lay = !isempty(st_attr) && (occursin("opacity", st_attr) || occursin("filter", st_attr))
+  mv = (m == SAME && isempty(s.transform) && !has_inline_tr) ? nothing : Move(m)
   mv === nothing || push!(l.items, mv)
   shape = isempty(s.clippath) ? nothing : cut_shape(s.clippath, w, h, s.size)
   shape === nothing || push!(l.items, Clip(x + shape[1], y + shape[2], shape[3], shape[4], shape[5], shape[6]))
-  layered = s.opacity < 1 || s.blend != :normal || !isempty(s.filter) || !isempty(s.mask)
-  lay = layered ? Layer(s.opacity, s.blend, s.filter, isempty(s.filter) ? bounds(made) : nothing, !isempty(s.mask)) : nothing
+  layered = s.opacity < 1 || s.blend != :normal || !isempty(s.filter) || !isempty(s.mask) || has_inline_lay
+  lay = layered ? Layer(s.opacity, s.blend, s.filter, bounds(made), !isempty(s.mask)) : nothing
   lay === nothing || push!(l.items, lay)
   if b.element !== nothing && (mv !== nothing || lay !== nothing)
-    l.composited[b.element] = (mv, lay, b, x, y)
+    h_comp = (mv, lay, b, x, y)
+    l.composited[b.element] = h_comp
+    PAINT_CACHE[] === nothing || push!(COMP_LOG, b.element => h_comp)
+  end
+  if st !== nothing
+    sp = get!(() -> IdDict{Element,Stick}(), STICKY_PLACES, l)
+    log_s = PAINT_CACHE[] !== nothing
+    for q in made_places
+      if !q.fixed && !haskey(sp, q.element)
+        sp[q.element] = st
+        log_s && push!(SP_LOG, q.element => st)
+      end
+    end
+    if !isempty(made_links)
+      sl = get!(() -> Dict{Tuple{Float64,Float64,Float64,Float64,String},Stick}(), STICKY_LINKS, l)
+      for k in made_links
+        if !k.fixed
+          lk = (k.left, k.top, k.wide, k.tall, k.url)
+          if !haskey(sl, lk)
+            sl[lk] = st
+            log_s && push!(SL_LOG, lk => st)
+          end
+        end
+      end
+    end
   end
   append!(l.items, made)
   if !isempty(s.mask)
@@ -841,6 +1172,7 @@ piece!(l::List, b::Box, ox, oy) = begin
   lay === nothing || push!(l.items, Unlayer())
   shape === nothing || push!(l.items, Unclip())
   mv === nothing || push!(l.items, Unmove())
+  st === nothing || push!(l.items, Unstick())
   pin && push!(l.items, Unpin())
   nothing
 end
@@ -971,13 +1303,23 @@ draw!(l::List, b::Box, ox, oy) = begin
   if b.kind == :image
     radii = inner(corners(s, w, h), b.border)
     if b.widget == :svg
-      s.visible && iw > 0 && ih > 0 && push!(l.items, Clip(cx, cy, iw, ih, radii), Drawing(cx, cy, iw, ih, b.element, b.picture), Unclip())
+      if s.visible && iw > 0 && ih > 0
+        haskey(SVG_LOOK, l) || (SVG_LOOK[l] = b.picture)
+        push!(l.items, Clip(cx, cy, iw, ih, radii), Drawing(cx, cy, iw, ih, b.element, b.picture), Unclip())
+      end
     elseif b.widget == :canvas
       # What a script has drawn on it. With no script, a canvas shows nothing.
       sketch = s.visible && iw > 0 && ih > 0 ? found(b.element) : nothing
       sketch === nothing || picture!(l, b, sketch, cx, cy, iw, ih, radii)
     elseif b.widget == :poster
       s.visible && iw > 0 && ih > 0 && poster!(l, b, cx, cy, iw, ih, radii)
+    elseif b.widget == :frame
+      fl = s.visible && iw > 0 && ih > 0 && b.element !== nothing && !isempty(FRAME_LISTS) ? get(FRAME_LISTS, b.element, nothing) : nothing
+      if fl !== nothing
+        push!(l.items, Clip(cx, cy, iw, ih, radii), Subframe(cx, cy, iw, ih, fl), Unclip())
+      elseif s.visible && iw > 0 && ih > 0
+        push!(l.items, Widget(cx, cy, iw, ih, :frame, b.value, s.color, s.accent))
+      end
     elseif b.widget != :none
       # A video's picture is a `Frame` of video.jl, which the box keeps for as long as the page is drawn
       b.picture !== nothing && s.visible && iw > 0 && ih > 0 && picture!(l, b, b.picture isa Ptr ? b.picture : b.picture.image, cx, cy, iw, ih, radii)
@@ -1037,6 +1379,11 @@ draw!(l::List, b::Box, ox, oy) = begin
       glyphs!(l, f, collect(b.marker), widths, cx - sum(widths) - drawn(f, ' ')[3], base, ms.color)
     end
   end
+  is_root_cb = b.element !== nothing && (b.element.parent === nothing || b.element.tag == "body")
+  cb_top = y + b.border[1] + b.padding[1]
+  cb_bot = is_root_cb ? max(y + h - b.border[3] - b.padding[3], l.tall) : y + h - b.border[3] - b.padding[3]
+  anc_sc = (!is_root_cb && s.overflow == :hidden) || (!isempty(CB_STACK) && CB_STACK[end][3])
+  push!(CB_STACK, (cb_top, cb_bot, anc_sc))
   if b.cols === nothing
     inside!(l, b, x, y, cx, cy)
   else
@@ -1074,6 +1421,7 @@ draw!(l::List, b::Box, ox, oy) = begin
                     seen=(max(o[1], x0), max(o[2], y0), min(o[3], x0 + cw), min(o[4], y0 + ch)))
     end
   end
+  pop!(CB_STACK)
   # The arrows of a list of choices
   b.widget == :select && s.visible && push!(l.items, Widget(x + w - b.border[2] - 18, y + b.border[1], 16.0, h - b.border[1] - b.border[3], :select, 0.0, s.color, s.accent))
   if clipped
@@ -1084,37 +1432,105 @@ draw!(l::List, b::Box, ox, oy) = begin
   nothing
 end
 
+"Emit items built by `f()` as a positioned piece in `l.orders[end]` with z-index `z` and active clips"
+inline_apart!(f, l::List, z::Int) = begin
+  order = l.orders[end]
+  met = (l.met += 1)
+  saved, saved_places, saved_links = l.items, l.places, l.links
+  l.items, l.places, l.links = Item[], Place[], Link[]
+  open = l.clips[order.clips+1:end]
+  append!(l.items, open)
+  f()
+  foreach(_ -> push!(l.items, Unclip()), open)
+  made, made_places, made_links = l.items, l.places, l.links
+  l.items, l.places, l.links = saved, saved_places, saved_links
+  push!(order.pieces, (z < 0 ? 1 : 4, z, met, made, made_places, made_links))
+  nothing
+end
+
+function emit_text_piece!(l::List, t::Style, f::Font, q, px0::Float64, base::Float64, ink::UInt32)
+  if !q.space
+    if !isempty(t.textshadow)
+      for sh in Iterators.reverse(t.textshadow)
+        c = sh.color == CURRENT ? t.color : sh.color
+        alpha(c) > 0 && glyphs!(l, f, q.chars, q.widths, px0 + sh.dx, base + sh.dy, c; blur=sh.blur)
+      end
+    end
+    alpha(ink) > 0 && glyphs!(l, f, q.chars, q.widths, px0, base, ink)
+    if t.stroke.px > 0
+      line_ = t.strokecolor == CURRENT ? t.color : t.strokecolor
+      alpha(line_) > 0 && glyphs!(l, f, q.chars, q.widths, px0, base, line_; stroke=t.stroke.px)
+    end
+  end
+  t.lines != 0 && q.width > 0 && alpha(t.linecolor) > 0 && underline!(l, t, f, px0, base, q.width)
+  nothing
+end
+
 "Add what's in the box `b`: its lines of text, or the boxes in it. `(x, y)` is the corner of its border, and `(cx, cy)` of its content."
 inside!(l::List, b::Box, x, y, cx, cy) = begin
+  # Stack of open inline boxes that are positioned (`position: relative`, etc.), carrying (box, z, dx, dy)
+  pos_stack = nothing
   for line in b.lines
     for sp in line.spans
       k = sp.box
       widths = (k.border[1], sp.last ? k.border[2] : 0.0, k.border[3], sp.first ? k.border[4] : 0.0)
-      decorate!(l, k.style, cx + sp.left, cy + sp.top, sp.right - sp.left, sp.bottom - sp.top, widths)
-      place!(l, k, cx + sp.left, cy + sp.top, sp.right - sp.left, sp.bottom - sp.top)
-      k.element !== nothing && k.element.tag == "a" && link!(l, k.link, cx + sp.left, cy + sp.top, sp.right - sp.left, sp.bottom - sp.top)
+      ks = k.style
+      if ks.position != :static
+        z = ks.zindex == NO_Z ? 0 : ks.zindex
+        dx, dy = nudge(ks)
+        inline_apart!(l, z) do
+          decorate!(l, ks, cx + sp.left + dx, cy + sp.top + dy, sp.right - sp.left, sp.bottom - sp.top, widths)
+          place!(l, k, cx + sp.left + dx, cy + sp.top + dy, sp.right - sp.left, sp.bottom - sp.top)
+          k.element !== nothing && k.element.tag == "a" && link!(l, k.link, cx + sp.left + dx, cy + sp.top + dy, sp.right - sp.left, sp.bottom - sp.top)
+        end
+      else
+        decorate!(l, ks, cx + sp.left, cy + sp.top, sp.right - sp.left, sp.bottom - sp.top, widths)
+        place!(l, k, cx + sp.left, cy + sp.top, sp.right - sp.left, sp.bottom - sp.top)
+        k.element !== nothing && k.element.tag == "a" && link!(l, k.link, cx + sp.left, cy + sp.top, sp.right - sp.left, sp.bottom - sp.top)
+      end
     end
     for q in line.pieces
-      if q.kind == :atom
-        emit!(l, q.box, x, y)
+      if q.kind == :open
+        ks = q.box.style
+        if ks.position != :static
+          z = ks.zindex == NO_Z ? 0 : ks.zindex
+          dx, dy = nudge(ks)
+          if pos_stack === nothing
+            pos_stack = Tuple{Box,Int,Float64,Float64}[]
+          elseif !isempty(pos_stack)
+            _, _, pdx, pdy = pos_stack[end]
+            dx += pdx; dy += pdy
+          end
+          push!(pos_stack, (q.box, z, dx, dy))
+        end
+      elseif q.kind == :close
+        if pos_stack !== nothing && !isempty(pos_stack) && pos_stack[end][1] === q.box
+          pop!(pos_stack)
+        end
+      elseif q.kind == :atom
+        if pos_stack === nothing || isempty(pos_stack)
+          emit!(l, q.box, x, y)
+        else
+          _, z, dx, dy = pos_stack[end]
+          inline_apart!(l, z) do
+            emit!(l, q.box, x + dx, y + dy)
+          end
+        end
       elseif q.kind == :text && !isempty(q.chars)
         t = q.box.style
         f = font(t.family, t.size, t.weight, t.italic, t.stretch)
-        px0, base = cx + q.x, cy + q.y
+        has_pos = pos_stack !== nothing && !isempty(pos_stack)
+        dx, dy = has_pos ? (pos_stack[end][3], pos_stack[end][4]) : (0.0, 0.0)
+        px0, base = cx + q.x + dx, cy + q.y + dy
         top, tall = base - f.ascent, f.ascent + f.descent
         words!(l, line, q, px0, top, tall)
         (t.visible && t.size > 0) || continue
         ink = t.textfill == CURRENT ? t.color : t.textfill
-        if !q.space
-          for sh in Iterators.reverse(t.textshadow)
-            c = sh.color == CURRENT ? t.color : sh.color
-            alpha(c) > 0 && glyphs!(l, f, q.chars, q.widths, px0 + sh.dx, base + sh.dy, c; blur=sh.blur)
-          end
-          alpha(ink) > 0 && glyphs!(l, f, q.chars, q.widths, px0, base, ink)
-          line_ = t.strokecolor == CURRENT ? t.color : t.strokecolor
-          t.stroke.px > 0 && alpha(line_) > 0 && glyphs!(l, f, q.chars, q.widths, px0, base, line_; stroke=t.stroke.px)
+        if !has_pos
+          emit_text_piece!(l, t, f, q, px0, base, ink)
+        else
+          inline_apart!(() -> emit_text_piece!(l, t, f, q, px0, base, ink), l, pos_stack[end][2])
         end
-        t.lines != 0 && q.width > 0 && alpha(t.linecolor) > 0 && underline!(l, t, f, px0, base, q.width)
       end
     end
     # A line that a <br> ended is a line of its own when the words are copied
@@ -1135,9 +1551,11 @@ What to draw of the page whose <html> element has the box `root`, which is
 laid out `wide` px wide and `tall` px tall. `pictures` gives the picture of an
 address, as `boxes` takes it.
 """
-list(root::Box, wide, tall; pictures=src -> nothing, base="", at=nothing) = begin
+list(root::Box, wide, tall; pictures=src -> nothing, base="", at=nothing, high=NaN, layout_skipped=nothing, paint_cache=nothing) = begin
   l = List(Item[], Link[], Words[], Float64(wide), Float64(tall), 0x00000000, pictures, "", nothing, nothing, Clip[], Order[], nothing, 0,
            IdDict{Box,Tuple{Float64,Float64}}(), IdDict{Box,Tuple{Float64,Float64,Int}}(), SAME, 0, String(base), Place[], Vector{Vector{Item}}[], Ref{Any}(at), NTuple{4,Float64}[])
+  sizehint!(l.items, 1024)
+  sizehint!(l.places, 512)
   # The background of the page is the <html> element's, or the <body>'s when that has none
   body = findfirst(k -> k.element !== nothing && k.element.tag == "body", root.children)
   from = alpha(root.style.background) > 0 || !isempty(root.style.image) || body === nothing ? root : root.children[body]
@@ -1146,7 +1564,22 @@ list(root::Box, wide, tall; pictures=src -> nothing, base="", at=nothing) = begi
   none = (0.0, 0.0, 0.0, 0.0)
   backgrounds!(l, s, 0.0, 0.0, l.wide, l.tall, SQUARE, none, none)
   l.behind = from
-  piece!(l, root, 0.0, 0.0)
+  empty!(CB_STACK)
+  VIEW_HIGH[] = Float64(high)
+  prev_ps, prev_pc, prev_isk = PAINT_SKIPPED[], PAINT_CACHE[], PAINT_IN_SKIPPED[]
+  PAINT_SKIPPED[] = layout_skipped
+  PAINT_CACHE[] = paint_cache
+  PAINT_IN_SKIPPED[] = 0
+  empty!(COMP_LOG); empty!(SP_LOG); empty!(SL_LOG)
+  try
+    piece!(l, root, 0.0, 0.0)
+  finally
+    empty!(CB_STACK)
+    empty!(COMP_LOG); empty!(SP_LOG); empty!(SL_LOG)
+    PAINT_SKIPPED[] = prev_ps
+    PAINT_CACHE[] = prev_pc
+    PAINT_IN_SKIPPED[] = prev_isk
+  end
   l
 end
 
@@ -1982,6 +2415,13 @@ end
 
 paint!(canvas, i::Drawing) = Svg.draw(canvas, i.element, i.look, i.x, i.y, i.w, i.h)
 
+paint!(canvas, i::Subframe) = begin
+  Skia.sk_canvas_save(canvas)
+  Skia.sk_canvas_translate(canvas, Float32(i.x), Float32(i.y))
+  draw(canvas, i.list::List; top=0.0, bottom=i.h, scroll=0.0)
+  Skia.sk_canvas_restore(canvas)
+end
+
 # --- pieces -------------------------------------------------------------------------------
 
 paint!(canvas, c::Clip) = begin
@@ -2061,25 +2501,42 @@ filters(effects) = begin
   made
 end
 
+filter_pad(effects) = begin
+  pad = 0.0
+  for e in effects
+    if e.kind == :blur && e.x > 0
+      pad += ceil(3.0 * e.x)
+    elseif e.kind == :shadow
+      pad += max(abs(e.x), abs(e.y)) + ceil(3.0 * e.z / 2)
+    end
+  end
+  pad
+end
+
 paint!(canvas, f::Layer) = begin
-  if !f.isolate && f.opacity >= 1.0 && f.blend == :normal && isempty(f.effects)
+  made = isempty(f.effects) ? Ptr{Skia.sk_image_filter_t}(C_NULL) : filters(f.effects)
+  if !f.isolate && f.opacity >= 1.0 && f.blend == :normal && made == C_NULL
     Skia.sk_canvas_save(canvas)
     return nothing
   end
   paint = Skia.sk_paint_new()
   Skia.sk_paint_set_color(paint, UInt32(round(UInt8, clamp(f.opacity, 0, 1) * 255)) << 24 | 0x00ffffff)
   f.blend == :normal || Skia.sk_paint_set_blend_mode(paint, Skia.sk_blend_mode_t(get(BLENDS, f.blend, 3)))
-  made = filters(f.effects)
   made == C_NULL || Skia.sk_paint_set_imagefilter(paint, made)
   b = f.bounds
-  b === nothing ? Skia.sk_canvas_save_layer(canvas, C_NULL, paint) : Skia.sk_canvas_save_layer(canvas, rect(b[1] - 2, b[2] - 2, b[3] + 4, b[4] + 4), paint)
+  if b === nothing
+    Skia.sk_canvas_save_layer(canvas, C_NULL, paint)
+  else
+    pad = 2.0 + filter_pad(f.effects)
+    Skia.sk_canvas_save_layer(canvas, rect(b[1] - pad, b[2] - pad, b[3] + 2pad, b[4] + 2pad), paint)
+  end
   made == C_NULL || Skia.sk_imagefilter_unref(made)
   Skia.sk_paint_delete(paint)
   nothing
 end
 paint!(canvas, ::Unlayer) = Skia.sk_canvas_restore(canvas)
 
-const Bracket = Union{Clip,Unclip,Layer,Unlayer,Move,Unmove,Pin,Unpin}
+const Bracket = Union{Clip,Unclip,Layer,Unlayer,Move,Unmove,Pin,Unpin,Stick,Unstick}
 
 "The top and the bottom of what an item draws"
 reach(i::Item) = (i.y, i.y + i.h)
@@ -2094,7 +2551,7 @@ right(l::List) = begin
   depth = 0
   for i in l.items
     i isa Move ? (depth += 1) : i isa Unmove ? (depth -= 1) : nothing
-    depth == 0 && i isa Union{Fill,Edge,Picture,Sketch,Moving,Backing,Glyphs,Widget,Drawing} && (x = max(x, i.x + i.w))
+    depth == 0 && i isa Union{Fill,Edge,Picture,Sketch,Moving,Backing,Glyphs,Widget,Drawing,Subframe} && (x = max(x, i.x + i.w))
   end
   x
 end
@@ -2118,8 +2575,12 @@ that they don't move when the window scrolls. What the canvas cuts off, as
 a window does with what's scrolled out of it, isn't drawn either.
 """
 draw(canvas, l::List; top=-Inf, bottom=Inf, scroll=0.0, at=l.now[]) = begin
-  moved = 0    # how many moves are open: what's moved isn't where its numbers say
+  moved = 0    # how many non-identity moves are open: what's moved isn't where its numbers say
+  move_nonid = Bool[]
   pinned = 0   # how many fixed layers are open: what's fixed stays in the window as the page scrolls
+  stick_dys = Float64[]
+  stick_total = 0.0
+  vh = (isfinite(top) && isfinite(bottom)) ? Float64(bottom - top) : NaN
   # A picture that moves shows its picture of the moment `at`, and the list is as it was after
   was, l.now[] = l.now[], at
   items = l.items
@@ -2142,6 +2603,24 @@ draw(canvas, l::List; top=-Inf, bottom=Inf, scroll=0.0, at=l.now[]) = begin
       pinned -= 1
       idx += 1
       continue
+    elseif i isa Stick
+      dy = pinned == 0 ? sticky_dy(i, Float64(scroll), vh) : 0.0
+      push!(stick_dys, dy)
+      if dy != 0.0
+        stick_total += dy
+        Skia.sk_canvas_save(canvas)
+        Skia.sk_canvas_translate(canvas, 0f0, Float32(dy))
+      end
+      idx += 1
+      continue
+    elseif i isa Unstick
+      dy = isempty(stick_dys) ? 0.0 : pop!(stick_dys)
+      if dy != 0.0
+        stick_total -= dy
+        Skia.sk_canvas_restore(canvas)
+      end
+      idx += 1
+      continue
     elseif i isa Layer && i.opacity <= 0.0 && i.blend == :normal
       # Skip entire hidden composited layer subtree up to matching Unlayer
       depth = 1
@@ -2152,11 +2631,61 @@ draw(canvas, l::List; top=-Inf, bottom=Inf, scroll=0.0, at=l.now[]) = begin
         idx += 1
       end
       continue
+    elseif i isa Layer && moved == 0 && i.bounds !== nothing && isfinite(top) && isfinite(bottom)
+      shift_y = pinned > 0 ? Float64(scroll) : stick_total
+      lo, hi = (top - shift_y, bottom - shift_y)
+      pad = 2.0 + filter_pad(i.effects)
+      if i.bounds[2] + i.bounds[4] + pad < lo || i.bounds[2] - pad > hi
+        depth = 1; j = idx + 1; safe = true
+        while j <= n && depth > 0
+          cur = items[j]
+          if cur isa Layer
+            depth += 1
+          elseif cur isa Unlayer
+            depth -= 1
+          elseif cur isa Stick || cur isa Pin
+            safe = false; break
+          end
+          j += 1
+        end
+        if safe
+          idx = j
+          continue
+        end
+      end
+    elseif i isa Clip && moved == 0 && isempty(i.path) && isfinite(top) && isfinite(bottom)
+      shift_y = pinned > 0 ? Float64(scroll) : stick_total
+      lo, hi = (top - shift_y, bottom - shift_y)
+      if i.y + i.h < lo || i.y > hi
+        depth = 1; j = idx + 1; safe = true
+        while j <= n && depth > 0
+          cur = items[j]
+          if cur isa Clip
+            depth += 1
+          elseif cur isa Unclip
+            depth -= 1
+          elseif cur isa Stick || cur isa Pin
+            safe = false; break
+          end
+          j += 1
+        end
+        if safe
+          idx = j
+          continue
+        end
+      end
     end
-    i isa Move ? (moved += 1) : i isa Unmove ? (moved -= 1) : nothing
+    if i isa Move
+      ni = i.m != SAME
+      push!(move_nonid, ni)
+      ni && (moved += 1)
+    elseif i isa Unmove
+      (!isempty(move_nonid) && pop!(move_nonid)) && (moved -= 1)
+    end
     if !(i isa Bracket)
       a, z = reach(i)
-      lo, hi = pinned > 0 ? (top - scroll, bottom - scroll) : (top, bottom)
+      shift_y = pinned > 0 ? Float64(scroll) : stick_total
+      lo, hi = (top - shift_y, bottom - shift_y)
       if (moved == 0 && (z < lo || a > hi)) || hidden(canvas, i)
         idx += 1
         continue

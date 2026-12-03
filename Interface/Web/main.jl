@@ -65,8 +65,8 @@
 @use "./video" => Film
 @use "./embed" => Embed
 @use "./box" boxes Box
-@use "./style" styles isauto ispercent Clock commit! colour alpha
-@use "./layout" layout!
+@use "./style" styles isauto ispercent Clock commit! colour alpha last_containers same_containers LAST_CLEAN_ROOTS
+@use "./layout" layout! LayoutMemo
 @use "./paint" => Paint
 @use "./css" DARK
 using Base.ScopedValues: with
@@ -257,9 +257,9 @@ Start or stop the <video> at the point `(x, y)` of the page, as a click on it
 does in a browser, when the video shows its buttons (`controls`). True when
 there was one: lay the page out again then, to see it play.
 """
-toggle!(p::Page, x, y; scroll=0.0) = begin
-  x, y, s = x / p.zoom, y / p.zoom, scroll / p.zoom
-  i = findlast(q -> (py = q.fixed ? y - s : y; q.element.tag == "video" && q.left <= x < q.left + q.wide && q.top <= py < q.top + q.tall), p.list.places)
+toggle!(p::Page, x, y; scroll=0.0, high=NaN) = begin
+  x, y, s, vh = x / p.zoom, y / p.zoom, scroll / p.zoom, high / p.zoom
+  i = findlast(q -> (dy = q.fixed ? s : Paint.sticky_shift(p.list, q.element, s, vh); py = y - dy; q.element.tag == "video" && q.left <= x < q.left + q.wide && q.top <= py < q.top + q.tall), p.list.places)
   (i === nothing || !haskey(p.list.places[i].element.attrs, "controls")) && return false
   e = p.list.places[i].element
   at, again = something(p.at, 0.0), haskey(e.attrs, "loop")
@@ -319,6 +319,21 @@ takes the time that its `transition` says.
 """
 page(html::AbstractString; kw...) = page(document(html); kw...)
 
+mutable struct PageCache
+  root::Element
+  across::Float64
+  seen::Float64
+  window::Float64
+  dark::Bool
+  mode::Symbol
+  pic_n::Int
+  film_n::Int
+  boxes::IdDict{Element,Box}
+  layout_cache::IdDict{Box,LayoutMemo}
+  paint_cache::IdDict{Box,Any}
+end
+const PAGE_CACHE = WeakKeyDict{Clock,PageCache}()
+
 "Lay out the page of a document that's read already. live.jl lays a page out again with this after a script changes its document."
 page(doc::Document; dark=false, wide=700, zoom=1.0, load=src -> nothing, pictures=Pictures(load), css="", fit=false, widest=2000, high=nothing, base="", at=nothing,
      clock=nothing) = with(DARK => dark) do
@@ -326,6 +341,19 @@ page(doc::Document; dark=false, wide=700, zoom=1.0, load=src -> nothing, picture
   inner = wide / zoom
   window = high === nothing ? NaN : high / zoom
   seen = isnan(window) ? 800.0 : window   # what `100vh` is of, when there's no window
+  pc = if clock !== nothing && !fit
+    c = get(PAGE_CACHE, clock, nothing)
+    pn, fn = length(pictures.found), length(pictures.films)
+    if c === nothing || c.root !== doc.root || c.across != Float64(inner) || c.seen != Float64(seen) ||
+       !isequal(c.window, Float64(window)) || c.dark != dark || c.mode != doc.mode || c.pic_n != pn || c.film_n != fn
+      c = PageCache(doc.root, Float64(inner), Float64(seen), Float64(window), dark, doc.mode, pn, fn,
+                    IdDict{Element,Box}(), IdDict{Box,LayoutMemo}(), IdDict{Box,Any}())
+      PAGE_CACHE[clock] = c
+    end
+    c
+  else
+    nothing
+  end
   held, flicker, soon = Any[], 0.0, Inf   # the pictures of this moment, when the last picture file that moves stops, and when the first of them changes
   find = src -> begin
     found, stops, next = moment(pictures, resolve(from, src), at, held)
@@ -346,26 +374,41 @@ page(doc::Document; dark=false, wide=700, zoom=1.0, load=src -> nothing, picture
       # A font or a sheet can be written into the page as a `data:` address, as a picture can
       sheets = address -> startswith(lowercase(address), "data:") ? inline_bytes(address) : pictures.load(address)
       look = styles(doc, across; extra, high=seen, load=sheets, base=String(base), containers, at, clock, commit=false)
+      use_cache = pc !== nothing && Float64(across) == pc.across
+      clean = (use_cache && !isempty(LAST_CLEAN_ROOTS)) ? copy(LAST_CLEAN_ROOTS) : nothing
+      reused = use_cache ? Base.IdSet{Box}() : nothing
+      layout_skipped = use_cache ? Base.IdSet{Box}() : nothing
       root = boxes(doc, look; pictures=find, films=src -> film(pictures, resolve(from, src)), reels, embeds=src -> embed(pictures, resolve(from, src)), at,
-                   wide=across, high=seen)
+                   wide=across, high=seen, clean, box_cache=use_cache ? pc.boxes : nothing, reused)
       until = look.until
-      (look, root, layout!(root, across, doc.mode; high=window))
+      tall = layout!(root, across, doc.mode; high=window, reused, layout_cache=use_cache ? pc.layout_cache : nothing,
+                     layout_skipped, paint_cache=use_cache ? pc.paint_cache : nothing)
+      (look, root, tall, layout_skipped, use_cache)
     end
-    look, root, tall = make(nothing)
+    prev_c = clock === nothing ? nothing : last_containers(clock)
+    look, root, tall, layout_skipped, use_cache = make(prev_c)
     if look.contained
-      # Some rules ask how big the box that an element is in is. Now that each box has a size, the styles are worked out again.
+      # Some rules ask how big the box that an element is in is. Now that each box has a size, the styles are worked out again only if container sizes changed.
       sizes = IdDict{Any,Tuple{Float64,Float64,String}}()
       note(b::Box) = begin
         if b.element !== nothing && b.style.container != :none
-          sizes[b.element] = (b.width - b.padding[2] - b.padding[4] - b.border[2] - b.border[4], b.height - b.padding[1] - b.padding[3] - b.border[1] - b.border[3], b.style.containername)
+          cw = b.width - b.padding[2] - b.padding[4] - b.border[2] - b.border[4]
+          ch = b.style.container == :inline_size ? NaN : b.height - b.padding[1] - b.padding[3] - b.border[1] - b.border[3]
+          sizes[b.element] = (cw, ch, b.style.containername)
         end
         foreach(note, b.children)
         foreach(note, b.over)
       end
       note(root)
-      isempty(sizes) || ((look, root, tall) = make(sizes))
+      next_c = isempty(sizes) ? nothing : sizes
+      same_containers(prev_c, next_c) || ((look, root, tall, layout_skipped, use_cache) = make(next_c))
     end
-    (root, tall, Paint.list(root, across, tall; pictures=find, base=from, at))
+    if pc !== nothing && (length(pictures.found) != pc.pic_n || length(pictures.films) != pc.film_n)
+      pc.pic_n = length(pictures.found)
+      pc.film_n = length(pictures.films)
+    end
+    (root, tall, Paint.list(root, across, tall; pictures=find, base=from, at, high=seen,
+                            layout_skipped, paint_cache=use_cache ? pc.paint_cache : nothing))
   end
   root, tall, l = lay(inner, css)
   if fit && Paint.right(l) > inner + 1
@@ -441,9 +484,9 @@ theme_colour(p::Page; under=0xffffffff) = begin
 end
 
 "The link at the point `(x, y)` of the page, or nothing"
-link(p::Page, x, y; scroll=0.0) = begin
+link(p::Page, x, y; scroll=0.0, high=NaN) = begin
   # A link that's written later is drawn over one that's written before it
-  i = findlast(l -> (py = l.fixed ? y - scroll : y; l.left <= x <= l.left + l.wide && l.top <= py <= l.top + l.tall), p.links)
+  i = findlast(l -> (dy = l.fixed ? scroll : Paint.link_sticky_shift(p.list, l, scroll, high; zoom=p.zoom); py = y - dy; l.left <= x <= l.left + l.wide && l.top <= py <= l.top + l.tall), p.links)
   i === nothing ? nothing : p.links[i]
 end
 

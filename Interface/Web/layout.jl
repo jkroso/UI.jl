@@ -26,13 +26,41 @@
 @use "./box" Box Piece Span Line Gap NO_GAP floats placed inline contained blank flexes grids columned
 
 "What layout knows of the page"
-struct Pass
+struct LayoutMemo
+  width::Float64
+  cbh::Float64
+  forced::Float64
+  padding::NTuple{4,Float64}
+  border::NTuple{4,Float64}
+  margin::NTuple{4,Float64}
+  item::Bool
+  wide::Float64
+  high::Float64
+  mode::Symbol
+  height::Float64
+  sure::Float64
+  below::Gap
+  baseline::Float64
+  first::Float64
+  notch::NTuple{3,Float64}
+  pend_out::Vector{Box}
+  fixed_out::Vector{Box}
+end
+
+mutable struct Pass
   mode::Symbol                   # :standards, :limited or :quirks
   pending::Vector{Vector{Box}}   # the boxes with a place of their own that wait for the box that they're placed from
   wide::Float64                  # how wide the page is
   high::Float64                  # how high the window is, or NaN for a page that's as tall as its content
   fixed::Vector{Box}             # the boxes that are placed from the window
+  reused::Union{Base.IdSet{Box},Nothing}
+  layout_cache::Union{IdDict{Box,LayoutMemo},Nothing}
+  layout_skipped::Union{Base.IdSet{Box},Nothing}
+  paint_cache::Union{IdDict{Box,Any},Nothing}
+  in_reused::Int
 end
+Pass(mode, pending, wide, high, fixed) = Pass(mode, pending, wide, high, fixed, nothing, nothing, nothing, nothing, 0)
+Pass(mode, pending, wide, high, fixed, reused, lc, ls, pc) = Pass(mode, pending, wide, high, fixed, reused, lc, ls, pc, 0)
 
 face(s::Style) = font(s.family, s.size, s.weight, s.italic, s.stretch)
 
@@ -172,6 +200,8 @@ extent(b::Box, p::Pass; own=true) = begin
     hi = image_size(b, Inf)[1]
     lo = ispercent(s.width) || ispercent(s.maxwidth) || b.fills ? 0.0 : hi
     return (b.extent = (lo + pad, hi + pad))
+  elseif own && !isauto(s.width) && !iskey(s.width) && !ispercent(s.width)
+    # Fixed px width overrides content measurements below; skip recursing into children
   elseif flexes(b)
     row = s.flexdir in (:row, :row_reverse)
     kids = things(b)
@@ -456,11 +486,37 @@ that it's among. A block that keeps its own floats starts a flow of its own.
 content!(b::Box, p::Pass, flow::Flow, fx, fy) = begin
   s = b.style
   own = contained(b)
+  in_floats_empty = own || (isempty(flow.lefts) && isempty(flow.rights))
+  is_reused = p.layout_cache !== nothing && (p.in_reused > 0 || (p.reused !== nothing && b in p.reused))
+  if is_reused && in_floats_empty
+    m = get(p.layout_cache, b, nothing)
+    if m !== nothing && b.width == m.width && isequal(b.cbh, m.cbh) && isequal(b.forced, m.forced) &&
+       b.padding == m.padding && b.border == m.border && b.margin == m.margin && b.item == m.item &&
+       p.wide == m.wide && isequal(p.high, m.high) && p.mode == m.mode
+      b.height = m.height
+      b.sure = m.sure
+      b.below = m.below
+      b.baseline = m.baseline
+      b.first = m.first
+      b.notch = m.notch
+      isempty(m.pend_out) || isempty(p.pending) || append!(p.pending[end], m.pend_out)
+      isempty(m.fixed_out) || append!(p.fixed, m.fixed_out)
+      p.layout_skipped !== nothing && push!(p.layout_skipped, b)
+      return b
+    end
+  end
+  track_cache = p.layout_cache !== nothing && b.element !== nothing && b.kind == :block && !b.atomic
+  fl0 = track_cache ? length(flow.lefts) : 0
+  fr0 = track_cache ? length(flow.rights) : 0
+  anchor = anchors(b)
+  pend0 = (track_cache && !anchor && !isempty(p.pending)) ? length(p.pending[end]) : 0
+  fix0 = track_cache ? length(p.fixed) : 0
+  bumped_reused = is_reused && p.in_reused == 0
+  bumped_reused && (p.in_reused += 1)
   own && ((flow, fx, fy) = (Flow(), 0.0, 0.0))
   cx, cy = b.border[4] + b.padding[4], b.border[1] + b.padding[1]
   cw = max(0.0, b.width - chrome(b))
   vertical = down(b.padding) + down(b.border)
-  anchor = anchors(b)
   anchor && push!(p.pending, Box[])
   empty!(b.lines)
   b.baseline = b.first = NaN
@@ -502,6 +558,7 @@ content!(b::Box, p::Pass, flow::Flow, fx, fy) = begin
     h += Base.size(under)
     b.below = Gap(b.margin[3])
   end
+  content_h = h
   inner(l) = max(0.0, px(l, b.cbh) - (s.borderbox ? vertical : 0.0))
   if fixed
     # A cell is as tall as its content here. Its table makes it as tall as its style says, and its row.
@@ -513,9 +570,28 @@ content!(b::Box, p::Pass, flow::Flow, fx, fy) = begin
     b.kind == :cell || isauto(s.maxheight) || (ispercent(s.maxheight) && isnan(b.cbh)) || (h = min(h, inner(s.maxheight)))
     ispercent(s.minheight) && isnan(b.cbh) || (h = max(h, inner(s.minheight)))
   end
+  # Single-line form controls (<input>, <select>, non-flex/grid <button>) vertically center their content
+  if b.element !== nothing && b.element.tag in ("input", "select", "button") && !flexes(b) && !grids(b) && h > content_h + 0.01
+    lower!(b, (h - content_h) / 2)
+  end
   b.height = h + vertical
   if anchor
     over!(b, pop!(p.pending), p)
+  end
+  bumped_reused && (p.in_reused -= 1)
+  if track_cache
+    p.paint_cache !== nothing && delete!(p.paint_cache, b)
+    p.layout_skipped !== nothing && delete!(p.layout_skipped, b)
+    had_flow_out = !own && (length(flow.lefts) != fl0 || length(flow.rights) != fr0)
+    if in_floats_empty && !had_flow_out
+      pend_out = (!anchor && !isempty(p.pending) && length(p.pending[end]) > pend0) ? p.pending[end][pend0+1:end] : Box[]
+      fixed_out = length(p.fixed) > fix0 ? p.fixed[fix0+1:end] : Box[]
+      p.layout_cache[b] = LayoutMemo(b.width, b.cbh, b.forced, b.padding, b.border, b.margin, b.item,
+                                     p.wide, p.high, p.mode, b.height, b.sure, b.below, b.baseline, b.first, b.notch,
+                                     pend_out, fixed_out)
+    else
+      delete!(p.layout_cache, b)
+    end
   end
   b
 end
@@ -855,7 +931,11 @@ newline!(L::Liner; forced=false) = begin
       q.kind == :open ? push!(L.carried, q.box) : q.kind == :close && !isempty(L.carried) ? pop!(L.carried) : nothing
     end
   end
-  L.cur = Piece{Box}[]
+  if L.measure == :none
+    L.cur = Piece{Box}[]
+  else
+    empty!(L.cur)
+  end
   L.curw = 0.0
   L.content = false
   L.spaced = true
@@ -983,6 +1063,10 @@ end
 
 isideograph(c::Char) = '\u2e80' <= c <= '\u9fff' || '\uac00' <= c <= '\ud7af' || '\uf900' <= c <= '\ufaff' || '\uff00' <= c <= '\uffef' || '\U20000' <= c <= '\U3ffff'
 
+const SPACE_CHARS = Char[' ']
+const EMPTY_CHARS = Char[]
+const EMPTY_WIDTHS = Float64[]
+
 "Read the text of the box `t` into the line: its words, and its spaces as CSS keeps them"
 text!(L::Liner, t::Box) = begin
   s = t.style
@@ -991,37 +1075,58 @@ text!(L::Liner, t::Box) = begin
   collapse = s.whitespace in (:normal, :nowrap, :pre_line)
   newlines = s.whitespace in (:pre, :pre_wrap, :pre_line)
   wrap = wraps(s)
-  cs = collect(t.text)
-  n = length(cs)
+  txt = t.text
+  is_asc = isascii(txt)
+  n = is_asc ? ncodeunits(txt) : length(txt)
+  cs = is_asc ? EMPTY_CHARS : collect(txt)
   # The width of each letter is found once, in the run of text that it's in
-  length(t.advances) == n || (t.advances = advances(f, cs))
+  length(t.advances) == n || (t.advances = advances(f, txt))
+  adv = t.advances
   gap = space(f) + ls + ws
-  chars, widths, from = Char[], Float64[], 0
-  flush() = begin
-    isempty(chars) && return
-    q = text_piece(t, chars, widths, from)
-    push!(L.word, q)
-    L.wordw += q.width
-    chars, widths = Char[], Float64[]
-  end
-  for (i, ch) in enumerate(cs)
+  # During extent measurement (except `min` with `overflow-wrap: anywhere`), we only need word widths, not per-character arrays
+  thin = L.measure == :max || (L.measure == :min && s.wrap != :anywhere)
+  chars = thin ? EMPTY_CHARS : Char[]
+  widths = thin ? EMPTY_WIDTHS : Float64[]
+  word_w = 0.0
+  has_chars = false
+  from = 0
+  @inbounds for i in 1:n
+    ch = is_asc ? Char(codeunit(txt, i)) : cs[i]
     if ch == '\n' && newlines
-      flush()
+      if has_chars
+        q = thin ? Piece{Box}(:text, t, EMPTY_CHARS, EMPTY_WIDTHS, word_w, 0.0, 0.0, false, from) :
+                   Piece{Box}(:text, t, chars, widths, word_w, 0.0, 0.0, false, from)
+        push!(L.word, q)
+        L.wordw += word_w
+        if !thin
+          chars = Char[]; widths = Float64[]
+        end
+        word_w = 0.0; has_chars = false
+      end
       commit!(L)
       newline!(L; forced=true)
       continue
     elseif ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == '\f'
       if collapse
         L.spaced && continue
-        flush()
-        q = text_piece(t, [' '], [gap], i - 1; space=true)
+        if has_chars
+          q = thin ? Piece{Box}(:text, t, EMPTY_CHARS, EMPTY_WIDTHS, word_w, 0.0, 0.0, false, from) :
+                     Piece{Box}(:text, t, chars, widths, word_w, 0.0, 0.0, false, from)
+          push!(L.word, q)
+          L.wordw += word_w
+          if !thin
+            chars = Char[]; widths = Float64[]
+          end
+          word_w = 0.0; has_chars = false
+        end
+        q = Piece{Box}(:text, t, SPACE_CHARS, thin ? EMPTY_WIDTHS : Float64[gap], gap, 0.0, 0.0, true, i - 1)
         if wrap
           commit!(L)
           push!(L.cur, q)
-          L.curw += q.width
+          L.curw += gap
         else
           push!(L.word, q)
-          L.wordw += q.width
+          L.wordw += gap
         end
         L.spaced = true
       else
@@ -1029,40 +1134,85 @@ text!(L::Liner, t::Box) = begin
         if ch == '\t'
           # A tab goes on to the next stop: the stops are so many spaces apart, from the start of the line
           stop = s.tabsize * gap
-          at = wrap ? L.curw + L.wordw : L.curw + L.wordw + sum(widths; init=0.0)
-          w = stop > 0 ? stop - mod(at + (wrap ? sum(widths; init=0.0) : 0.0), stop) : 0.0
+          at = L.curw + L.wordw + word_w
+          w = stop > 0 ? stop - mod(at, stop) : 0.0
           w < 0.01 && (w = stop)
         end
         if wrap
-          flush()
+          if has_chars
+            q = thin ? Piece{Box}(:text, t, EMPTY_CHARS, EMPTY_WIDTHS, word_w, 0.0, 0.0, false, from) :
+                       Piece{Box}(:text, t, chars, widths, word_w, 0.0, 0.0, false, from)
+            push!(L.word, q)
+            L.wordw += word_w
+            if !thin
+              chars = Char[]; widths = Float64[]
+            end
+            word_w = 0.0; has_chars = false
+          end
           commit!(L)
-          push!(L.cur, text_piece(t, [' '], [w], i - 1; space=true))
+          push!(L.cur, Piece{Box}(:text, t, SPACE_CHARS, thin ? EMPTY_WIDTHS : Float64[w], w, 0.0, 0.0, true, i - 1))
           L.curw += w
           L.content = true
         else
-          isempty(chars) && (from = i - 1)
-          push!(chars, ' ')
-          push!(widths, w)
+          has_chars || (from = i - 1; has_chars = true)
+          if !thin
+            push!(chars, ' ')
+            push!(widths, w)
+          end
+          word_w += w
         end
         L.spaced = false
       end
       continue
     end
-    w = t.advances[i]
-    wide = wrap && isideograph(ch)
-    wide && (flush(); commit!(L))
-    isempty(chars) && (from = i - 1)
-    push!(chars, ch)
-    push!(widths, w + (w > 0 ? ls : 0.0))
+    w = adv[i]
+    cw = w + (w > 0 ? ls : 0.0)
+    wide = wrap && !is_asc && isideograph(ch)
+    if wide
+      if has_chars
+        q = thin ? Piece{Box}(:text, t, EMPTY_CHARS, EMPTY_WIDTHS, word_w, 0.0, 0.0, false, from) :
+                   Piece{Box}(:text, t, chars, widths, word_w, 0.0, 0.0, false, from)
+        push!(L.word, q)
+        L.wordw += word_w
+        if !thin
+          chars = Char[]; widths = Float64[]
+        end
+        word_w = 0.0; has_chars = false
+      end
+      commit!(L)
+    end
+    has_chars || (from = i - 1; has_chars = true)
+    if !thin
+      push!(chars, ch)
+      push!(widths, cw)
+    end
+    word_w += cw
     L.spaced = false
     # A line can break after a hyphen in a word, and at a space of no width or a hyphen that only shows at a break
     if wrap && (wide || s.wrap == :all || ch == '\u200b' || ch == '\u00ad' ||
-                (ch == '-' && i > 1 && i < n && (isletter(cs[i-1]) || isdigit(cs[i-1])) && isletter(cs[i+1])))
-      flush()
+                (ch == '-' && i > 1 && i < n &&
+                 (let pc = is_asc ? Char(codeunit(txt, i - 1)) : cs[i - 1]; isletter(pc) || isdigit(pc) end) &&
+                 isletter(is_asc ? Char(codeunit(txt, i + 1)) : cs[i + 1])))
+      if has_chars
+        q = thin ? Piece{Box}(:text, t, EMPTY_CHARS, EMPTY_WIDTHS, word_w, 0.0, 0.0, false, from) :
+                   Piece{Box}(:text, t, chars, widths, word_w, 0.0, 0.0, false, from)
+        push!(L.word, q)
+        L.wordw += word_w
+        if !thin
+          chars = Char[]; widths = Float64[]
+        end
+        word_w = 0.0; has_chars = false
+      end
       commit!(L)
     end
   end
-  flush()
+  if has_chars
+    q = thin ? Piece{Box}(:text, t, EMPTY_CHARS, EMPTY_WIDTHS, word_w, 0.0, 0.0, false, from) :
+               Piece{Box}(:text, t, chars, widths, word_w, 0.0, 0.0, false, from)
+    push!(L.word, q)
+    L.wordw += word_w
+  end
+  nothing
 end
 
 "Read the inline box, the text or the box `k` into the line"
@@ -1408,6 +1558,7 @@ end
 
 "True when what's in `k` needs to be laid out again when `k` is made taller: something in it takes its height from `k`'s"
 deep(k::Box) = flexes(k) || grids(k) || columned(k) || k.kind == :table ||
+               (k.element !== nothing && k.element.tag in ("input", "select", "button")) ||
                any(c -> ispercent(c.style.height) || ispercent(c.style.minheight) || (c.element === nothing && deep(c)), k.children)
 
 "Make `k` as tall as `tall` px, with its border: lay it out again only when what's in it needs that"
@@ -1487,12 +1638,23 @@ flex!(b::Box, p::Pass, cw, sure) = begin
     known(l) = !isauto(l) && !iskey(l) && !(ispercent(l) && isnan(of))
     use = isauto(ks.basis) ? (row ? ks.width : ks.height) : ks.basis
     if row
-      a, z = extent(k, p)
+      need_az = !known(use) || iskey(ks.minwidth)
+      a, z = need_az ? extent(k, p) : (0.0, 0.0)
       base = known(use) ? inside(use) : z - edge
       # With no least width said, a thing shrinks to its content, though its style gives it a width
-      content = k.kind == :image ? a : extent(k, p; own=false)[1]
-      lo = isauto(ks.minwidth) ? (tight(k) ? 0.0 : min(content - edge, known(ks.width) ? inside(ks.width) : Inf, known(ks.maxwidth) ? inside(ks.maxwidth) : Inf)) :
-           iskey(ks.minwidth) ? (ks.minwidth.how == :max_content ? z - edge : a - edge) : inside(ks.minwidth)
+      lo = if isauto(ks.minwidth)
+        if tight(k) || (isauto(ks.basis) && known(ks.width) && ks.shrink == 0)
+          0.0
+        else
+          same_as_own = k.kind == :image || ((isauto(ks.width) || ispercent(ks.width)) && (isauto(ks.maxwidth) || ispercent(ks.maxwidth)))
+          content = same_as_own ? (need_az ? a : extent(k, p)[1]) : extent(k, p; own=false)[1]
+          min(content - edge, known(ks.width) ? inside(ks.width) : Inf, known(ks.maxwidth) ? inside(ks.maxwidth) : Inf)
+        end
+      elseif iskey(ks.minwidth)
+        ks.minwidth.how == :max_content ? z - edge : a - edge
+      else
+        inside(ks.minwidth)
+      end
       hi = isauto(ks.maxwidth) || iskey(ks.maxwidth) ? Inf : inside(ks.maxwidth)
     else
       # Down the box, a thing's length is its height, which its width decides: so its width comes first
@@ -1869,11 +2031,41 @@ size_tracks(tracks::Vector{Track}, wants, avail, gap; fill=true) = begin
   base
 end
 
+"True when `size_tracks` can actually consult the intrinsic extent of an item spanning `c:(c+cs-1)`"
+function spot_needs_extent(cols::Vector{Track}, c::Int, cs::Int, definite::Bool)
+  n = length(cols)
+  if cs == 1
+    t = cols[c]
+    min_fixed = t.min.kind == :length && (definite || !ispercent(t.min.len))
+    max_fixed = (t.max.kind == :length && (definite || !ispercent(t.max.len))) || (definite && t.max.kind == :fr)
+    return !(min_fixed && max_fixed)
+  else
+    hi_c = min(n, c + cs - 1)
+    if definite
+      for j in c:hi_c
+        cols[j].max.kind == :fr && return false
+      end
+    end
+    for j in c:hi_c
+      t = cols[j]
+      min_fixed = t.min.kind == :length && (definite || !ispercent(t.min.len))
+      max_fixed = t.max.kind == :length && (definite || !ispercent(t.max.len))
+      (min_fixed && max_fixed) || return true
+    end
+    return false
+  end
+end
+
 "How narrow a grid can be, and how wide it would like to be, without its padding and border"
 grid_extent(b::Box, p::Pass) = begin
   spots, cols, _ = arrange(b, Inf, NaN)
   gap = gaps(b, 0.0)[2]
-  wants = [(sp.c, sp.cs, outer_extent(sp.box, p)...) for sp in spots]
+  wants = Vector{Tuple{Int,Int,Float64,Float64}}(undef, length(spots))
+  @inbounds for i in eachindex(spots)
+    sp = spots[i]
+    lo, hi = spot_needs_extent(cols, sp.c, sp.cs, false) ? outer_extent(sp.box, p) : (0.0, 0.0)
+    wants[i] = (sp.c, sp.cs, lo, hi)
+  end
   between = gap * max(0, length(cols) - 1)
   (sum(size_tracks(cols, wants, 0.0, gap; fill=false); init=0.0) + between, sum(size_tracks(cols, wants, Inf, gap); init=0.0) + between)
 end
@@ -1905,14 +2097,21 @@ grid!(b::Box, p::Pass, cw, sure) = begin
   cx, cy = b.border[4] + b.padding[4], b.border[1] + b.padding[1]
   # A box with a place of its own stays in the grid's padding, as if it were the grid's only thing
   foreach(k -> placed(k) && (wait!(p, k, b.border[4], b.border[1]); k.lone = (b, lone_place(b, k)...)), b.children)
-  rowgap, colgap = gaps(b, cw)
+  rowgap0, colgap0 = gaps(b, cw)
   spots, cols, rows = arrange(b, cw, sure)
-  wide = size_tracks(cols, [(sp.c, sp.cs, outer_extent(sp.box, p)...) for sp in spots], cw, colgap; fill=s.justify in (:normal, :stretch))
-  colx, colgap = track_starts(wide, colgap, cw, s.justify)
+  def_cw = isfinite(cw)
+  col_wants = Vector{Tuple{Int,Int,Float64,Float64}}(undef, length(spots))
+  @inbounds for i in eachindex(spots)
+    sp = spots[i]
+    lo, hi = spot_needs_extent(cols, sp.c, sp.cs, def_cw) ? outer_extent(sp.box, p) : (0.0, 0.0)
+    col_wants[i] = (sp.c, sp.cs, lo, hi)
+  end
+  wide = size_tracks(cols, col_wants, cw, colgap0; fill=s.justify in (:normal, :stretch))
+  colx, colgap = track_starts(wide, colgap0, cw, s.justify)
   span(starts, sizes, gap, i, n) = starts[min(end, i + n - 1)] + sizes[min(end, i + n - 1)] - starts[i]
   # A row whose height the style gives is known before what's in it is laid out
   said(sp) = all(t -> t.min.kind == :length && t.max.kind == :length && t.min.len == t.max.len && !ispercent(t.max.len), rows[sp.r:sp.r+sp.rs-1]) ?
-             sum(px(t.max.len) for t in rows[sp.r:sp.r+sp.rs-1]) + rowgap * (sp.rs - 1) : NaN
+             sum(px(t.max.len) for t in rows[sp.r:sp.r+sp.rs-1]) + rowgap0 * (sp.rs - 1) : NaN
   # Across its area, a thing is as wide as the area, or as its content when its style places it at a side
   across_of(k) = (j = k.style.justifyself; j == :auto && (j = s.justifyitems); j == :normal ? (k.kind == :image ? :start : :stretch) : j)
   for sp in spots
@@ -1944,10 +2143,32 @@ grid!(b::Box, p::Pass, cw, sure) = begin
       content!(k, p, Flow(), 0.0, 0.0)
     end
   end
-  tall = size_tracks(rows, [(sp.r, sp.rs, sp.box.height + down(sp.box.margin), sp.box.height + down(sp.box.margin)) for sp in spots], isnan(sure) ? Inf : sure, rowgap;
-                     fill=s.aligncontent in (:normal, :stretch))
-  total = sum(tall; init=0.0) + rowgap * max(0, length(tall) - 1)
-  rowy, rowgap = track_starts(tall, rowgap, isnan(sure) ? total : sure, s.aligncontent)
+  row_min(k::Box) = begin
+    ks = k.style
+    lo = if isauto(ks.minheight)
+      tight(k) ? 0.0 : k.height
+    elseif ispercent(ks.minheight) && isnan(k.cbh)
+      0.0
+    else
+      edge = down(k.padding) + down(k.border)
+      max(0.0, px(ks.minheight, k.cbh) + (ks.borderbox ? 0.0 : edge))
+    end
+    lo + down(k.margin)
+  end
+  row_wants = [(sp.r, sp.rs, row_min(sp.box), sp.box.height + down(sp.box.margin)) for sp in spots]
+  fill_rows = s.aligncontent in (:normal, :stretch)
+  tall = size_tracks(rows, row_wants, isnan(sure) ? Inf : sure, rowgap0; fill=fill_rows)
+  total = sum(tall; init=0.0) + rowgap0 * max(0, length(tall) - 1)
+  vertical = down(b.padding) + down(b.border)
+  inner(l) = max(0.0, px(l, b.cbh) - (s.borderbox ? vertical : 0.0))
+  least = ispercent(s.minheight) && isnan(b.cbh) ? 0.0 : inner(s.minheight)
+  most = isauto(s.maxheight) || (ispercent(s.maxheight) && isnan(b.cbh)) ? Inf : inner(s.maxheight)
+  far = isnan(sure) ? bound(total, least, most) : sure
+  if isnan(sure) && abs(far - total) > 0.01
+    tall = size_tracks(rows, row_wants, far, rowgap0; fill=fill_rows)
+    total = sum(tall; init=0.0) + rowgap0 * max(0, length(tall) - 1)
+  end
+  rowy, rowgap = track_starts(tall, rowgap0, far, s.aligncontent)
   for sp in spots
     k = sp.box
     ks = k.style
@@ -2423,8 +2644,8 @@ Lay out the page whose <html> element has the box `root`, `wide` px wide.
 high the window that the page is seen through is, or NaN for a page that's
 as tall as its content. It gives how tall the page is.
 """
-layout!(root::Box, wide, mode::Symbol=:standards; high=NaN) = begin
-  p = Pass(mode, Vector{Box}[], Float64(wide), Float64(high), Box[])
+layout!(root::Box, wide, mode::Symbol=:standards; high=NaN, reused=nothing, layout_cache=nothing, layout_skipped=nothing, paint_cache=nothing) = begin
+  p = Pass(mode, Vector{Box}[], Float64(wide), Float64(high), Box[], reused, layout_cache, layout_skipped, paint_cache)
   root.cbh = p.high
   block_width!(root, Float64(wide), p)
   root.x, root.y = root.margin[4], root.margin[1]

@@ -62,10 +62,12 @@
 # file the three things that need a layout: `place`, `at` and `computed`.
 
 @use Random: RandomDevice
+@use Base64: base64decode
 @use "./jsc" => JS
 @use "./jsc" Context Object ScriptError Raw
-@use "./dom" Node Element Text Document document attr text VOID RAW
-@use "./css" selectors matches resolve media DARK declarations
+@use "./dom" Node Element Text Document document attr text VOID RAW shadow shadow_host set_shadow! set_shadow_adopted! attr_order
+@use "./css" selectors matches resolve media DARK REDUCED_MOTION declarations
+@use "./style" dirty_el! dirty_self! dirty_attr! dirty_subtree! dirty_children!
 using Base.ScopedValues: with
 @use "./form" sent
 @use "./window" WINDOW
@@ -121,6 +123,43 @@ mutable struct Scripts
   composited::Vector{Element}    # elements whose inline style only changed transform/opacity
 end
 
+const VISUAL_DIRTY = WeakKeyDict{Scripts,Bool}()
+
+const VISUAL_ATTRS = Set{String}([
+  "src", "href", "value", "checked", "disabled", "selected", "open", "hidden", "placeholder",
+  "type", "rows", "cols", "width", "height", "colspan", "rowspan", "dir", "align", "valign",
+  "size", "viewbox", "d", "fill", "stroke", "cx", "cy", "r", "rx", "ry", "x", "y", "x1", "y1",
+  "x2", "y2", "points", "transform", "stroke-width", "stroke-linecap", "stroke-linejoin",
+  "stroke-dasharray", "stroke-dashoffset", "opacity", "fill-opacity", "stroke-opacity",
+  "clip-path", "preserveaspectratio", "alt", "start", "reversed", "media", "rel", "poster",
+  "controls", "loop", "autoplay", "muted", "content", "name",
+])
+
+const VISUAL_TAGS = Set{String}([
+  "style", "link", "svg", "path", "circle", "rect", "line", "polyline", "polygon", "ellipse",
+  "g", "defs", "use", "clippath", "mask", "lineargradient", "radialgradient", "stop", "text",
+  "tspan", "input", "textarea", "select", "option", "img", "video", "canvas", "iframe",
+  "meta", "base",
+])
+
+const SVG_PAINT_ATTRS = Set{String}([
+  "d", "pathlength", "stroke-dashoffset", "stroke-dasharray", "stroke-width", "stroke", "fill",
+  "fill-opacity", "stroke-opacity", "opacity", "transform", "cx", "cy", "r", "rx", "ry",
+  "x", "y", "x1", "y1", "x2", "y2", "points", "stroke-linecap", "stroke-linejoin", "stroke-miterlimit",
+  "fill-rule", "clip-rule", "offset", "stop-color", "stop-opacity",
+])
+const SVG_ATTR_DIRTY = WeakKeyDict{Scripts,Vector{Tuple{Element,String,Union{String,Nothing}}}}()
+
+function enclosing_svg(e::Element)
+  p = e.parent
+  for _ in 1:12
+    p === nothing && return nothing
+    p.tag == "svg" && return p
+    p = p.parent
+  end
+  nothing
+end
+
 # No more lines than this are kept in the log: a script in a loop can print for ever
 const LINES = 1000
 # How many ms pass before a file that's on its way is asked for again
@@ -131,12 +170,17 @@ A JavaScript world for the page of `doc`. `load(address)` gives the bytes or
 the text of a file, or nothing. `base` is the address of the page. `limit` is
 how many seconds a script may run before it's stopped.
 """
+const HAS_PARENT = WeakKeyDict{Scripts,Bool}()
+const ON_POST_PARENT = WeakKeyDict{Scripts,Function}()
+const ON_POST_FRAME = WeakKeyDict{Scripts,Function}()
+
 Scripts(doc::Document; load=address -> nothing, base="", say=(level, text) -> nothing, limit=10,
         place=e -> NTuple{4,Float64}[], at=(x, y) -> nothing, computed=(e, name) -> nothing, window=() -> (1024.0, 768.0),
-        scroll=(y...) -> 0.0, go=nothing, focused=e -> nothing, allowed=address -> true) = begin
+        scroll=(y...) -> 0.0, go=nothing, focused=e -> nothing, allowed=address -> true, has_parent::Bool=false) = begin
   s = Scripts(Context(; limit), doc, Dict{Int,Node}(), IdDict{Node,Int}(), 0, 0, false, Tuple{Symbol,String}[], say, load, String(base),
               place, at, computed, window, Dict{String,Object}(), IdDict{Element,Bool}(), IdDict{Element,Element}(), Dict{String,Any}(), time(),
               scroll, go, focused, allowed, Element[], Modules(limit), false, false, Element[])
+  has_parent && (HAS_PARENT[s] = true)
   apart!(s, doc.root)
   made = JS.evaluate(s.js, WINDOW; name="window.js")(natives(s), snapshot(s, Node[doc.root]))
   s.kept = length(s.nodes)
@@ -149,12 +193,12 @@ Scripts(doc::Document; load=address -> nothing, base="", say=(level, text) -> no
       got === :waiting ? false : got === true ? address : error(got)
     end,
     "resolve" => (name, from) -> something(module_address(s, name, from), name)))
-  for name in ("tick", "waiting", "click", "fire", "crossing", "script", "ready", "alive", "rejected", "focus", "input", "submit", "locked", "unlock", "flush", "select")
+  for name in ("tick", "waiting", "click", "fire", "crossing", "script", "ready", "alive", "rejected", "focus", "input", "submit", "locked", "unlock", "flush", "select", "deliverMessage")
     s.hooks[name] = made[name]
   end
   JS.unhandled!(s.js, s.hooks["rejected"])
   # A <canvas> that a script can draw on: see context.jl
-  s.hooks["ending"] = Drawing.start!(s.js; node=id -> element(s, id), load=address -> s.load(resolve(home(s), address)), now=() -> time() - s.started, changed=() -> (s.changed = true; s.full_changed = true))
+  s.hooks["ending"] = Drawing.start!(s.js; node=id -> element(s, id), load=address -> s.load(resolve(home(s), address)), now=() -> time() - s.started, changed=() -> (s.changed = true; s.full_changed = true; VISUAL_DIRTY[s] = true))
   s
 end
 
@@ -205,8 +249,14 @@ home(s::Scripts) = isempty(s.doc.base) ? s.base : resolve(s.base, s.doc.base)
 
 "True when `n` is in the page, and not in a tree that only a script holds"
 connected(s::Scripts, n::Node) = begin
-  while n.parent !== nothing
-    n = n.parent
+  while true
+    if n.parent !== nothing
+      n = n.parent
+    elseif n isa Element && (h = shadow_host(n)) !== nothing
+      n = h
+    else
+      break
+    end
   end
   n === s.doc.root
 end
@@ -304,10 +354,10 @@ parsed(s::Scripts, html::AbstractString, inside::Union{Element,Nothing}) = begin
   # In an <svg> or a <math>, a tag that ends with `/>` has nothing in it. The reader knows that only inside one.
   outer = foreign(inside)
   outer === nothing || ((open, deep) = ("<$outer>", 1))
-  doc = document((s.doc.mode == :quirks ? "" : "<!DOCTYPE html>") * "<body>" * open * html)
+  doc = document((s.doc.mode == :quirks ? "" : "<!DOCTYPE html>") * "<body>" * open * html; comments=true)
   from = doc.body
   for _ in 1:deep
-    i = findfirst(c -> c isa Element, from.children)
+    i = findfirst(c -> c isa Element && c.tag != "#comment", from.children)
     i === nothing && break
     from = from.children[i]
   end
@@ -393,8 +443,24 @@ snapshot(s::Scripts, nodes::AbstractVector{<:Node}) = begin
       cid = e.tag == "template" && haskey(s.contents, e) ? number(s, s.contents[e]) : 0
       push!(nums, id, 1, parent_id, length(e.attrs), cid)
       push!(strs, e.tag)
-      for (ak, av) in e.attrs
-        push!(strs, ak, av)
+      ord = attr_order(e)
+      if ord === nothing
+        for (ak, av) in e.attrs
+          push!(strs, ak, av)
+        end
+      else
+        emitted = 0
+        for ak in ord
+          av = get(e.attrs, ak, nothing)
+          av === nothing && continue
+          push!(strs, ak, av)
+          emitted += 1
+        end
+        if emitted < length(e.attrs)
+          for (ak, av) in e.attrs
+            ak in ord || push!(strs, ak, av)
+          end
+        end
       end
       for c in e.children
         emit(c, id)
@@ -419,24 +485,30 @@ snapshot(s::Scripts, nodes::AbstractVector{<:Node}) = begin
   Any[nums, strs]
 end
 
-"True when `old_s -> new_s` inline style mutation ONLY updates `transform` and/or `opacity` (eligible for compositor fast path)"
+"True when `old_s -> new_s` inline style mutation ONLY updates `transform`, `transform-origin`, `opacity`, `filter`, and/or `will-change` (eligible for compositor fast path)"
 function compositor_only_style(old_s::String, new_s::String)
   old_s == new_s && return true
   old_decls = isempty(old_s) ? () : declarations(old_s)
   new_decls = isempty(new_s) ? () : declarations(new_s)
   old_other = Dict{String,Tuple{String,Bool}}()
-  old_has_tr = false; old_has_op = false
+  old_has_tr = false; old_has_op = false; old_has_to = false; old_has_flt = false
   for d in old_decls
     if d.name == "transform"
       old_has_tr = true
     elseif d.name == "opacity"
       old_has_op = true
+    elseif d.name == "transform-origin"
+      old_has_to = true
+    elseif d.name == "filter"
+      old_has_flt = true
+    elseif d.name == "will-change"
+      continue
     else
       old_other[d.name] = (d.value, d.important)
     end
   end
   new_other = Dict{String,Tuple{String,Bool}}()
-  new_has_tr = false; new_has_op = false
+  new_has_tr = false; new_has_op = false; new_has_to = false; new_has_flt = false
   for d in new_decls
     if d.name == "transform"
       (d.important || occursin("var(", d.value) || occursin("env(", d.value) || occursin("em", d.value)) && return false
@@ -444,13 +516,20 @@ function compositor_only_style(old_s::String, new_s::String)
     elseif d.name == "opacity"
       (d.important || occursin("var(", d.value) || occursin("env(", d.value)) && return false
       new_has_op = true
+    elseif d.name == "transform-origin"
+      (d.important || occursin("var(", d.value) || occursin("env(", d.value) || occursin("em", d.value)) && return false
+      new_has_to = true
+    elseif d.name == "filter"
+      (d.important || occursin("var(", d.value) || occursin("env(", d.value) || occursin("em", d.value)) && return false
+      new_has_flt = true
+    elseif d.name == "will-change"
+      continue
     else
       new_other[d.name] = (d.value, d.important)
     end
   end
-  # If transform or opacity was removed, fall back to full layout so stylesheet rules take back over cleanly
-  ((old_has_tr && !new_has_tr) || (old_has_op && !new_has_op)) && return false
-  (new_has_tr || new_has_op) || return false
+  # If transform, opacity, filter, or transform-origin was removed, fall back to full layout so stylesheet rules take back over cleanly
+  ((old_has_tr && !new_has_tr) || (old_has_op && !new_has_op) || (old_has_to && !new_has_to) || (old_has_flt && !new_has_flt)) && return false
   old_other == new_other
 end
 
@@ -487,61 +566,114 @@ replay!(s::Scripts, c::Context, a) = begin
       pid = Int(unsafe_load(ops, i)); cid = Int(unsafe_load(ops, i + 1)); bid = Int(unsafe_load(ops, i + 2)); i += 3
       p = element(s, pid)
       ch = node(s, cid)
-      was = !s.full_changed && ch.parent !== nothing && connected(s, ch)
+      old_p = ch.parent
+      was = !s.full_changed && old_p !== nothing && connected(s, ch)
+      old_p isa Element && dirty_subtree!(s.doc.root, old_p)
       detach!(ch)
       ch.parent = p
       if bid == 0
-        push!(p.children, ch)
+        if p === s.doc.body
+          prev_last = findlast(k -> k isa Element, p.children)
+          push!(p.children, ch)
+          dirty_self!(s.doc.root, p)
+          prev_last === nothing || dirty_subtree!(s.doc.root, p.children[prev_last]::Element)
+          ch isa Element && dirty_subtree!(s.doc.root, ch)
+        else
+          push!(p.children, ch)
+          dirty_subtree!(s.doc.root, p)
+        end
       else
         b = node(s, bid)
         idx = something(findfirst(k -> k === b, p.children), length(p.children) + 1)
         insert!(p.children, idx, ch)
+        if p === s.doc.body
+          dirty_children!(s.doc.root, p)
+          ch isa Element && dirty_subtree!(s.doc.root, ch)
+        else
+          dirty_subtree!(s.doc.root, p)
+        end
       end
       if was || s.full_changed || connected(s, p)
         s.changed = true
         s.full_changed = true
+        VISUAL_DIRTY[s] = true
       end
     elseif op == OP_REMOVE
       cid = Int(unsafe_load(ops, i)); i += 1
       ch = node(s, cid)
-      was = !s.full_changed && ch.parent !== nothing && connected(s, ch)
+      old_p = ch.parent
+      was = old_p !== nothing && (!s.full_changed || !get(VISUAL_DIRTY, s, false)) && connected(s, ch)
+      was_body_tail = old_p === s.doc.body && !isempty(old_p.children) && old_p.children[end] === ch
       detach!(ch)
+      if was_body_tail
+        dirty_self!(s.doc.root, old_p)
+        new_last = findlast(k -> k isa Element, old_p.children)
+        new_last === nothing || dirty_subtree!(s.doc.root, old_p.children[new_last]::Element)
+      elseif old_p === s.doc.body
+        dirty_children!(s.doc.root, old_p)
+      elseif old_p isa Element
+        dirty_subtree!(s.doc.root, old_p)
+      end
       if was
         s.changed = true
         s.full_changed = true
+        VISUAL_DIRTY[s] = true
       end
     elseif op == OP_SET_ATTR
       id = Int(unsafe_load(ops, i)); i += 1
       e = element(s, id)
       k = nextstr()
       new_val = nextstr()
-      old_val = k == "style" && !s.full_changed ? get(e.attrs, "style", "") : ""
+      prev_val = get(e.attrs, k, nothing)
+      if prev_val !== nothing && prev_val == new_val
+        continue
+      end
+      old_val = prev_val === nothing ? "" : prev_val
       e.attrs[k] = new_val
+      dirty_attr!(s.doc.root, e, k)
       if connected(s, e)
         if k == "style" && !s.full_changed && compositor_only_style(old_val, new_val)
           s.changed = true
           any(x -> x === e, s.composited) || push!(s.composited, e)
+        elseif !s.full_changed && k in SVG_PAINT_ATTRS && enclosing_svg(e) !== nothing
+          s.changed = true
+          push!(get!(() -> Tuple{Element,String,Union{String,Nothing}}[], SVG_ATTR_DIRTY, s), (e, k, new_val))
         else
           s.changed = true
           s.full_changed = true
+          (k in VISUAL_ATTRS || e.tag in VISUAL_TAGS) && (VISUAL_DIRTY[s] = true)
         end
       end
     elseif op == OP_REMOVE_ATTR
       id = Int(unsafe_load(ops, i)); i += 1
       e = element(s, id)
-      delete!(e.attrs, nextstr())
-      if !s.full_changed && connected(s, e)
-        s.changed = true
-        s.full_changed = true
+      ak = nextstr()
+      haskey(e.attrs, ak) || continue
+      delete!(e.attrs, ak)
+      dirty_attr!(s.doc.root, e, ak)
+      if connected(s, e)
+        if !s.full_changed && ak in SVG_PAINT_ATTRS && enclosing_svg(e) !== nothing
+          s.changed = true
+          push!(get!(() -> Tuple{Element,String,Union{String,Nothing}}[], SVG_ATTR_DIRTY, s), (e, ak, nothing))
+        else
+          s.changed = true
+          s.full_changed = true
+          (ak in VISUAL_ATTRS || e.tag in VISUAL_TAGS) && (VISUAL_DIRTY[s] = true)
+        end
       end
     elseif op == OP_SET_DATA
       id = Int(unsafe_load(ops, i)); i += 1
       nd = node(s, id)
       v = nextstr()
+      if nd isa Text && nd.text == v
+        continue
+      end
       nd isa Text ? (nd.text = v) : (nd.attrs["data"] = v)
-      if !s.full_changed && connected(s, nd)
+      nd.parent isa Element && dirty_el!(s.doc.root, nd.parent)
+      if connected(s, nd)
         s.changed = true
         s.full_changed = true
+        VISUAL_DIRTY[s] = true
       end
     elseif op == OP_SET_TEXT
       id = Int(unsafe_load(ops, i)); tid = Int(unsafe_load(ops, i + 1)); i += 2
@@ -553,9 +685,11 @@ replay!(s::Scripts, c::Context, a) = begin
         register!(s, tid, t)
         push!(e.children, t)
       end
-      if !s.full_changed && connected(s, e)
+      dirty_subtree!(s.doc.root, e)
+      if connected(s, e)
         s.changed = true
         s.full_changed = true
+        VISUAL_DIRTY[s] = true
       end
     elseif op == OP_SET_CONTENT
       tid = Int(unsafe_load(ops, i)); fid = Int(unsafe_load(ops, i + 1)); i += 2
@@ -580,9 +714,11 @@ natives(s::Scripts) = begin
       e = element(s, Int(JS.number(c, a[1])))
       new = parsed(s, JS.text(c, a[2]), e)
       refill!(e, new)
-      if !s.full_changed && connected(s, e)
+      dirty_subtree!(s.doc.root, e)
+      if connected(s, e)
         s.changed = true
         s.full_changed = true
+        VISUAL_DIRTY[s] = true
       end
       snapshot(s, new)
     end),
@@ -618,7 +754,7 @@ natives(s::Scripts) = begin
     "hit" => Raw((c, a) -> number(s, s.at(JS.number(c, a[1]), JS.number(c, a[2])))),
     "window" => () -> (w = s.window(); [w[1], w[2]]),
     "computed" => Raw((c, a) -> (e = element(s, Int(JS.number(c, a[1]))); connected(s, e) ? s.computed(e, JS.text(c, a[2])) : nothing)),
-    "media" => query -> (w = s.window(); with(() -> media(query, w[1], w[2]), DARK => length(w) > 2 && w[3] === true)),
+    "media" => query -> (w = s.window(); with(() -> media(query, w[1], w[2]), DARK => length(w) > 2 && w[3] === true, REDUCED_MOTION => false)),
     "scroll" => Raw((c, a) -> Float64(s.scroll())),
     "scrollTo" => Raw((c, a) -> (s.scroll(JS.number(c, a[1])); nothing)),
     "go" => address -> (go!(s, resolve(home(s), address)); nothing),
@@ -631,16 +767,110 @@ natives(s::Scripts) = begin
       found = loaded(s, address)
       found === :waiting ? false : found === nothing || s.allowed(resolve(home(s), address)) ? found : nothing
     end,
+    "loadImage" => address -> begin
+      src = strip(String(address))
+      isempty(src) && return nothing
+      startswith(lowercase(src), "data:") && return true
+      resolved = resolve(home(s), src)
+      found = s.load(resolved)
+      found === :waiting ? false : found === nothing ? nothing : true
+    end,
+    "fetch" => (address, headers, method="GET", body=nothing) -> begin
+      resolved = resolve(home(s), address)
+      hdrs = headers isa AbstractVector ? String[string(h) for h in headers] : String[]
+      m = uppercase(String(method))
+      b = body === nothing ? nothing : String(body)
+      if applicable(s.load, resolved, hdrs, m, b)
+        found = s.load(resolved, hdrs, m, b)
+        found === :waiting && return false
+        found === nothing && return nothing
+        return Dict{String,Any}("text" => found.text, "type" => found.type, "url" => found.url, "status" => found.status)
+      end
+      if m == "GET" && b === nothing && applicable(s.load, resolved, hdrs)
+        found = s.load(resolved, hdrs)
+        found === :waiting && return false
+        found === nothing && return nothing
+        return Dict{String,Any}("text" => found.text, "type" => found.type, "url" => found.url, "status" => found.status)
+      end
+      (m != "GET" && m != "HEAD") && return nothing
+      found = loaded(s, address)
+      found === :waiting && return false
+      (found === nothing || !s.allowed(resolved)) && return nothing
+      Dict{String,Any}("text" => found, "type" => "", "url" => resolved, "status" => 200)
+    end,
     "resolve" => address -> isempty(address) ? home(s) : resolve(home(s), address),
     "join" => (base, address) -> resolve(base, address),
     "now" => Raw((c, a) -> 1000.0 * (time() - s.started)),
     "run" => id -> (run!(s, element(s, id)); nothing),
+    "attachShadow" => (host_id, root_id) -> begin
+      h = element(s, host_id)
+      r = element(s, root_id)
+      set_shadow!(h, r)
+      if connected(s, h)
+        s.changed = true
+        s.full_changed = true
+        dirty_subtree!(s.doc.root, h)
+      end
+      nothing
+    end,
+    "setShadowAdopted" => (root_id, css_text) -> begin
+      r = element(s, root_id)
+      set_shadow_adopted!(r, String(css_text))
+      h = shadow_host(r)
+      if h !== nothing && connected(s, h)
+        s.changed = true
+        s.full_changed = true
+        dirty_subtree!(s.doc.root, h)
+      end
+      nothing
+    end,
+    "hasParent" => () -> get(HAS_PARENT, s, false),
+    "postParent" => (data_json, target_origin) -> begin
+      cb = get(ON_POST_PARENT, s, nothing)
+      cb === nothing || cb(String(data_json), String(target_origin))
+      nothing
+    end,
+    "postFrame" => (frame_id, data_json, target_origin) -> begin
+      cb = get(ON_POST_FRAME, s, nothing)
+      cb === nothing || cb(element(s, frame_id), String(data_json), String(target_origin))
+      nothing
+    end,
     "random" => n -> Int.(rand(RandomDevice(), UInt8, Int(n))),
   )
 end
 
 "The text of the file at `address`, which is from the page's address, or nothing. It's `:waiting` for a file that's on its way."
 loaded(s::Scripts, address::AbstractString) = begin
+  if startswith(lowercase(address), "data:")
+    m = match(r"^data:[^,]*?(;base64)?,(.*)$"is, address)
+    m === nothing && return nothing
+    return try
+      if m[1] !== nothing
+        String(base64decode(replace(m[2], r"\s" => "")))
+      else
+        # Percent-decode UTF-8 bytes
+        raw = m[2]
+        bytes = UInt8[]
+        i = 1
+        n = ncodeunits(raw)
+        while i <= n
+          if codeunit(raw, i) == UInt8('%') && i + 2 <= n
+            b = tryparse(UInt8, raw[i+1:i+2], base=16)
+            if b !== nothing
+              push!(bytes, b)
+              i += 3
+              continue
+            end
+          end
+          push!(bytes, codeunit(raw, i))
+          i += 1
+        end
+        String(bytes)
+      end
+    catch
+      nothing
+    end
+  end
   found = s.load(resolve(home(s), address))
   found === nothing || found === :waiting ? found : found isa AbstractString ? String(found) : String(copy(found))
 end
@@ -727,8 +957,10 @@ step!(s::Scripts) = begin
   if s.unready && !any(ismodule, s.pending)
     s.unready = false
     guarded(() -> s.hooks["ready"](), s)
+    flush!(s)
   end
   wait = guarded(() -> s.hooks["tick"](1000 * (time() - s.started)), s, -1.0)
+  flush!(s)
   length(s.nodes) > 2 * s.kept + 2000 && sweep!(s)
   isempty(s.pending) || (wait = wait < 0 ? PATIENCE : min(wait, PATIENCE))
   wait < 0 ? nothing : wait / 1000
@@ -746,31 +978,31 @@ Tell the page's scripts of a click on `e`, at the point `(x, y)` of the page.
 False when a script said that the click should do no more, as for a link that
 the script follows itself.
 """
-click!(s::Scripts, e::Union{Element,Nothing}, x=0.0, y=0.0) = guarded(() -> s.hooks["click"](number(s, e), x, y), s, true)::Bool
+click!(s::Scripts, e::Union{Element,Nothing}, x=0.0, y=0.0) = (r = guarded(() -> s.hooks["click"](number(s, e), x, y), s, true)::Bool; flush!(s); r)
 
 """
 Give the keyboard to the element `e`, or take it from the element that has
 it, with nothing. The page's scripts hear `focus` and `blur`.
 """
-focus!(s::Scripts, e::Union{Element,Nothing}) = guarded(() -> s.hooks["focus"](number(s, e)), s)
+focus!(s::Scripts, e::Union{Element,Nothing}) = (r = guarded(() -> s.hooks["focus"](number(s, e)), s); flush!(s); r)
 
 "Put the text `value` in the field `e`, as typing does. The page's scripts hear `input`."
-input!(s::Scripts, e::Element, value::AbstractString) = guarded(() -> s.hooks["input"](number(s, e), String(value)), s)
+input!(s::Scripts, e::Element, value::AbstractString) = (r = guarded(() -> s.hooks["input"](number(s, e), String(value)), s); flush!(s); r)
 
 """
 Send the form `form`, as the button `by` does, or the Return key with nothing.
 The page's scripts hear `submit` first, and the form goes nowhere when one of
 them says to do no more.
 """
-submit!(s::Scripts, form::Element, by::Union{Element,Nothing}=nothing) = guarded(() -> s.hooks["submit"](number(s, form), number(s, by)), s)
+submit!(s::Scripts, form::Element, by::Union{Element,Nothing}=nothing) = (r = guarded(() -> s.hooks["submit"](number(s, form), number(s, by)), s); flush!(s); r)
 
 "Tell the page's scripts of an event of the kind `type` on `e`, or on the window with nothing. `init` is what the event says, like `Dict(\"key\" => \"a\")`."
 fire!(s::Scripts, e::Union{Element,Nothing}, type::AbstractString, init=Dict{String,Any}("bubbles" => true, "cancelable" => true)) =
-  guarded(() -> s.hooks["fire"](number(s, e), type, init), s, true)::Bool
+  (r = guarded(() -> s.hooks["fire"](number(s, e), type, init), s, true)::Bool; flush!(s); r)
 
 "Tell the page's scripts that the pointer moved from `old` to `next` (`pointerout`/`mouseout`/`pointerleave`/`mouseleave`/`pointerover`/`mouseover`/`pointerenter`/`mouseenter`)"
 crossing!(s::Scripts, old::Union{Element,Nothing}, next::Union{Element,Nothing}, init=Dict{String,Any}("bubbles" => true, "cancelable" => true)) =
-  (guarded(() -> s.hooks["crossing"](number(s, old), number(s, next), init), s); nothing)
+  (guarded(() -> s.hooks["crossing"](number(s, old), number(s, next), init), s); flush!(s); nothing)
 
 """
 True while a script of the page has the mouse to itself, since it asked with
@@ -780,10 +1012,18 @@ then, and the page hears of no element that the mouse is over.
 locked(s::Scripts) = guarded(() -> s.hooks["locked"](), s, 0) != 0
 
 "Take the mouse back from the script that has it to itself, as Esc does. The page hears `pointerlockchange`."
-unlock!(s::Scripts) = (guarded(() -> s.hooks["unlock"](), s); nothing)
+unlock!(s::Scripts) = (guarded(() -> s.hooks["unlock"](), s); flush!(s); nothing)
 
 "Select the option `option` in the `<select>` `list`, keeping the JS DOM mirror in sync"
-select!(s::Scripts, list::Element, option::Element) = (guarded(() -> s.hooks["select"](number(s, list), number(s, option)), s); nothing)
+select!(s::Scripts, list::Element, option::Element) = (guarded(() -> s.hooks["select"](number(s, list), number(s, option)), s); flush!(s); nothing)
+
+"Deliver an asynchronous `MessageEvent` (`postMessage`) from a parent or child frame"
+deliver_message!(s::Scripts, data_json::AbstractString, origin::AbstractString, source::Union{Element,Nothing}=nothing) = begin
+  isopen(s) || return nothing
+  guarded(() -> s.hooks["deliverMessage"](String(data_json), String(origin), source === nothing ? 0 : number(s, source)), s)
+  flush!(s)
+  nothing
+end
 
 "Run `code` in the page, and give the value of its last statement. What the script throws is thrown here, as a `ScriptError`."
 evaluate(s::Scripts, code::AbstractString; kw...) = begin

@@ -398,6 +398,9 @@ end
   @test p.box("th").width == 300 && at("tm") == (110, at("t")[2] + 30) && at("ts")[1] == 0 && p.box("ts").height == 30
   @test at("p1") == (50 + 80, at("p")[2] + 20)
   @test at("x2") == (0, at("x")[2] + 10) && at("x3") == (150, at("x")[2])            # down the columns
+  # A grid with auto height and min-height stretches its auto row so place-items: center centers vertically
+  mg = laid("""<!DOCTYPE html><body style="margin:0"><div id="g" style="display:inline-grid;min-height:40px;width:80px;place-items:center"><div id="k" style="width:20px;height:10px"></div></div></body>""")
+  @test mg.box("g").height == 40 && place(mg.root, mg.box("k")) == (30.0, 15.0)
 end
 
 @testset "boxes with a place of their own" begin
@@ -582,6 +585,10 @@ end
     <input type="range"><input type="radio"><meter value=".5"></meter><input type="color" value="#ff0000"><video width="80" height="40"></video><audio controls></audio><input type="file"></p>"""; wide=400)
   @test count(i -> i isa Paint.Drawing, q.list.items) == 1 && count(i -> i isa Paint.Widget, q.list.items) == 6
   @test filesize(Web.save(q, joinpath(mktempdir(), "forms.png"))) > 500
+  # A single-line <input> vertically centers its text/placeholder inside its content box
+  ci = laid("""<!DOCTYPE html><body style="margin:0"><div style="display:flex;height:32px;align-items:center"><input id="q" type="text" placeholder="Search" style="height:100%;border:0;padding:0;font:13px Helvetica"></div></body>""")
+  qi = ci.box("q")
+  @test qi.height == 32 && near(qi.lines[1].y + qi.lines[1].height / 2, 16.0; by=0.5)
 end
 
 @testset "dark mode" begin
@@ -902,4 +909,65 @@ end
   </body>"""; wide=100)
   r2, g2, b2 = pixel(p2, 50, 30)
   @test b2 > 200 && r2 < 60 && g2 < 90
+  # Positioned inline span with z-index: 1 paints above a position: absolute z-index: 0 sibling
+  p3 = Web.page("""<!DOCTYPE html><body style="margin:0"><div style="position:relative;width:60px;height:40px;font:bold 30px/40px Helvetica"><span style="position:absolute;inset:0;z-index:0;background:#ffffff"></span><span style="position:relative;z-index:1;color:#e02020">###</span></div></body>"""; wide=60)
+  @test any(x -> any(y -> (c = pixel(p3, x, y); c[1] > 180 && c[2] < 90 && c[3] < 90), 5:35), 5:55)
+end
+
+@testset "srcset URLs with commas" begin
+  asked = String[]
+  u1 = "https://cdn.example.com/v1/fill/w_181,h_142,al_c,q_80,enc_avif,quality_auto/logo.jpg"
+  u2 = "https://cdn.example.com/v1/fill/w_362,h_284,al_c,q_80,enc_avif,quality_auto/logo.jpg"
+  Web.page("""<!DOCTYPE html><img src="$u1" srcset="$u1 1x, $u2 2x">"""; wide=300,
+    load=src -> (push!(asked, src); nothing), base="https://example.com/")
+  @test asked == [u2]
+  # Trailing-comma descriptorless candidates and w-descriptors with internal commas
+  c1 = Boxes.candidates("https://cdn.example.com/w_100,q_80/a.png, https://cdn.example.com/w_200,q_80/b.png 2x", 100.0)
+  @test c1 == [("https://cdn.example.com/w_100,q_80/a.png", 1.0), ("https://cdn.example.com/w_200,q_80/b.png", 2.0)]
+  c2 = Boxes.candidates("https://cdn.example.com/w_400,f_auto/pic.jpg 400w, https://cdn.example.com/w_800,f_auto/pic.jpg 800w", 400.0)
+  @test c2 == [("https://cdn.example.com/w_400,f_auto/pic.jpg", 1.0), ("https://cdn.example.com/w_800,f_auto/pic.jpg", 2.0)]
+end
+
+@testset "CSS-wide shorthands, nested clip escape, and :is/:where indexing" begin
+  # Tailwind Preflight: `a { text-decoration: inherit }` must clear UA underline, and `button { font: inherit }` inherits font size
+  doc = Dom.document("""<!DOCTYPE html><style>
+    body { font-size: 24px; }
+    a { color: inherit; -webkit-text-decoration: inherit; text-decoration: inherit; }
+    button { font: inherit; }
+    :where(.wrap *) { letter-spacing: 1px; }
+    :is(h2, h3) { color: rgb(10, 20, 30); }
+  </style><body><div class="wrap"><a id="lnk" href="https://example.com">Link</a><button id="btn">Go</button><h3 id="h">Title</h3></div></body>""")
+  look = Styles.styles(doc, 400)
+  el(id) = (r = Ref{Any}(nothing); Dom.walk(e -> Dom.attr(e, "id") == id && (r[] = e), doc.root); r[])
+  @test look[el("lnk")].decoration == 0x00
+  @test look[el("btn")].size == 24.0
+  @test look[el("h")].color == 0xff0a141e
+  @test look[el("h")].letterspacing.px == 1.0
+
+  # Positioned box escaping an ancestor overflow:hidden clip with a nested positioned child must not throw BoundsError
+  p_clip = Web.page("""<!DOCTYPE html><body style="margin:0">
+    <div style="position:relative;width:100px;height:100px">
+      <div style="overflow:hidden;width:50px;height:50px">
+        <div style="position:absolute;top:0;left:0;width:80px;height:80px">
+          <div style="position:relative;z-index:1;width:40px;height:40px;background:#e02020"></div>
+        </div>
+      </div>
+    </div>
+  </body>"""; wide=120)
+  rc, gc, bc = pixel(p_clip, 20, 20)
+  @test rc > 200 && gc < 60 && bc < 60
+
+  # CSS Grid §6.6: `grid-template-rows: 0fr` collapses an `overflow: hidden` child to 0px (accordion pattern),
+  # and `Template` interpolates smoothly between `1fr` and `0fr`
+  p_acc = Web.page("""<!DOCTYPE html><body style="margin:0">
+    <div id="g" style="display:grid;grid-template-rows:0fr"><div style="overflow:hidden"><div style="height:120px">Hidden</div></div></div>
+    <div style="height:20px;background:#20c040"></div>
+  </body>"""; wide=200)
+  @test p_acc.tall == 20.0
+  _, g_acc, _ = pixel(p_acc, 50, 10)
+  @test g_acc > 150
+  t1 = Styles.template("1fr", Styles.PLAIN)
+  t0 = Styles.template("0fr", Styles.PLAIN)
+  tm = Styles.mix(t1, t0, 0.5)
+  @test length(tm.tracks) == 1 && tm.tracks[1].max.fr ≈ 0.5
 end

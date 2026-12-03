@@ -298,6 +298,10 @@ script_of(code::AbstractString) = begin
   imports = String[]
   slot(spec) = (k = findfirst(==(spec), imports); k === nothing ? (push!(imports, spec); length(imports) - 1) : k - 1)
   binds = String[]                       # the lines that make the names that the module imports
+  slot_decls = Dict{Int,Vector{String}}()      # per import slot: `let` variable names
+  slot_assigns = Dict{Int,Vector{String}}()    # per import slot: live-binding assignments from `__m`
+  reexport_slots = Set{Int}()                  # import slots re-exported by this module
+  top_mutable = Set{String}()                  # top-level `let`/`var` names (potential live-mutated exports)
   exported = Pair{String,String}[]       # what it exports: the name, as a key of JavaScript, and the code of its value
   stars = Int[]                          # the modules all of whose exports it exports too
   edits = Tuple{Int,Int,String}[]        # the bytes to take out, from and to, and what goes in their place
@@ -441,9 +445,22 @@ script_of(code::AbstractString) = begin
       k = slot(spec)
       push!(edits, (t.from, ending!(), ""))
       from = "__lm_i($k)"
-      default === nothing || push!(binds, "const $default = $from.default;")
+      if default !== nothing
+        push!(get!(() -> String[], slot_decls, k), default)
+        push!(get!(() -> String[], slot_assigns, k), "try { $default = __m.default; } catch {}")
+      end
       space === nothing || push!(binds, "const $space = $from;")
-      isempty(names) || push!(binds, "const {" * join(("$o: $i" for (o, i) in names), ", ") * "} = $from;")
+      if !isempty(names)
+        decls = get!(() -> String[], slot_decls, k)
+        assigns = get!(() -> String[], slot_assigns, k)
+        for (o, i) in names
+          push!(decls, i)
+          okey = o[1] == '"' ? o : quoted(o)
+          push!(assigns, "try { $i = __m[$okey]; } catch {}")
+        end
+      end
+    elseif (is(l, t, "let") || is(l, t, "var")) && l.depth == 0
+      foreach(n -> push!(top_mutable, n), declared!())
     elseif is(l, t, "export") && l.depth == 0
       u = peek(l)
       if ispunct(u, l, '*')
@@ -457,7 +474,9 @@ script_of(code::AbstractString) = begin
         else
           spec = address!()
           spec === nothing && continue
-          push!(stars, slot(spec))
+          k = slot(spec)
+          push!(stars, k)
+          push!(reexport_slots, k)
         end
         push!(edits, (t.from, ending!(), ""))
       elseif ispunct(u, l, '{')
@@ -467,6 +486,7 @@ script_of(code::AbstractString) = begin
           spec = address!()
           spec === nothing && continue
           k = slot(spec)
+          push!(reexport_slots, k)
           foreach(((o, i),) -> push!(exported, i => "__lm_i($k)[$(o[1] == '"' ? o : quoted(o))]"), names)
         else
           foreach(((o, i),) -> push!(exported, i => o), names)
@@ -488,9 +508,20 @@ script_of(code::AbstractString) = begin
         push!(edits, (t.from, u.to, "const __lm_default ="))
         push!(exported, "default" => "__lm_default")
       elseif is(l, u, "var") || is(l, u, "let") || is(l, u, "const")
+        is_mut = is(l, u, "var") || is(l, u, "let")
         push!(edits, (t.from, t.to, ""))
         next!(l)
-        foreach(n -> push!(exported, n => n), declared!())
+        for n in declared!()
+          push!(exported, n => n)
+          is_mut && push!(top_mutable, n)
+        end
+        semi = peek(l)
+        if ispunct(semi, l, ';')
+          next!(l)
+          push!(edits, (semi.from, semi.to, ";__lm_x.n();"))
+        else
+          push!(edits, (l.i, l.i - 1, ";__lm_x.n();"))
+        end
       elseif is(l, u, "function") || is(l, u, "class") || is(l, u, "async")
         push!(edits, (t.from, t.to, ""))
         at, last, depth = l.i, l.last, l.depth
@@ -499,6 +530,112 @@ script_of(code::AbstractString) = begin
         name === nothing || push!(exported, name => name)
       end
     end
+  end
+  # If this module exports any mutable top-level `let`/`var`, wrap function bodies that assign to them with `try{...}finally{__lm_x.n();}`
+  mut_exports = Set{String}()
+  if !isempty(top_mutable) && !isempty(exported)
+    for (_, v) in exported
+      v in top_mutable && push!(mut_exports, v)
+    end
+  end
+  if !isempty(mut_exports)
+    l2 = Lexer(src)
+    # Track control keywords before `(` so we distinguish `if (...) {` from `function f(...) {` / `foo(...) {`
+    ctrl = Set{String}(["if", "while", "for", "with", "switch", "catch"])
+    paren_ctrl = Bool[]          # for each open `(`, whether it belongs to a control statement
+    fn_stack = Tuple{Int,Int,Bool}[]   # (depth_before_open_brace, open_brace_byte, assigned_mut_export)
+    prev_t = Token(:end, 1, 0)
+    prev_was_ctrl = false
+    prev_was_arrow = false
+    prev_closed_fn_paren = false
+    prev_was_incdec = false
+    n2 = length(src)
+    while true
+      t = next!(l2)
+      t.kind == :end && break
+      if ispunct(t, l2, '(')
+        push!(paren_ctrl, prev_was_ctrl)
+        prev_was_ctrl = false; prev_was_arrow = false; prev_closed_fn_paren = false; prev_was_incdec = false
+        prev_t = t; continue
+      elseif ispunct(t, l2, ')')
+        was_c = isempty(paren_ctrl) ? false : pop!(paren_ctrl)
+        prev_closed_fn_paren = !was_c
+        prev_was_ctrl = false; prev_was_arrow = false; prev_was_incdec = false
+        prev_t = t; continue
+      elseif ispunct(t, l2, '=') && t.to < n2 && src[t.to + 1] == UInt8('>')
+        # `=>` arrow token
+        next!(l2)   # consume '>'
+        prev_was_arrow = true; prev_was_ctrl = false; prev_closed_fn_paren = false; prev_was_incdec = false
+        prev_t = t; continue
+      elseif ispunct(t, l2, '{')
+        if prev_was_arrow || prev_closed_fn_paren
+          push!(fn_stack, (l2.depth - 1, t.from, false))
+        end
+        prev_was_ctrl = false; prev_was_arrow = false; prev_closed_fn_paren = false; prev_was_incdec = false
+        prev_t = t; continue
+      elseif ispunct(t, l2, '}')
+        if !isempty(fn_stack) && fn_stack[end][1] == l2.depth
+          _, open_pos, did_assign = pop!(fn_stack)
+          if did_assign
+            push!(edits, (open_pos, open_pos, "{try{"))
+            push!(edits, (t.from, t.to, "}finally{__lm_x.n();}}"))
+          end
+        end
+        prev_was_ctrl = false; prev_was_arrow = false; prev_closed_fn_paren = false; prev_was_incdec = false
+        prev_t = t; continue
+      end
+      if !isempty(fn_stack) && t.kind == :name && !l2.prop
+        w = word(l2, t)
+        if w in mut_exports
+          # Check if preceded by ++/-- or followed by assignment operator (=, +=, -=, ..., ++, --)
+          is_assign = prev_was_incdec
+          if !is_assign
+            a = blank!(l2, l2.i)
+            if a <= n2
+              b1 = src[a]
+              b2 = a + 1 <= n2 ? src[a + 1] : UInt8(0)
+              b3 = a + 2 <= n2 ? src[a + 2] : UInt8(0)
+              b4 = a + 3 <= n2 ? src[a + 3] : UInt8(0)
+              if b1 == UInt8('=') && b2 != UInt8('=') && b2 != UInt8('>')
+                is_assign = true
+              elseif (b1 == UInt8('+') && b2 == UInt8('+')) || (b1 == UInt8('-') && b2 == UInt8('-'))
+                is_assign = true
+              elseif b2 == UInt8('=') && b1 in (UInt8('+'), UInt8('-'), UInt8('*'), UInt8('/'), UInt8('%'), UInt8('&'), UInt8('^'), UInt8('|'))
+                is_assign = true
+              elseif b3 == UInt8('=') && ((b1 == UInt8('*') && b2 == UInt8('*')) || (b1 == UInt8('<') && b2 == UInt8('<')) ||
+                                          (b1 == UInt8('>') && b2 == UInt8('>')) || (b1 == UInt8('&') && b2 == UInt8('&')) ||
+                                          (b1 == UInt8('|') && b2 == UInt8('|')) || (b1 == UInt8('?') && b2 == UInt8('?')))
+                is_assign = true
+              elseif b1 == UInt8('>') && b2 == UInt8('>') && b3 == UInt8('>') && b4 == UInt8('=')
+                is_assign = true
+              end
+            end
+          end
+          if is_assign
+            for fi in eachindex(fn_stack)
+              fn_stack[fi] = (fn_stack[fi][1], fn_stack[fi][2], true)
+            end
+          end
+        end
+      end
+      prev_was_incdec = t.kind == :punct && prev_t.kind == :punct && t.from == prev_t.to + 1 &&
+                        ((src[t.from] == UInt8('+') && src[prev_t.from] == UInt8('+')) ||
+                         (src[t.from] == UInt8('-') && src[prev_t.from] == UInt8('-')))
+      prev_was_ctrl = t.kind == :name && !l2.prop && (word(l2, t) in ctrl)
+      prev_was_arrow = false
+      prev_closed_fn_paren = false
+      prev_t = t
+    end
+  end
+  # Emit live-binding subscriptions for imported slots
+  for k in sort!(collect(keys(slot_decls)))
+    decls = slot_decls[k]
+    assigns = slot_assigns[k]
+    push!(binds, "let " * join(decls, ", ") * "; __lm_i.s($k, __m => { " * join(assigns, " ") * " });")
+  end
+  # Forward live updates from re-exported modules
+  for k in sort!(collect(reexport_slots))
+    push!(binds, "__lm_i.s($k, () => __lm_x.n());")
   end
   # The code with the edits: what's taken out keeps its line breaks, so each line of the rest stays on its line
   out = IOBuffer()
@@ -514,7 +651,7 @@ script_of(code::AbstractString) = begin
   end
   at <= length(src) && write(out, @view src[at:end])
   head = join(binds, " ")
-  isempty(exported) || (head *= " __lm_x({" * join(("$(n[1] == '"' ? n : quoted(n)): () => $v" for (n, v) in exported), ", ") * "});")
+  isempty(exported) || (head *= " __lm_x({" * join(("$(n[1] == '"' ? n : quoted(n)): () => $v" for (n, v) in exported), ", ") * "}); __lm_x.n();")
   for k in stars
     head *= " __lm_x.star(__lm_i($k));"
   end
@@ -544,7 +681,17 @@ function define(address, url, imports, run) {
   if (modules.has(address)) return
   const exports = Object.create(null)
   Object.defineProperty(exports, Symbol.toStringTag, {value: 'Module'})
-  modules.set(address, {address, url, imports, run, exports, state: 0, promise: undefined})
+  modules.set(address, {address, url, imports, run, exports, subs: [], notifying: false, state: 0, promise: undefined})
+}
+
+function notify(m) {
+  if (m.notifying || !m.subs.length) return
+  m.notifying = true
+  try {
+    for (let i = 0; i < m.subs.length; i++) m.subs[i](m.exports)
+  } finally {
+    m.notifying = false
+  }
 }
 
 // What a module calls to say what it exports: a getter for each name, so a value that the module changes is seen
@@ -555,7 +702,18 @@ function exporter(m) {
       if (name !== 'default' && !Object.prototype.hasOwnProperty.call(m.exports, name))
         Object.defineProperty(m.exports, name, {get: () => other[name], enumerable: true, configurable: true})
   }
+  x.n = () => notify(m)
   return x
+}
+
+function importsOf(m) {
+  const get = k => modules.get(m.imports[k]).exports
+  get.s = (k, fn) => {
+    const dep = modules.get(m.imports[k])
+    dep.subs.push(fn)
+    fn(dep.exports)
+  }
+  return get
 }
 
 // `import(address)` in the module at `from`: the module, once it and what it imports have come and have run
@@ -579,13 +737,14 @@ function run(address) {
   for (const a of m.imports) { const p = run(a); if (p) waits.push(p) }
   const go = () => {
     const meta = {url: m.url, resolve: name => native.resolve(String(name), m.url)}
-    const r = m.run.call(undefined, exporter(m), k => modules.get(m.imports[k]).exports, meta, importer(m.address))
-    if (r && typeof r.then === 'function') return r.then(() => { m.state = 2 })
+    const r = m.run.call(undefined, exporter(m), importsOf(m), meta, importer(m.address))
+    if (r && typeof r.then === 'function') return r.then(() => { m.state = 2; notify(m) })
     m.state = 2
+    notify(m)
   }
   if (waits.length) return m.promise = Promise.all(waits).then(go)
   const r = go()
-  if (r) m.promise = r
+  if (r) return m.promise = r
   return r
 }
 

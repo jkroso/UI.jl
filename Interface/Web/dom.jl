@@ -64,13 +64,15 @@ text(e::Element) = join(text(c) for c in e.children)
 # --- the tags and the text ----------------------------------------------------------------
 
 struct Token
-  kind::Symbol                 # :text, :open, :close or :doctype
+  kind::Symbol                 # :text, :open, :close, :comment or :doctype
   name::String                 # of a tag, in lower case
   attrs::Dict{String,String}
   text::String
   closed::Bool                 # the tag ends with `/>`
+  order::Union{Nothing,Vector{String}}
 end
-Token(kind, name, attrs, text) = Token(kind, name, attrs, text, false)
+Token(kind, name, attrs, text) = Token(kind, name, attrs, text, false, nothing)
+Token(kind, name, attrs, text, closed) = Token(kind, name, attrs, text, closed, nothing)
 
 const NO_ATTRS = Dict{String,String}()
 iswhite(b::UInt8) = b == 0x20 || b == 0x09 || b == 0x0a || b == 0x0d || b == 0x0c
@@ -79,7 +81,7 @@ iswhite(b::UInt8) = b == 0x20 || b == 0x09 || b == 0x0a || b == 0x0d || b == 0x0
 What a tag says after its name, from byte `i` of `html`: each `name=value`,
 with the names in lower case, where the tag ends, and whether it ends with `/>`.
 """
-attributes(html, i) = begin
+attributes(html, i, order::Union{Nothing,Vector{String}}=nothing) = begin
   attrs = Dict{String,String}()
   b = codeunits(html)
   n = length(b)
@@ -126,7 +128,10 @@ attributes(html, i) = begin
           i = j
         end
       end
-      haskey(attrs, name) || (attrs[name] = entities(value))
+      if !haskey(attrs, name)
+        attrs[name] = entities(value)
+        order !== nothing && push!(order, name)
+      end
     end
   end
   (attrs, n + 1, false)
@@ -135,8 +140,8 @@ end
 # What's in these is text as it's written: a < in it starts no tag
 const RAW = ("script", "style", "title", "textarea", "xmp", "noembed", "noframes", "iframe")
 
-"The tags and the runs of text of a page of HTML. Comments are left out."
-tokens(html::String) = begin
+"The tags and the runs of text of a page of HTML. Comments are kept when `comments=true`."
+tokens(html::String; comments::Bool=false) = begin
   out = Token[]
   i, n = 1, ncodeunits(html)
   say(a, b) = a <= b && push!(out, Token(:text, "", NO_ATTRS, entities(SubString(html, a, thisind(html, b)))))
@@ -148,6 +153,11 @@ tokens(html::String) = begin
     if startswith(rest, "<!--")
       # `<!-->` and `<!--->` are whole comments
       close = startswith(rest, "<!-->") ? (lt+4:lt+4) : startswith(rest, "<!--->") ? (lt+5:lt+5) : findnext("-->", html, lt + 4)
+      if comments
+        body_stop = close === nothing ? n : (first(close) > lt + 4 ? prevind(html, first(close)) : lt + 3)
+        data = body_stop >= lt + 4 ? html[lt+4:body_stop] : ""
+        push!(out, Token(:comment, "", NO_ATTRS, data))
+      end
       i = close === nothing ? n + 1 : last(close) + 1
     elseif startswith(rest, "<![CDATA[")
       # Text as it's written, in an SVG
@@ -165,8 +175,9 @@ tokens(html::String) = begin
       i = lt + ncodeunits(m.match)
     elseif (m = match(r"^<([A-Za-z][^\s/>]*)", rest)) !== nothing
       name = lowercase(m[1])
-      attrs, i, closed = attributes(html, lt + ncodeunits(m.match))
-      push!(out, Token(:open, name, attrs, "", closed))
+      ord = comments ? String[] : nothing
+      attrs, i, closed = attributes(html, lt + ncodeunits(m.match), ord)
+      push!(out, Token(:open, name, attrs, "", closed, ord !== nothing && length(ord) > 1 ? ord : nothing))
       if name in RAW && !closed
         close = findnext(Regex("</$name\\b[^>]*>?", "i"), html, min(i, n + 1))
         stop = close === nothing ? n + 1 : first(close)
@@ -212,7 +223,7 @@ mode(doctype::AbstractString) = begin
 end
 
 "The tree of a page of HTML"
-document(html::AbstractString) = begin
+document(html::AbstractString; comments::Bool=false) = begin
   root = Element("html")
   head = body = nothing
   stack = Element[root]
@@ -249,9 +260,11 @@ document(html::AbstractString) = begin
       push_child!(top(), node)
     end
   end
-  for t in tokens(String(html))
+  for t in tokens(String(html); comments)
     if t.kind == :doctype
       doctype === nothing && body === nothing && head === nothing && (doctype = t.text)
+    elseif t.kind == :comment
+      push_child!(top(), Element("#comment", Dict("data" => t.text)))
     elseif t.kind == :text
       blank = all(isspace, t.text)
       if body === nothing
@@ -328,6 +341,7 @@ document(html::AbstractString) = begin
         end
       end
       e = Element(name, t.attrs)
+      t.order !== nothing && (ATTR_ORDER[e] = t.order)
       # A part of a table goes where the table has got to. Anything else that's not in a cell goes before the table.
       name in TABLE_PARTS ? push_child!(top(), e) : place!(e)
       # In an SVG, a tag that ends with `/>` has nothing in it
@@ -397,4 +411,28 @@ walk(f, e::Element) = begin
   for c in e.children
     c isa Element && walk(f, c)
   end
+end
+
+# Shadow DOM trees: kept in side tables so `Element`'s struct layout stays unchanged.
+const SHADOWS = WeakKeyDict{Element,Element}()       # host element => shadow root (#fragment)
+const SHADOW_HOSTS = WeakKeyDict{Element,Element}()  # shadow root (#fragment) => host element
+const SHADOW_ADOPTED = WeakKeyDict{Element,String}() # shadow root (#fragment) => adopted stylesheets CSS
+const ATTR_ORDER = WeakKeyDict{Element,Vector{String}}() # element => HTML source attribute order
+
+attr_order(e::Element) = isempty(ATTR_ORDER) ? nothing : get(ATTR_ORDER, e, nothing)
+
+shadow(e::Element) = isempty(SHADOWS) ? nothing : get(SHADOWS, e, nothing)
+shadow_host(r::Element) = isempty(SHADOW_HOSTS) ? nothing : get(SHADOW_HOSTS, r, nothing)
+set_shadow!(host::Element, root::Element) = (SHADOWS[host] = root; SHADOW_HOSTS[root] = host; root)
+shadow_adopted(r::Element) = isempty(SHADOW_ADOPTED) ? "" : get(SHADOW_ADOPTED, r, "")
+set_shadow_adopted!(r::Element, css::AbstractString) = (isempty(css) ? delete!(SHADOW_ADOPTED, r) : (SHADOW_ADOPTED[r] = String(css)); r)
+
+"The shadow host enclosing `e`, or nothing when `e` is in the light DOM"
+function enclosing_shadow_host(e::Element)
+  isempty(SHADOW_HOSTS) && return nothing
+  n = e
+  while n.parent !== nothing
+    n = n.parent
+  end
+  shadow_host(n)
 end

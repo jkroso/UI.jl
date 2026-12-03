@@ -69,7 +69,7 @@ const web = Dict{String,Vector{WebFace}}()
 const described = Dict{Ptr{Skia.sk_typeface_t},Ptr{Cvoid}}()
 
 # What Skia made is gone when the process ends, so a compiled app starts with none of it
-__init__() = (manager[] = C_NULL; foreach(empty!, (fonts, faces, variants, made_for, sized, glyphs, stand_ins, installed, spaces, web, described)))
+__init__() = (manager[] = C_NULL; foreach(empty!, (fonts, faces, variants, made_for, sized, glyphs, stand_ins, installed, spaces, web, described, FAST_FONTS, ASCII_GLYPHS, ADVANCES_CACHE, NAMED_SYMS)); CT_ZERO[] = C_NULL)
 
 "Skia's font manager. The faces of the system font are found when it's first asked for, while Skia is sure to find them."
 mgr() = begin
@@ -318,12 +318,30 @@ at(face::Ptr{Skia.sk_typeface_t}, size::Float64, name=family_name(face)) = get!(
   Font(raw, face, name, size, ascent, descent, gap, m[].xHeight > 0 ? Float64(m[].xHeight) : size / 2, under, thick, core)
 end
 
+const FAST_FONTS = IdDict{Vector{String},Dict{Tuple{Float64,Int,Bool,Float64},Font}}()
+
 "The font for text that asks for `families` in turn, `size` px tall, of a weight from 100 to 900, and `width` percent of its normal width"
 font(families, size::Real, weight::Integer=400, italic::Bool=false, width::Real=100.0) = begin
-  size = round(Float64(size), digits=2)
-  get!(fonts, (join(families, ','), size, weight, italic, Float64(width))) do
+  sz = round(Float64(size), digits=2)
+  wt = Int(weight)
+  wd = Float64(width)
+  if families isa Vector{String}
+    inner = get(FAST_FONTS, families, nothing)
+    if inner !== nothing
+      hit = get(inner, (sz, wt, italic, wd), nothing)
+      hit !== nothing && return hit
+    end
+    f = get!(fonts, (join(families, ','), sz, wt, italic, wd)) do
+      name = family(families)
+      at(face(name, wt, italic, wd), sz, name)
+    end
+    length(FAST_FONTS) >= 256 && empty!(FAST_FONTS)
+    get!(() -> Dict{Tuple{Float64,Int,Bool,Float64},Font}(), FAST_FONTS, families)[(sz, wt, italic, wd)] = f
+    return f
+  end
+  get!(fonts, (join(families, ','), sz, wt, italic, wd)) do
     name = family(families)
-    at(face(name, Int(weight), italic, width), size, name)
+    at(face(name, wt, italic, wd), sz, name)
   end
 end
 
@@ -331,12 +349,9 @@ end
 invisible(c::Char) = c == '­' || c == '͏' || '​' <= c <= '‏' || c == '⁠' || c == '﻿' || '︀' <= c <= '️' ||
                      '‪' <= c <= '‮' || '⁦' <= c <= '⁩' || c == '؜'
 
-"""
-How the letter `c` is drawn in text of the font `f`: the font that has it,
-which is `f` when `f` has it, the glyph, and how wide it is in px. The glyph
-is 0 for a letter that draws nothing.
-"""
-drawn(f::Font, c::Char) = get!(glyphs, (f.raw, c)) do
+const ASCII_GLYPHS = Dict{Ptr{Skia.sk_font_t},Vector{Tuple{Font,UInt16,Float64}}}()
+
+function _drawn_slow(f::Font, c::Char)
   invisible(c) && return (f, 0x0000, 0.0)
   c in ('\n', '\r', '\t', '\f') && (c = ' ')
   g = Skia.sk_font_unichar_to_glyph(f.raw, Int32(c))
@@ -352,6 +367,31 @@ drawn(f::Font, c::Char) = get!(glyphs, (f.raw, c)) do
   id = Ref{UInt16}(g)
   Skia.sk_font_glyph_widths(use.raw, id, Cint(1), wide)
   (use, g, Float64(wide[]))
+end
+
+"128-entry direct-indexed ASCII glyph table for font `f`"
+function ascii_glyphs(f::Font)
+  hit = get(ASCII_GLYPHS, f.raw, nothing)
+  hit !== nothing && return hit
+  tbl = Vector{Tuple{Font,UInt16,Float64}}(undef, 128)
+  @inbounds for i in 0:127
+    tbl[i + 1] = _drawn_slow(f, Char(i))
+  end
+  ASCII_GLYPHS[f.raw] = tbl
+  tbl
+end
+
+"""
+How the letter `c` is drawn in text of the font `f`: the font that has it,
+which is `f` when `f` has it, the glyph, and how wide it is in px. The glyph
+is 0 for a letter that draws nothing.
+"""
+@inline drawn(f::Font, c::Char) = begin
+  u = UInt32(c)
+  u < 0x80 && return @inbounds ascii_glyphs(f)[u + 1]
+  get!(glyphs, (f.raw, c)) do
+    _drawn_slow(f, c)
+  end
 end
 
 "A font of the size of `f` that has the letter `c`, which the system picks, or nothing"
@@ -386,9 +426,14 @@ width(f::Font, text) = sum(c -> drawn(f, c)[3], text; init=0.0)
 const CT = "/System/Library/Frameworks/CoreText.framework/CoreText"
 const CF = "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation"
 
+const NAMED_SYMS = Dict{Tuple{String,Symbol},Ptr{Cvoid}}()
+const CT_ZERO = Ref{Ptr{Cvoid}}(C_NULL)
+
 release(p) = p == C_NULL || ccall((:CFRelease, CF), Cvoid, (Ptr{Cvoid},), p)
 "One of Core Text's named values"
-named(lib, name::Symbol) = unsafe_load(Ptr{Ptr{Cvoid}}(dlsym(dlopen(lib), name)))
+named(lib, name::Symbol) = get!(NAMED_SYMS, (String(lib), name)) do
+  unsafe_load(Ptr{Ptr{Cvoid}}(dlsym(dlopen(lib), name)))
+end
 cf_string(s::AbstractString) = (b = codeunits(String(s)); ccall((:CFStringCreateWithBytes, CF), Ptr{Cvoid}, (Ptr{Cvoid}, Ptr{UInt8}, Clong, UInt32, Bool), C_NULL, b, length(b), 0x08000100, false))
 cf_number(x::Float64) = ccall((:CFNumberCreate, CF), Ptr{Cvoid}, (Ptr{Cvoid}, Clong, Ref{Float64}), C_NULL, 13, x)
 cf_number(x::Int32) = ccall((:CFNumberCreate, CF), Ptr{Cvoid}, (Ptr{Cvoid}, Clong, Ref{Int32}), C_NULL, 3, x)
@@ -438,27 +483,68 @@ end
 "How wide a space is in text of the font `f`"
 space(f::Font) = get!(() -> advances(f, [' '])[1], spaces, f.raw)
 
+const ADVANCES_CACHE = Dict{Tuple{Ptr{Skia.sk_font_t},String},Vector{Float64}}()
+
+function _advances_raw(f::Font, s::String, n::Int)
+  if f.core == C_NULL || n == 0
+    out = Vector{Float64}(undef, n)
+    i = 1
+    for c in s
+      @inbounds out[i] = drawn(f, c)[3]
+      i += 1
+    end
+    return out
+  end
+  clean = any(c -> c == '\n' || c == '\r' || c == '\t' || c == '\f', s) ? replace(s, r"[\n\r\t\f]" => " ") : s
+  text = cf_string(clean)
+  none = CT_ZERO[]
+  if none == C_NULL
+    none = cf_number(Int32(0))
+    CT_ZERO[] = none
+  end
+  attrs = cf_dict(named(CT, :kCTFontAttributeName) => f.core, named(CT, :kCTLigatureAttributeName) => none)
+  styled = ccall((:CFAttributedStringCreate, CF), Ptr{Cvoid}, (Ptr{Cvoid}, Ptr{Cvoid}, Ptr{Cvoid}), C_NULL, text, attrs)
+  line = ccall((:CTLineCreateWithAttributedString, CT), Ptr{Cvoid}, (Ptr{Cvoid},), styled)
+  out = Vector{Float64}(undef, n)
+  at, before = 0, 0.0
+  i = 1
+  for c in s
+    # Core Text counts in the units of UTF-16, where a letter outside the first 65536 is two
+    at += UInt32(c) > 0xffff ? 2 : 1
+    x = ccall((:CTLineGetOffsetForStringIndex, CT), Float64, (Ptr{Cvoid}, Clong, Ptr{Cvoid}), line, at, C_NULL)
+    @inbounds out[i] = invisible(c) ? 0.0 : max(0.0, x - before)
+    before = max(before, x)
+    i += 1
+  end
+  foreach(release, (line, styled, attrs, text))
+  out
+end
+
 """
 How wide each letter of `chars` is in a run of text of the font `f`, in px. Two
 letters that the font moves together, like AV, are that much narrower. A new
 line or a tab is as wide as a space.
 """
+advances(f::Font, s::AbstractString) = begin
+  isempty(s) && return Float64[]
+  str = s isa String ? s : String(s)
+  key = (f.raw, str)
+  hit = get(ADVANCES_CACHE, key, nothing)
+  hit !== nothing && return hit
+  out = _advances_raw(f, str, length(str))
+  length(ADVANCES_CACHE) >= 16384 && empty!(ADVANCES_CACHE)
+  ADVANCES_CACHE[key] = out
+  out
+end
+
 advances(f::Font, chars::Vector{Char}) = begin
-  (f.core == C_NULL || isempty(chars)) && return Float64[drawn(f, c)[3] for c in chars]
-  text = cf_string(String([c in ('\n', '\r', '\t', '\f') ? ' ' : c for c in chars]))
-  none = cf_number(Int32(0))
-  attrs = cf_dict(named(CT, :kCTFontAttributeName) => f.core, named(CT, :kCTLigatureAttributeName) => none)
-  styled = ccall((:CFAttributedStringCreate, CF), Ptr{Cvoid}, (Ptr{Cvoid}, Ptr{Cvoid}, Ptr{Cvoid}), C_NULL, text, attrs)
-  line = ccall((:CTLineCreateWithAttributedString, CT), Ptr{Cvoid}, (Ptr{Cvoid},), styled)
-  out = Vector{Float64}(undef, length(chars))
-  at, before = 0, 0.0
-  for (i, c) in enumerate(chars)
-    # Core Text counts in the units of UTF-16, where a letter outside the first 65536 is two
-    at += c > '￿' ? 2 : 1
-    x = ccall((:CTLineGetOffsetForStringIndex, CT), Float64, (Ptr{Cvoid}, Clong, Ptr{Cvoid}), line, at, C_NULL)
-    out[i] = invisible(c) ? 0.0 : max(0.0, x - before)
-    before = max(before, x)
-  end
-  foreach(release, (line, styled, attrs, none, text))
+  isempty(chars) && return Float64[]
+  str = String(chars)
+  key = (f.raw, str)
+  hit = get(ADVANCES_CACHE, key, nothing)
+  hit !== nothing && return hit
+  out = _advances_raw(f, str, length(chars))
+  length(ADVANCES_CACHE) >= 16384 && empty!(ADVANCES_CACHE)
+  ADVANCES_CACHE[key] = out
   out
 end

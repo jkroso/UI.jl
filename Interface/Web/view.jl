@@ -117,7 +117,7 @@ running!(v::View, want) = begin
   wait === nothing || redraw_in!(v, max(wait, 1 / 60))
   v.made = want
   v.page = Live.page!(v.live)
-  Web.moving(v.page) && redraw_in!(v, FRAME)
+  Live.active_motion(v.live) && redraw_in!(v, FRAME)
   v.page
 end
 

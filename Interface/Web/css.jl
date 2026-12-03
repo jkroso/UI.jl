@@ -48,13 +48,32 @@ struct Compound
   pseudos::Vector{Tuple{Symbol,Any}}
 end
 
+struct Bloom
+  a::UInt64
+  b::UInt64
+  c::UInt64
+  d::UInt64
+end
+const BLOOM_ZERO = Bloom(0, 0, 0, 0)
+const BLOOM_ALL = Bloom(typemax(UInt64), typemax(UInt64), typemax(UInt64), typemax(UInt64))
+@inline Base.:|(x::Bloom, y::Bloom) = Bloom(x.a | y.a, x.b | y.b, x.c | y.c, x.d | y.d)
+@inline Base.:&(x::Bloom, y::Bloom) = Bloom(x.a & y.a, x.b & y.b, x.c & y.c, x.d & y.d)
+@inline bloom_has(have::Bloom, want::Bloom) =
+  ((want.a & have.a) == want.a) & ((want.b & have.b) == want.b) & ((want.c & have.c) == want.c) & ((want.d & have.d) == want.d)
+@inline bloom_empty(x::Bloom) = (x.a | x.b | x.c | x.d) == 0
+
 @inline function bloom_bit(kind::UInt8, s::AbstractString)
   h = UInt64(0xcbf29ce484222325) ⊻ UInt64(kind)
   h *= UInt64(0x100000001b3)
   @inbounds for b in codeunits(s)
     h = (h ⊻ UInt64(b)) * UInt64(0x100000001b3)
   end
-  (UInt64(1) << (h & 63)) | (UInt64(1) << ((h >> 6) & 63))
+  m1 = UInt64(1) << (h & 63)
+  m2 = UInt64(1) << ((h >> 8) & 63)
+  l1 = (h >> 6) & 1
+  l2 = (h >> 14) & 1
+  Bloom(l1 == 0 ? m1 : UInt64(0), l1 == 1 ? m1 : UInt64(0),
+        l2 == 0 ? m2 : UInt64(0), l2 == 1 ? m2 : UInt64(0))
 end
 
 const STATE_HOVER = UInt8(1)
@@ -63,7 +82,7 @@ const STATE_FOCUS = UInt8(4)
 const STATE_FOCUS_WITHIN = UInt8(8)
 
 function compound_bloom(p::Compound)
-  m = UInt64(0)
+  m = BLOOM_ZERO
   isempty(p.tag) || (m |= bloom_bit(0x01, p.tag))
   isempty(p.id) || (m |= bloom_bit(0x02, p.id))
   for c in p.classes
@@ -72,29 +91,69 @@ function compound_bloom(p::Compound)
   for a in p.attrs
     m |= bloom_bit(0x04, a[1])
   end
+  for (kind, arg) in p.pseudos
+    if (kind == :is || kind == :where) && arg isa Vector{Selector} && !isempty(arg)
+      common = BLOOM_ALL
+      for s in arg
+        common &= compound_bloom(s.parts[1])
+        bloom_empty(common) && break
+      end
+      m |= common
+    end
+  end
   m
 end
 
 function selector_anc_mask(parts::Vector{Compound}, links::Vector{Char})
-  m = UInt64(0)
+  m = BLOOM_ZERO
   for i in eachindex(links)
     (links[i] == ' ' || links[i] == '>') || continue
     m |= compound_bloom(parts[i + 1])
+  end
+  # Propagate common ancestor bits from `:is(...)` / `:where(...)` on the subject (e.g. `:where(.dark *)`)
+  for (kind, arg) in parts[1].pseudos
+    if (kind == :is || kind == :where) && arg isa Vector{Selector} && !isempty(arg)
+      common = BLOOM_ALL
+      for s in arg
+        common &= s.anc_mask
+        bloom_empty(common) && break
+      end
+      m |= common
+    end
   end
   m
 end
 
 function selector_parent_mask(parts::Vector{Compound}, links::Vector{Char})
-  (!isempty(links) && links[1] == '>') ? compound_bloom(parts[2]) : UInt64(0)
+  m = (!isempty(links) && links[1] == '>') ? compound_bloom(parts[2]) : BLOOM_ZERO
+  for (kind, arg) in parts[1].pseudos
+    if (kind == :is || kind == :where) && arg isa Vector{Selector} && !isempty(arg)
+      common = BLOOM_ALL
+      for s in arg
+        common &= s.parent_mask
+        bloom_empty(common) && break
+      end
+      m |= common
+    end
+  end
+  m
 end
 
 function selector_state_mask(parts::Vector{Compound})
   s = UInt8(0)
-  for (kind, _) in parts[1].pseudos
+  for (kind, arg) in parts[1].pseudos
     kind == :hover && (s |= STATE_HOVER)
     kind == :active && (s |= STATE_ACTIVE)
     (kind == :focus || kind == :focus_visible) && (s |= STATE_FOCUS)
     kind == :focus_within && (s |= STATE_FOCUS_WITHIN)
+    if (kind == :is || kind == :where) && arg isa Vector{Selector} && !isempty(arg)
+      common = UInt8(0xff)
+      for x in arg
+        common &= x.state_mask
+        common == 0 && break
+      end
+      s |= common
+    end
   end
   s
 end
@@ -122,8 +181,8 @@ struct Selector
   links::Vector{Char}       # what's between each part and the next: ' ', '>', '+' or '~'
   weight::NTuple{3,Int}
   pseudo::Symbol            # the part of the element that the rule is for (:before, :after, :marker ...), or :none for the element
-  anc_mask::UInt64          # 64-bit bloom mask of required ancestor tags/ids/classes/attrs
-  parent_mask::UInt64       # 64-bit bloom mask of required immediate parent (when links[1] == '>')
+  anc_mask::Bloom           # 256-bit bloom mask of required ancestor tags/ids/classes/attrs
+  parent_mask::Bloom        # 256-bit bloom mask of required immediate parent (when links[1] == '>')
   state_mask::UInt8         # required interactive pseudo-class state on parts[1]
 end
 Selector(parts::Vector{Compound}, links::Vector{Char}, weight::NTuple{3,Int}, pseudo::Symbol) =
@@ -367,14 +426,43 @@ rule!(sheet::Stylesheet, before, block, at::Scope) = begin
   add!(sheet, text, found, at, order)
 end
 
+const IN_STARTING = ScopedValue(false)
+const STARTING_RULES = WeakKeyDict{Stylesheet,Vector{Rule}}()
+starting_rules(s::Stylesheet) = get(STARTING_RULES, s, Rule[])
+
+"Merge pre-parsed stylesheet `src` into `dst`, offsetting rule orders and remapping layer indices"
+function merge_sheet!(dst::Stylesheet, src::Stylesheet)
+  lmap = Int[startswith(nm, "#") ? layer!(dst, "#" * string(length(dst.layers) + 1)) : layer!(dst, nm) for nm in src.layers]
+  base_order = dst.count
+  dst.count += src.count
+  sizehint!(dst.rules, length(dst.rules) + length(src.rules))
+  @inbounds for r in src.rules
+    lay = r.layer == 0 ? 0 : lmap[r.layer]
+    push!(dst.rules, Rule(r.selector, r.declarations, r.media, r.order + base_order, lay, r.container, r.has_content, r.prop_decls, r.var_decls))
+  end
+  sr = get(STARTING_RULES, src, nothing)
+  if sr !== nothing && !isempty(sr)
+    dest_sr = get!(() -> Rule[], STARTING_RULES, dst)
+    @inbounds for r in sr
+      lay = r.layer == 0 ? 0 : lmap[r.layer]
+      push!(dest_sr, Rule(r.selector, r.declarations, r.media, r.order + base_order, lay, r.container, r.has_content, r.prop_decls, r.var_decls))
+    end
+  end
+  isempty(src.faces) || append!(dst.faces, src.faces)
+  isempty(src.frames) || merge!(dst.frames, src.frames)
+  isempty(src.props) || merge!(dst.props, src.props)
+  dst
+end
+
 add!(sheet::Stylesheet, text, found, at::Scope, order=(sheet.count += 1)) = begin
   isempty(found) && return
   all = selectors(text)
   # One selector that can't be read spoils the rule
   all === nothing && return
   layer = layer!(sheet, at.layer)
+  dest = IN_STARTING[] ? get!(() -> Rule[], STARTING_RULES, sheet) : sheet.rules
   for s in all
-    push!(sheet.rules, Rule(s, found, at.media, order, layer, at.container))
+    push!(dest, Rule(s, found, at.media, order, layer, at.container))
   end
 end
 
@@ -401,6 +489,8 @@ block!(sheet::Stylesheet, before, block, at::Scope) = begin
     inner(layer=full)
   elseif name == "container"
     inner(container=[at.container; asks])
+  elseif name == "starting-style"
+    with(() -> inner(), IN_STARTING => true)
   elseif name == "scope"
     start = match(r"^\((.*?)\)(?:\s*to\s*\(.*\))?\s*$"s, asks)
     start === nothing ? inner() : inner(parent=isempty(at.parent) ? String(strip(start[1])) : nest(strip(start[1]), at.parent))
@@ -479,6 +569,14 @@ const ATTR = r"^\[\s*(?:[-_a-zA-Z0-9*]*\|)?((?:[-_a-zA-Z0-9:]|\\.)+)\s*(?:([~|^$
 const HOVERED = ScopedValue{Union{Element,Nothing}}(nothing)
 const ACTIVED = ScopedValue{Union{Element,Nothing}}(nothing)
 const FOCUSED = ScopedValue{Union{Element,Nothing}}(nothing)
+const FOCUSED_VISIBLE = ScopedValue{Bool}(true)
+const CURRENT_HOST = Ref{Union{Element,Nothing}}(nothing)
+
+const NON_TEXT_INPUT_TYPES = Set(["button", "submit", "reset", "checkbox", "radio", "range", "color", "file", "image", "hidden"])
+is_text_focus_visible(e::Element) =
+  e.tag == "textarea" ||
+  (e.tag == "input" && !(lowercase(strip(attr(e, "type"))) in NON_TEXT_INPUT_TYPES)) ||
+  (haskey(e.attrs, "contenteditable") && lowercase(strip(attr(e, "contenteditable"))) != "false")
 
 # These are true of no element of a page that's drawn: nothing has been visited
 const NEVER = Set(["visited", "target", "target-within", "indeterminate", "default",
@@ -575,6 +673,14 @@ compound(s::AbstractString) = begin
         push!(pseudos, (Symbol(name), lowercase(strip(strip(inside), ['"', '\'']))))
       elseif name in ("link", "any-link", "-webkit-any-link", "-moz-any-link")
         push!(pseudos, (:link, nothing))
+      elseif name == "host"
+        if inside === nothing
+          push!(pseudos, (:host, nothing))
+        else
+          inner = selectors(inside)
+          inner === nothing && return nothing
+          push!(pseudos, (:host, inner))
+        end
       elseif name in PLAIN && inside === nothing
         push!(pseudos, (Symbol(replace(name, '-' => '_')), nothing))
       elseif name in ("defined", "scope") && inside === nothing
@@ -602,6 +708,7 @@ weight(c::Compound) = begin
   w = (Int(!isempty(c.id)), length(c.classes) + length(c.attrs), Int(!isempty(c.tag)))
   for (kind, arg) in c.pseudos
     w = w .+ (kind in (:not, :is) ? most([x.weight for x in arg]) : kind == :has ? most([x[2].weight for x in arg]) : kind == :where ? (0, 0, 0) :
+              kind == :host ? (arg === nothing ? (0, 1, 0) : (0, 1, 0) .+ most([x.weight for x in arg])) :
               kind in (:nth_child, :nth_last_child) && arg[3] !== nothing ? (0, 1, 0) .+ most([x.weight for x in arg[3]]) : (0, 1, 0))
   end
   w
@@ -642,18 +749,155 @@ end
 
 # --- which elements a selector is for -----------------------------------------------------
 
+"Zero-allocation previous element sibling of `e`, or nothing"
+function prev_el(e::Element)
+  p = e.parent
+  p === nothing && return nothing
+  ch = p.children
+  found = false
+  @inbounds for i in length(ch):-1:1
+    c = ch[i]
+    if found
+      c isa Element && c.tag != "#comment" && return c
+    elseif c === e
+      found = true
+    end
+  end
+  nothing
+end
+
+@inline function is_first_child(e::Element)
+  p = e.parent
+  p === nothing && return true
+  ch = p.children
+  @inbounds for i in 1:length(ch)
+    c = ch[i]
+    c === e && return true
+    c isa Element && c.tag != "#comment" && return false
+  end
+  true
+end
+
+@inline function is_last_child(e::Element)
+  p = e.parent
+  p === nothing && return true
+  ch = p.children
+  @inbounds for i in length(ch):-1:1
+    c = ch[i]
+    c === e && return true
+    c isa Element && c.tag != "#comment" && return false
+  end
+  true
+end
+
+@inline function is_first_of_type(e::Element)
+  p = e.parent
+  p === nothing && return true
+  t = e.tag
+  ch = p.children
+  @inbounds for i in 1:length(ch)
+    c = ch[i]
+    c === e && return true
+    c isa Element && c.tag == t && return false
+  end
+  true
+end
+
+@inline function is_last_of_type(e::Element)
+  p = e.parent
+  p === nothing && return true
+  t = e.tag
+  ch = p.children
+  @inbounds for i in length(ch):-1:1
+    c = ch[i]
+    c === e && return true
+    c isa Element && c.tag == t && return false
+  end
+  true
+end
+
+function nth_child_ok(e::Element, a::Int, b::Int, sels, from_end::Bool)
+  if sels !== nothing && !matches_any(sels::Vector{Selector}, e)
+    return false
+  end
+  p = e.parent
+  p === nothing && return nth_ok(a, b, 1)
+  ch = p.children
+  idx = 0
+  if !from_end
+    @inbounds for i in 1:length(ch)
+      c = ch[i]
+      if c isa Element && c.tag != "#comment"
+        if sels === nothing || matches_any(sels::Vector{Selector}, c)
+          idx += 1
+        end
+        c === e && return nth_ok(a, b, idx)
+      end
+    end
+  else
+    @inbounds for i in length(ch):-1:1
+      c = ch[i]
+      if c isa Element && c.tag != "#comment"
+        if sels === nothing || matches_any(sels::Vector{Selector}, c)
+          idx += 1
+        end
+        c === e && return nth_ok(a, b, idx)
+      end
+    end
+  end
+  false
+end
+
+function nth_of_type_ok(e::Element, a::Int, b::Int, from_end::Bool)
+  p = e.parent
+  p === nothing && return nth_ok(a, b, 1)
+  t = e.tag
+  ch = p.children
+  idx = 0
+  if !from_end
+    @inbounds for i in 1:length(ch)
+      c = ch[i]
+      if c isa Element && c.tag == t
+        idx += 1
+        c === e && return nth_ok(a, b, idx)
+      end
+    end
+  else
+    @inbounds for i in length(ch):-1:1
+      c = ch[i]
+      if c isa Element && c.tag == t
+        idx += 1
+        c === e && return nth_ok(a, b, idx)
+      end
+    end
+  end
+  false
+end
+
+@inline function matches_any(sels::Vector{Selector}, e::Element)
+  @inbounds for i in 1:length(sels)
+    matches(sels[i], e) && return true
+  end
+  false
+end
+
+@inline function holds_any(pairs::Vector{Tuple{Char,Selector}}, e::Element)
+  @inbounds for i in 1:length(pairs)
+    h = pairs[i]
+    holds(e, h[1], h[2]) && return true
+  end
+  false
+end
+
 "The elements beside `e` in its parent, and which of them `e` is"
 siblings(e::Element) = begin
   e.parent === nothing && return (Element[e], 1)
-  all = Element[c for c in e.parent.children if c isa Element]
+  all = Element[c for c in e.parent.children if c isa Element && c.tag != "#comment"]
   (all, something(findfirst(c -> c === e, all), 1))
 end
 
 "The element before `e` in its parent, or nothing"
-before(e::Element) = begin
-  all, i = siblings(e)
-  i > 1 ? all[i-1] : nothing
-end
+before(e::Element) = prev_el(e)
 
 @inline is_css_space(b::UInt8) = b == 0x20 || b == 0x09 || b == 0x0a || b == 0x0c || b == 0x0d
 
@@ -733,13 +977,32 @@ const CONTROLS = ("input", "button", "select", "textarea", "option", "optgroup",
 within(ok, e::Element) = any(c -> c isa Element && (ok(c) || within(ok, c)), e.children)
 
 "True when what `:has(...)` asks is true of `e`: `link` is what's between `e` and the element that `s` is for"
-holds(e::Element, link::Char, s::Selector) =
-  link == '>' ? any(c -> c isa Element && matches(s, c), e.children) :
-  link == ' ' ? within(c -> matches(s, c), e) :
-  begin
-    all, i = siblings(e)
-    link == '+' ? i < length(all) && matches(s, all[i+1]) : any(c -> matches(s, c), @view all[i+1:end])
+holds(e::Element, link::Char, s::Selector) = begin
+  if link == '>'
+    @inbounds for c in e.children
+      c isa Element && c.tag != "#comment" && matches(s, c) && return true
+    end
+    return false
+  elseif link == ' '
+    return within(c -> matches(s, c), e)
   end
+  p = e.parent
+  p === nothing && return false
+  ch = p.children
+  found = false
+  @inbounds for i in 1:length(ch)
+    c = ch[i]
+    if found
+      if c isa Element && c.tag != "#comment"
+        matches(s, c) && return true
+        link == '+' && return false
+      end
+    elseif c === e
+      found = true
+    end
+  end
+  false
+end
 
 "True when `anc` is `desc` or an ancestor of `desc`"
 @inline function has_descendant(anc::Element, desc::Union{Element,Nothing})
@@ -752,6 +1015,7 @@ end
 
 "True when the part `c` of a selector is for the element `e`"
 matches(c::Compound, e::Element) = begin
+  e.tag == "#comment" && return false
   isempty(c.tag) || c.tag == e.tag || return false
   isempty(c.id) || attr(e, "id") == c.id || return false
   if !isempty(c.classes)
@@ -771,22 +1035,33 @@ matches(c::Compound, e::Element) = begin
       has_descendant(e, HOVERED[])
     elseif kind == :active
       has_descendant(e, ACTIVED[])
-    elseif kind == :focus || kind == :focus_visible
+    elseif kind == :focus
       e === FOCUSED[]
+    elseif kind == :focus_visible
+      e === FOCUSED[] && (FOCUSED_VISIBLE[] || is_text_focus_visible(e))
     elseif kind == :focus_within
       has_descendant(e, FOCUSED[])
     elseif kind == :link
       e.tag in ("a", "area") && haskey(e.attrs, "href")
+    elseif kind == :host
+      e === CURRENT_HOST[] && (arg === nothing || matches_any(arg::Vector{Selector}, e))
     elseif kind == :root
       e.parent === nothing
     elseif kind == :empty
-      !any(n -> n isa Element || !isempty(n.text), e.children)
+      empty_ok = true
+      @inbounds for n in e.children
+        if (n isa Element && n.tag != "#comment") || (n isa Text && !isempty(n.text))
+          empty_ok = false
+          break
+        end
+      end
+      empty_ok
     elseif kind == :not
-      !any(x -> matches(x, e), arg)
+      !matches_any(arg::Vector{Selector}, e)
     elseif kind == :is || kind == :where
-      any(x -> matches(x, e), arg)
+      matches_any(arg::Vector{Selector}, e)
     elseif kind == :has
-      any(x -> holds(e, x[1], x[2]), arg)
+      holds_any(arg::Vector{Tuple{Char,Selector}}, e)
     elseif kind == :checked
       (e.tag == "input" && haskey(e.attrs, "checked")) || (e.tag == "option" && haskey(e.attrs, "selected"))
     elseif kind == :disabled
@@ -810,18 +1085,28 @@ matches(c::Compound, e::Element) = begin
       said == arg || startswith(said, arg * "-")
     elseif kind == :dir
       (lowercase(nearest(e, "dir")) == "rtl") == (arg == "rtl")
+    elseif kind == :first_child
+      is_first_child(e)
+    elseif kind == :last_child
+      is_last_child(e)
+    elseif kind == :only_child
+      is_first_child(e) && is_last_child(e)
+    elseif kind == :first_of_type
+      is_first_of_type(e)
+    elseif kind == :last_of_type
+      is_last_of_type(e)
+    elseif kind == :only_of_type
+      is_first_of_type(e) && is_last_of_type(e)
+    elseif kind == :nth_child
+      nth_child_ok(e, arg[1]::Int, arg[2]::Int, arg[3], false)
+    elseif kind == :nth_last_child
+      nth_child_ok(e, arg[1]::Int, arg[2]::Int, arg[3], true)
+    elseif kind == :nth_of_type
+      nth_of_type_ok(e, arg[1]::Int, arg[2]::Int, false)
+    elseif kind == :nth_last_of_type
+      nth_of_type_ok(e, arg[1]::Int, arg[2]::Int, true)
     else
-      all, i = siblings(e)
-      same() = filter(x -> x.tag == e.tag, all)
-      among(xs, sels) = sels === nothing ? xs : filter(x -> any(s -> matches(s, x), sels), xs)
-      at(xs) = something(findfirst(x -> x === e, xs), 0)
-      kind == :first_child ? i == 1 : kind == :last_child ? i == length(all) : kind == :only_child ? length(all) == 1 :
-      kind == :nth_child ? (xs = among(all, arg[3]); k = at(xs); k > 0 && nth_ok(arg[1], arg[2], k)) :
-      kind == :nth_last_child ? (xs = among(all, arg[3]); k = at(xs); k > 0 && nth_ok(arg[1], arg[2], length(xs) - k + 1)) :
-      kind == :first_of_type ? findfirst(x -> x.tag == e.tag, all) == i : kind == :last_of_type ? findlast(x -> x.tag == e.tag, all) == i :
-      kind == :only_of_type ? count(x -> x.tag == e.tag, all) == 1 :
-      kind == :nth_of_type ? nth_ok(arg[1], arg[2], at(same())) :
-      kind == :nth_last_of_type ? (xs = same(); nth_ok(arg[1], arg[2], length(xs) - at(xs) + 1)) : false
+      false
     end
     ok || return false
   end
@@ -853,11 +1138,22 @@ rest(s::Selector, i, e::Element) = begin
     end
     false
   elseif link == '+'
-    b = before(e)
+    b = prev_el(e)
     b !== nothing && matches(part, b) && rest(s, i + 1, b)
   else
-    all, at = siblings(e)
-    any(b -> matches(part, b) && rest(s, i + 1, b), @view all[1:at-1])
+    p = e.parent
+    p === nothing && return false
+    ch = p.children
+    found = false
+    @inbounds for j in length(ch):-1:1
+      c = ch[j]
+      if found
+        c isa Element && c.tag != "#comment" && matches(part, c) && rest(s, i + 1, c) && return true
+      elseif c === e
+        found = true
+      end
+    end
+    false
   end
 end
 
@@ -988,11 +1284,11 @@ night when its appearance is Auto: a media query's `prefers-color-scheme` is
 `dark` then. Set it with `with(f, DARK => true)`.
 """
 const DARK = ScopedValue(false)
+const REDUCED_MOTION = ScopedValue(true)
 
 # What a page that's drawn says of each thing that a media query can ask about, when it's a word.
-# The reader prefers less motion: the engine lays out all of a page for each frame that moves, so a page whose scripts move
-# its parts in on arrival (github.com hides its words until they have) shows them at once in place of a slow animation.
-const WORDS = Dict("prefers-reduced-motion" => "reduce", "prefers-contrast" => "no-preference",
+# Static snapshots ask for less motion (`REDUCED_MOTION = true`), while live interactive pages bind `REDUCED_MOTION => false`.
+const WORDS = Dict("prefers-contrast" => "no-preference",
                    "prefers-reduced-transparency" => "no-preference", "prefers-reduced-data" => "no-preference", "hover" => "hover", "any-hover" => "hover",
                    "pointer" => "fine", "any-pointer" => "fine", "scripting" => "none", "display-mode" => "browser", "color-gamut" => "srgb",
                    "forced-colors" => "none", "inverted-colors" => "none", "update" => "fast", "overflow-block" => "scroll", "overflow-inline" => "scroll",
@@ -1004,7 +1300,8 @@ feature(name, wide, high) =
   name in ("aspect-ratio", "device-aspect-ratio") ? wide / max(high, 1e-9) : name == "orientation" ? (wide > high ? "landscape" : "portrait") :
   name in ("resolution", "-webkit-device-pixel-ratio", "device-pixel-ratio") ? DENSITY : name == "color" ? 8.0 :
   name in ("monochrome", "color-index", "grid") ? 0.0 : name == "-webkit-transform-3d" ? 1.0 :
-  name == "prefers-color-scheme" ? (DARK[] ? "dark" : "light") : get(WORDS, name, nothing)
+  name == "prefers-color-scheme" ? (DARK[] ? "dark" : "light") :
+  name == "prefers-reduced-motion" ? (REDUCED_MOTION[] ? "reduce" : "no-preference") : get(WORDS, name, nothing)
 
 "The number that a query's value `v` is, for the thing `name`"
 amount(name, v) = name in ("resolution", "-webkit-device-pixel-ratio", "device-pixel-ratio") ? density(v) :
@@ -1041,7 +1338,7 @@ asks(inside, wide, high) = begin
     end
   else
     has = feature(inside, wide, high)
-    has isa String ? has != "none" : has !== nothing && has != 0
+    has isa String ? (has != "none" && has != "no-preference") : has !== nothing && has != 0
   end
 end
 

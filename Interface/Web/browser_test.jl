@@ -757,3 +757,77 @@ end
   @test b.shown == "https://example.com/nav"
   close(w)
 end
+
+@testset "boxes that stick when the page scrolls (position: sticky)" begin
+  page_html = """<!DOCTYPE html><body style="margin:0;background:#ffffff;overflow-x:clip">
+    <div style="height:60px;background:#eeeeee"></div>
+    <div id=rail style="height:600px;position:relative">
+      <nav id=toc style="position:sticky;top:20px;width:120px;height:40px;background:#cc2222">
+        <a id=toclink href="/section" style="display:block;width:120px;height:40px">Jump</a>
+      </nav>
+    </div>
+    <div id=inner style="height:120px;overflow:auto">
+      <div id=innersticky style="position:sticky;top:0px;height:20px;background:#2222cc"></div>
+      <div style="height:400px"></div>
+    </div>
+    <div style="height:800px"></div>
+  </body>"""
+  site = Dict(
+    "https://example.com/" => ("text/html", page_html),
+    "https://example.com/section" => ("text/html", "<title>Section</title><p>Arrived</p>"),
+  )
+  b = Browser(address="https://example.com/", wide=400px, high=300px, files=Fetch.Files(getter=fake(site)))
+  w = Window(b, size=(400px, 300px))
+  frame(w)
+  l = b.view.live
+  # At scroll=0, toc sits at its natural y=60
+  @test Live.evaluate(l, "Math.round(document.getElementById('toc').getBoundingClientRect().top)") == 60
+  # Scroll to 200: toc sticks to top: 20px (despite overflow-x: clip on body)
+  scroll!(b, 200)
+  frame(w)
+  @test Live.evaluate(l, "Math.round(document.getElementById('toc').getBoundingClientRect().top)") == 20
+  # Sticky element inside overflow: auto does not detach onto the document viewport
+  @test Live.evaluate(l, "Math.round(document.getElementById('innersticky').getBoundingClientRect().top)") == 460
+  # Paint draws the red sticky toc at y=20..60 in the scrolled viewport
+  p = b.view.page
+  s = Browsers.scrolled(b)
+  buf = zeros(UInt32, 400, 300)
+  info = Ref(Browsers.Skia.sk_image_info_t(C_NULL, Browsers.Skia.SK_COLOR_TYPE_BGRA_8888, Browsers.Skia.SK_ALPHA_TYPE_PREMUL, 400, 300))
+  GC.@preserve buf info begin
+    surf = Browsers.Skia.sk_surface_make_raster_direct(pointer_from_objref(info), pointer(buf), Csize_t(400 * 4), C_NULL)
+    canvas = Browsers.Skia.sk_surface_get_canvas(surf)
+    Browsers.Skia.sk_canvas_clear(canvas, 0xffffffff)
+    Browsers.Web.draw(canvas, p; y=-s, top=s, bottom=s + 300, scroll=s)
+    Browsers.Skia.sk_surface_unref(surf)
+  end
+  c = buf[50, 35]
+  @test Int((c >> 16) & 0xff) > 160 && Int((c >> 8) & 0xff) < 60 && Int(c & 0xff) < 60
+  # Scroll past the containing block (#rail ends at y=660): toc clamps at bottom of #rail (660 - 40 - 640 = -20)
+  scroll!(b, 640)
+  frame(w)
+  @test Live.evaluate(l, "Math.round(document.getElementById('toc').getBoundingClientRect().top)") == -20
+  # Scroll back to 200 and click the link inside the sticky toc
+  scroll!(b, 200)
+  frame(w)
+  click!(w, (50px, 35px))
+  frame(w); frame(w)
+  @test b.shown == "https://example.com/section"
+  close(w)
+end
+
+@testset "cross-origin fetch sends Origin header and respects ACAO" begin
+  seen_hdrs = Vector{Vector{String}}()
+  getter(address, file, about; headers=String[], method=nothing, body_file=nothing) = begin
+    push!(seen_hdrs, copy(headers))
+    has_origin = any(h -> lowercase(h) == "origin: https://app.example.com", headers)
+    write(file, "{\"ok\":1}")
+    acao = has_origin ? "https://app.example.com" : ""
+    write(about, "$address\napplication/json\n$acao\n200\n\n\n\n\n\n\n")
+    () -> true
+  end
+  f = Fetch.Files(getter=getter)
+  ld = Fetch.loader(f, "https://app.example.com/page")
+  res = ld("https://api.other.test/data", String[])
+  @test res !== nothing && res.text == "{\"ok\":1}"
+  @test any(hs -> "Origin: https://app.example.com" in hs, seen_hdrs)
+end

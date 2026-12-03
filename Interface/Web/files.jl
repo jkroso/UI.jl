@@ -81,10 +81,10 @@ that's true once that has ended. A file that couldn't be had isn't there
 then, nor is one that the site says hasn't changed (304). `headers` are sent
 with the request.
 """
-curl(address, file, about; headers=String[]) = begin
+curl(address, file, about; headers=String[], method=nothing, body_file=nothing) = begin
   said = ["%{url_effective}", "%{content_type}", "%header{access-control-allow-origin}", "%{http_code}", "%header{cache-control}",
           "%header{expires}", "%header{date}", "%header{etag}", "%header{last-modified}", "%header{age}"]
-  job = Webfetch.start(address, file; seconds=SECONDS, biggest=BIGGEST, headers, about, write_out=said)
+  job = Webfetch.start(address, file; seconds=SECONDS, biggest=BIGGEST, headers, about, write_out=said, method, body_file)
   () -> process_exited(job)
 end
 
@@ -267,33 +267,68 @@ land!(f::Files, address, got) = begin
   got
 end
 
+# Side table for non-GET request method/body keyed by `(Files, request_key)` so `struct Files` layout stays unchanged.
+const REQUEST_BODIES = WeakKeyDict{Files,Dict{String,Tuple{String,Vector{UInt8}}}}()
+
+"Key for `f.known` / `f.queue`: bare address, plus sorted sanitized custom request headers and method/body hash when present"
+request_key(address::AbstractString, headers::AbstractVector{<:AbstractString}=String[], method::AbstractString="GET", body::Union{Nothing,AbstractString,Vector{UInt8}}=nothing) = begin
+  addr = bare(address)
+  m = uppercase(String(method))
+  clean = String[]
+  for h in headers
+    s = replace(String(h), r"[\r\n\0]" => "")
+    isempty(strip(s)) || push!(clean, s)
+  end
+  (isempty(clean) && m == "GET" && body === nothing) && return addr
+  sort!(clean)
+  parts = String[addr]
+  append!(parts, clean)
+  if m != "GET" || body !== nothing
+    bbytes = body === nothing ? UInt8[] : body isa Vector{UInt8} ? body : Vector{UInt8}(codeunits(String(body)))
+    push!(parts, "\x01M:" * m * ":" * string(hash(bbytes), base=16))
+  end
+  join(parts, "\0")
+end
+
 """
 Start to get the file at `address`, unless it's here, on its way, or couldn't
 be had. A file on this computer is read at once, and so is a fresh copy that
-was kept on the disk.
+was kept on the disk. When custom `headers` or a non-GET `method`/`body` are
+provided, the plain-URL disk cache is bypassed so responses never collide.
 """
-ask!(f::Files, address::AbstractString) = begin
-  address = bare(address)
-  (isempty(address) || haskey(f.known, address)) && return f
-  local_path = path(address)
+ask!(f::Files, address::AbstractString; headers::AbstractVector{<:AbstractString}=String[], method::AbstractString="GET", body::Union{Nothing,AbstractString,Vector{UInt8}}=nothing) = begin
+  addr = bare(address)
+  m = uppercase(String(method))
+  key = request_key(addr, headers, m, body)
+  (isempty(addr) || haskey(f.known, key)) && return f
+  custom = key != addr
+  local_path = path(addr)
   if local_path !== nothing
-    land!(f, address, try Got(read(local_path), kind(local_path), "", address, "") catch; nothing end)
-  elseif !occursin(r"^https?://[^/\s]"i, address) || !f.online()
-    land!(f, address, nothing)
+    land!(f, key, try Got(read(local_path), kind(local_path), "", addr, "") catch; nothing end)
+  elseif !occursin(r"^https?://[^/\s]"i, addr) || !f.online()
+    land!(f, key, nothing)
+  elseif custom
+    if m != "GET" || body !== nothing
+      bbytes = body === nothing ? UInt8[] : body isa Vector{UInt8} ? body : Vector{UInt8}(codeunits(String(body)))
+      get!(() -> Dict{String,Tuple{String,Vector{UInt8}}}(), REQUEST_BODIES, f)[key] = (m, bbytes)
+    end
+    f.known[key] = :queued
+    push!(f.queue, key)
+    start!(f)
   else
-    k = kept(f.cache, address)
+    k = kept(f.cache, addr)
     bypass = k !== nothing && k.checked < f.fresh_from
     if k !== nothing && !bypass && k.fresh > time() && k.checked >= f.since
-      try touch(joinpath(f.cache, kept_name(address))) catch end   # it was used now, so it's deleted after the files used longer ago
-      land!(f, address, k.got)
+      try touch(joinpath(f.cache, kept_name(addr))) catch end   # it was used now, so it's deleted after the files used longer ago
+      land!(f, key, k.got)
     else
       if k !== nothing && !bypass
-        f.checking[address] = k
+        f.checking[key] = k
       elseif bypass
-        drop_kept!(f.cache, address)
+        drop_kept!(f.cache, addr)
       end
-      f.known[address] = :queued
-      push!(f.queue, address)
+      f.known[key] = :queued
+      push!(f.queue, key)
       start!(f)
     end
   end
@@ -303,16 +338,40 @@ end
 "Start to get the files that wait their turn, for as long as fewer than `AT_ONCE` are coming"
 start!(f::Files) = begin
   while f.running < AT_ONCE && !isempty(f.queue)
-    address = popfirst!(f.queue)
-    get(f.known, address, nothing) === :queued || continue   # it was forgotten since
+    key = popfirst!(f.queue)
+    get(f.known, key, nothing) === :queued || continue   # it was forgotten since
     isempty(f.dir) && (f.dir = mktempdir())
     name = joinpath(f.dir, string(f.count += 1))
-    # A kept copy that isn't fresh is sent back only if it has changed; a hard reload asks unconditionally
-    k = get(f.checking, address, nothing)
-    asks = k === nothing ? (f.fresh_from > 0 && !isempty(f.cache) ? ["Cache-Control: no-cache"] : String[]) :
-      [(isempty(k.tag) ? String[] : ["If-None-Match: $(k.tag)"]); (isempty(k.changed) ? String[] : ["If-Modified-Since: $(k.changed)"])]
-    job = try (isempty(asks) ? f.getter(address, name, name * ".about") : f.getter(address, name, name * ".about"; headers=asks), name) catch; nothing end
-    f.known[address] = job
+    parts = split(key, '\0')
+    address = String(parts[1])
+    extra = length(parts) > 1 ? String[String(p) for p in parts[2:end] if !startswith(p, "\x01M:")] : String[]
+    mb = get(get(REQUEST_BODIES, f, Dict{String,Tuple{String,Vector{UInt8}}}()), key, nothing)
+    if !isempty(extra) || mb !== nothing
+      asks = extra
+    else
+      # A kept copy that isn't fresh is sent back only if it has changed; a hard reload asks unconditionally
+      k = get(f.checking, key, nothing)
+      asks = k === nothing ? (f.fresh_from > 0 && !isempty(f.cache) ? ["Cache-Control: no-cache"] : String[]) :
+        [(isempty(k.tag) ? String[] : ["If-None-Match: $(k.tag)"]); (isempty(k.changed) ? String[] : ["If-Modified-Since: $(k.changed)"])]
+    end
+    req_method = mb === nothing ? nothing : mb[1]
+    body_path = nothing
+    if mb !== nothing && !isempty(mb[2])
+      body_path = name * ".body"
+      write(body_path, mb[2])
+    end
+    job = try
+      if req_method !== nothing && applicable(Core.kwcall, (headers=asks, method=req_method, body_file=body_path), f.getter, address, name, name * ".about")
+        (f.getter(address, name, name * ".about"; headers=asks, method=req_method, body_file=body_path), name)
+      elseif isempty(asks)
+        (f.getter(address, name, name * ".about"), name)
+      elseif applicable(Core.kwcall, (headers=asks,), f.getter, address, name, name * ".about")
+        (f.getter(address, name, name * ".about"; headers=asks), name)
+      else
+        (f.getter(address, name, name * ".about"), name)
+      end
+    catch; nothing end
+    f.known[key] = job
     job === nothing ? (f.landed += 1) : (f.running += 1)
   end
   f
@@ -343,13 +402,15 @@ kept!(f::Files, address, got, lines) = begin
   got
 end
 
-"Look whether the file at `address`, which was on its way, has come. What came is read into memory, and its file is deleted."
-settle!(f::Files, address) = begin
-  job = get(f.known, address, nothing)
+"Look whether the file at `key`, which was on its way, has come. What came is read into memory, and its file is deleted."
+settle!(f::Files, key) = begin
+  job = get(f.known, key, nothing)
   job isa Tuple || return job
   done, name = job
   (try done() catch; true end) || return job
   f.running -= 1
+  custom = occursin('\0', key)
+  address = custom ? String(first(split(key, '\0'; limit=2))) : key
   lines = try isfile(name * ".about") ? readlines(name * ".about") : String[] catch; String[] end
   got = try
     isfile(name) ? Got(read(name), about(lines, address)...) : nothing
@@ -358,24 +419,28 @@ settle!(f::Files, address) = begin
   end
   rm(name, force=true)
   rm(name * ".about", force=true)
+  rm(name * ".body", force=true)
+  rb = get(REQUEST_BODIES, f, nothing)
+  rb === nothing || delete!(rb, key)
   # A site that doesn't say what kind of file it sent leaves the end of the file's name to say it
   got !== nothing && isempty(got.type) && (got = Got(got.bytes, kind(got.address), got.charset, got.address, got.shared))
-  got = kept!(f, address, got, lines)
-  land!(f, address, got)
+  custom || (got = kept!(f, key, got, lines))
+  land!(f, key, got)
   start!(f)
   got
 end
 
 "What's known of the file at `address`: `:none` when nothing asked for it, `:coming`, `:there`, or `:failed` when it couldn't be had"
-state(f::Files, address::AbstractString) = begin
-  address = bare(address)
-  haskey(f.known, address) || return :none
-  got = settle!(f, address)
+state(f::Files, address::AbstractString; headers::AbstractVector{<:AbstractString}=String[], method::AbstractString="GET", body::Union{Nothing,AbstractString,Vector{UInt8}}=nothing) = begin
+  key = request_key(address, headers, method, body)
+  haskey(f.known, key) || return :none
+  got = settle!(f, key)
   got isa Got ? :there : got === nothing ? :failed : :coming
 end
 
 "What came from `address`, or nothing while it isn't here"
-file(f::Files, address::AbstractString) = (got = settle!(f, bare(address)); got isa Got ? got : nothing)
+file(f::Files, address::AbstractString; headers::AbstractVector{<:AbstractString}=String[], method::AbstractString="GET", body::Union{Nothing,AbstractString,Vector{UInt8}}=nothing) =
+  (got = settle!(f, request_key(address, headers, method, body)); got isa Got ? got : nothing)
 
 "How many files are on their way, or wait their turn. This looks whether each has come."
 coming(f::Files) = count(address -> (job = settle!(f, address); job isa Tuple || job === :queued), collect(keys(f.known)))
@@ -402,12 +467,37 @@ address `page`: the bytes of the file at an address, `:waiting` for one
 that's on its way, which it starts to get, and nothing for one that couldn't
 be had. A page from the web gets no file of this computer.
 """
-loader(f::Files, page::AbstractString="") = address -> begin
-  (path(address) === nothing || path(page) !== nothing) || return nothing
-  ask!(f, address)
-  s = state(f, address)
-  s == :there ? file(f, address).bytes : s == :coming ? :waiting : nothing
+struct Loader <: Function
+  files::Files
+  page::String
 end
+
+(L::Loader)(address::AbstractString, headers::Union{Nothing,AbstractVector{<:AbstractString}}=nothing, method::AbstractString="GET", body::Union{Nothing,AbstractString,Vector{UInt8}}=nothing) = begin
+  f, page = L.files, L.page
+  (path(address) === nothing || path(page) !== nothing) || return nothing
+  if headers === nothing && uppercase(String(method)) == "GET" && body === nothing
+    ask!(f, address)
+    s = state(f, address)
+    return s == :there ? file(f, address).bytes : s == :coming ? :waiting : nothing
+  end
+  hdrs = headers === nothing ? String[] : headers
+  from = origin(page)
+  req_headers = if !isempty(from) && origin(address) != from && !any(h -> startswith(lowercase(strip(h)), "origin:"), hdrs)
+    vcat(String[String(h) for h in hdrs], "Origin: " * from)
+  else
+    hdrs
+  end
+  ask!(f, address; headers=req_headers, method, body)
+  s = state(f, address; headers=req_headers, method, body)
+  s == :coming && return :waiting
+  s == :there || return nothing
+  got = file(f, address; headers=req_headers, method, body)
+  (got === nothing || !readable(f, address, page; headers=req_headers, method, body)) && return nothing
+  (text=text(got), type=got.type, url=got.address, status=200)
+end
+
+loader(f::Files, page::AbstractString="") = Loader(f, String(page))
+files_of(l) = l isa Loader ? l.files : nothing
 
 """
 True when a script of the page at the address `page` may read what came from
@@ -415,11 +505,11 @@ True when a script of the page at the address `page` may read what came from
 page's scripts may read it, or this page's. A page that's a file of this
 computer reads the files of this computer.
 """
-readable(f::Files, address::AbstractString, page::AbstractString) = begin
+readable(f::Files, address::AbstractString, page::AbstractString; headers::AbstractVector{<:AbstractString}=String[], method::AbstractString="GET", body::Union{Nothing,AbstractString,Vector{UInt8}}=nothing) = begin
   path(address) !== nothing && return path(page) !== nothing
   from = origin(page)
   # A file that the site moved is from where it ended up
-  got = file(f, address)
+  got = file(f, address; headers, method, body)
   ended = got === nothing ? address : got.address
   (!isempty(from) && origin(address) == from && origin(ended) == from) && return true
   got !== nothing && (got.shared == "*" || (!isempty(from) && lowercase(got.shared) == from))

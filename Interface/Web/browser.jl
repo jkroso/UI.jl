@@ -96,9 +96,9 @@ const PATIENCE = 6.0   # seconds that a page waits for its sheets and its script
 const SLACK = 4.0      # px that the mouse can move between going down and coming up, and still click
 const STEP = 40.0      # px that an arrow key scrolls
 const AGAIN = 0.25     # seconds between two layouts of a page whose files are still coming
-const QUICK = 0.03     # seconds: a page whose scripts and layout take longer than this in a frame is a slow page
-const SHARE = 3        # a slow page rests this many times as long as its frame took, so that the window stays yours
-const LIMIT = 4.0      # seconds that a script of the page may run before it's stopped
+const QUICK = 0.08     # seconds: a page whose scripts and layout take longer than this in a frame is a slow page
+const SHARE = 1        # a slow page rests this many times as long as its frame took, so that the window stays yours
+const LIMIT = 12.0     # seconds that a script of the page may run before it's stopped
 const AGAIN_CLICK = 0.4   # seconds between two clicks at one place that make them a double click
 const EDGE_SPEED = 12.0   # px a second that a drag scrolls the page for each px that the mouse is above or below the view
 const EDGE_MOST = 80.0    # px above or below the view past which the drag scrolls no faster
@@ -431,7 +431,8 @@ describe(b::Browser) = begin
       page!(v)
     end
     took = time() - began
-    b.rest = took > QUICK ? time() + SHARE * took : 0.0
+    animating = v.page !== nothing && Web.moving(v.page)
+    b.rest = took > (animating ? 0.15 : QUICK) ? time() + min(0.15, (animating ? 0.5 : SHARE) * took) : 0.0
   else
     redraw_in!(b, max(0.0, b.rest - time()))
   end
@@ -525,22 +526,26 @@ end
 "The element at the point `(x, y)` of the page, or nothing. Of the boxes there, it's the one that the page has last."
 element(b::Browser, x, y) = begin
   p = b.view.page
-  z, s = p.zoom, scrolled(b)
+  z, s, vh = p.zoom, scrolled(b), Float64(flt(b.high))
   places = p.list.places
-  i = findlast(q -> (py = (q.fixed ? y - s : y) / z; q.left <= x / z < q.left + q.wide && q.top <= py < q.top + q.tall), places)
+  i = findlast(q -> (dy = q.fixed ? s / z : Web.Paint.sticky_shift(p.list, q.element, s / z, vh / z); py = y / z - dy; q.left <= x / z < q.left + q.wide && q.top <= py < q.top + q.tall), places)
   i === nothing ? nothing : places[i].element
 end
 
-"The link at the point `(x, y)` of the page, or nothing when none is there or a fixed box covers it"
+"The link at the point `(x, y)` of the page, or nothing when none is there or a fixed/sticky box covers it"
 link_at(b::Browser, x, y) = begin
   p = b.view.page
-  s = scrolled(b)
-  l = Web.link(p, x, y; scroll=s)
+  s, vh = scrolled(b), Float64(flt(b.high))
+  l = Web.link(p, x, y; scroll=s, high=vh)
   l === nothing && return nothing
-  if !l.fixed
-    z = p.zoom
-    i = findlast(q -> (py = (q.fixed ? y - s : y) / z; q.left <= x / z < q.left + q.wide && q.top <= py < q.top + q.tall), p.list.places)
-    i !== nothing && p.list.places[i].fixed && return nothing
+  z = p.zoom
+  l_stuck = l.fixed || Web.Paint.link_sticky_shift(p.list, l, s, vh; zoom=z) != 0.0
+  if !l_stuck
+    i = findlast(q -> (dy = q.fixed ? s / z : Web.Paint.sticky_shift(p.list, q.element, s / z, vh / z); py = y / z - dy; q.left <= x / z < q.left + q.wide && q.top <= py < q.top + q.tall), p.list.places)
+    if i !== nothing
+      q = p.list.places[i]
+      (q.fixed || Web.Paint.sticky_shift(p.list, q.element, s / z, vh / z) != 0.0) && return nothing
+    end
   end
   l
 end
@@ -549,7 +554,12 @@ end
 place(b::Browser, e::Element) = begin
   p = b.view.page
   i = findfirst(q -> q.element === e, p.list.places)
-  i === nothing ? nothing : (q = p.list.places[i]; (q.left * p.zoom, q.top * p.zoom + (q.fixed ? scrolled(b) : 0.0), q.wide * p.zoom, q.tall * p.zoom))
+  i === nothing ? nothing : begin
+    q = p.list.places[i]
+    s, vh = scrolled(b), Float64(flt(b.high))
+    dy = q.fixed ? s : Web.Paint.sticky_shift(p.list, q.element, s / p.zoom, vh / p.zoom) * p.zoom
+    (q.left * p.zoom, q.top * p.zoom + dy, q.wide * p.zoom, q.tall * p.zoom)
+  end
 end
 
 "The element of the page that a link to `#name` leads to: the one with that `id`, or the <a> with that `name`"
@@ -739,7 +749,8 @@ caret_stops(b::Browser, e::Element) = begin
   idx = findfirst(q -> q.element === e, p.list.places)
   idx === nothing && return [(0.0, 0.0, 0.0)]
   q = p.list.places[idx]
-  dy = q.fixed ? scrolled(b) : 0.0
+  s, vh = scrolled(b), Float64(flt(b.high))
+  dy = q.fixed ? s : Web.Paint.sticky_shift(p.list, q.element, s / p.zoom, vh / p.zoom) * p.zoom
   left, top, wide, tall = q.left * p.zoom, q.top * p.zoom + dy, q.wide * p.zoom, q.tall * p.zoom
   # The letters that the page drew in the field's box, in order
   letters = NTuple{4,Float64}[]   # left, right, top, tall
@@ -975,12 +986,65 @@ onblur(b::Browser, from) = begin
   nothing
 end
 
+css_cursor_shape(c::AbstractString) = begin
+  kw = occursin(',', c) ? strip(split(c, ',')[end]) : c
+  kw == "pointer" ? :hand :
+  kw in ("text", "vertical-text") ? :ibeam :
+  kw == "crosshair" ? :crosshair :
+  kw in ("ew-resize", "col-resize", "e-resize", "w-resize") ? :resize_x :
+  kw in ("default", "not-allowed", "no-drop", "none", "wait", "progress", "grab", "grabbing", "move", "all-scroll",
+         "context-menu", "help", "cell", "alias", "copy", "zoom-in", "zoom-out", "ns-resize", "row-resize",
+         "n-resize", "s-resize", "ne-resize", "nw-resize", "se-resize", "sw-resize", "nesw-resize", "nwse-resize") ? :arrow :
+  nothing
+end
+
+function find_box_cursor(bx, e)
+  bx.element === e && return get(bx.style.vars, "cursor", nothing)
+  for c in bx.children
+    r = find_box_cursor(c, e)
+    r === nothing || return r
+  end
+  for c in bx.over
+    r = find_box_cursor(c, e)
+    r === nothing || return r
+  end
+  nothing
+end
+
+function element_cursor(b::Browser, e)
+  l = live(b)
+  if l !== nothing
+    Live.fill_boxes!(l)
+    cur = e
+    while cur !== nothing
+      bx = get(l.boxes, cur, nothing)
+      bx !== nothing && return get(bx.style.vars, "cursor", nothing)
+      cur = cur.parent
+    end
+  elseif b.view.page !== nothing
+    cur = e
+    while cur !== nothing
+      r = find_box_cursor(b.view.page.root, cur)
+      r === nothing || return r
+      cur = cur.parent
+    end
+  end
+  nothing
+end
+
 cursor(b::Browser) = begin
   b.active || return b.idle
   at = point(b)
   at === nothing && return :arrow
-  link_at(b, at...) === nothing || return :hand
   e = element(b, at...)
+  if e !== nothing
+    cur = element_cursor(b, e)
+    if cur !== nothing && cur != "auto"
+      shape = css_cursor_shape(cur)
+      shape !== nothing && return shape
+    end
+  end
+  link_at(b, at...) === nothing || return :hand
   e !== nothing && Forms.typed(e) && return :ibeam
   Select.over_words(page_words(b), at...) ? :ibeam : :arrow
 end
@@ -1004,7 +1068,7 @@ onmouse(b::Browser, ev::MouseMove) = begin
   b.down !== nothing && Keys.mouse_left in w.keys && drag!(b, at...)
   l === nothing && return handled
   Live.move!(l, at...; dx, dy, buttons=buttons(w))
-  l.scripts.changed && redraw_in!(b, 0)
+  (l.scripts.changed || l.dirty) && redraw_in!(b, 0)
   handled
 end
 
@@ -1085,6 +1149,7 @@ onkey(b::Browser, ev::KeyRelease{Keys.mouse_left}) = begin
   wake!(b)
   # The mouse that came up where it went down clicked. While a script has the mouse to itself, the mouse is always there.
   (b.locked !== nothing || hypot(at[1] - from[1], at[2] - from[2]) <= SLACK) && click!(b, at...)
+  wake!(b)
   handled
 end
 

@@ -32,8 +32,9 @@ start(address::AbstractString, file::AbstractString; fail::Bool=true, redirs::Un
       speed_limit::Union{Int,Nothing}=nothing, speed_time::Union{Int,Nothing}=nothing,
       headers::AbstractVector{<:AbstractString}=String[], resume::Bool=false, compressed::Bool=true,
       most::Union{Int,Nothing}=nothing, about::Union{AbstractString,Nothing}=nothing,
-      write_out::AbstractVector{<:AbstractString}=String[]) = begin
-  args = String["curl", "--silent"]
+      write_out::AbstractVector{<:AbstractString}=String[],
+      method::Union{AbstractString,Nothing}=nothing, body_file::Union{AbstractString,Nothing}=nothing) = begin
+  args = String["curl", "--silent", "--globoff"]
   fail && push!(args, "--fail")
   push!(args, "--location")
   redirs === nothing || push!(args, "--max-redirs", string(redirs))
@@ -45,9 +46,11 @@ start(address::AbstractString, file::AbstractString; fail::Bool=true, redirs::Un
   speed_limit === nothing || push!(args, "--speed-limit", string(speed_limit))
   speed_time === nothing || push!(args, "--speed-time", string(speed_time))
   push!(args, "--user-agent", AGENT)
+  method === nothing || push!(args, "--request", String(method))
   for h in headers
     push!(args, "--header", String(h))
   end
+  body_file === nothing || push!(args, "--data-binary", "@" * String(body_file))
   resume && push!(args, "--continue-at", "-")
   most === nothing && push!(args, "--output", String(file))
   if about !== nothing && !isempty(write_out)

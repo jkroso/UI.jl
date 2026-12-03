@@ -348,9 +348,10 @@ end
     b.remove(); document.body.appendChild(document.getElementById('a')); heard.join('|')""") == "made |in b|made |in c|made d|start null>1|in d|out b|out a|in a"
   @test js(l, "try { customElements.define('bad', class extends HTMLElement {}) } catch (e) { e.name }") == "SyntaxError"
   @test js(l, "try { new (class extends HTMLElement {})() } catch (e) { e.name + ': ' + e.message }") == "TypeError: Illegal constructor"
-  # A shadow tree holds what a script puts in it, and isn't drawn
-  @test js(l, "var s = document.body.attachShadow({mode: 'open'}); s.innerHTML = '<i>hidden</i>'; '' + (s.host === document.body) + (document.body.shadowRoot === s) + s.querySelector('i').textContent + document.querySelectorAll('i').length") == "truetruehidden0"
-  @test !occursin("hidden", join(w.before * String(w.letters) for w in Live.page!(l).words))
+  # A shadow tree holds what a script puts in it, encapsulates queries, and renders in place of unslotted light DOM
+  @test js(l, "var s = document.body.attachShadow({mode: 'open'}); s.innerHTML = '<i>shadowed</i>'; '' + (s.host === document.body) + (document.body.shadowRoot === s) + s.querySelector('i').textContent + document.querySelectorAll('i').length") == "truetrueshadowed0"
+  @test occursin("shadowed", join(w.before * String(w.letters) for w in Live.page!(l).words))
+  @test !occursin("count 1", join(w.before * String(w.letters) for w in Live.page!(l).words))
   close(l)
 end
 
@@ -600,4 +601,590 @@ end
   Live.step!(l)
   @test js(l, "globalThis.clip") == "hi"
   close(l)
+end
+
+@testset "SPA routing, fetch headers, link load, and live attributes" begin
+  seen_headers = Vector{String}[]
+  loader = (addr::AbstractString, headers::Union{Nothing,Vector{String}}=nothing) -> begin
+    if headers !== nothing
+      push!(seen_headers, copy(headers))
+      if any(h -> startswith(lowercase(h), "rsc:"), headers)
+        return (text="0:{\"ok\":true}\n", type="text/x-component", url=String(addr), status=200)
+      end
+      return (text="<html>plain</html>", type="text/html", url=String(addr), status=200)
+    end
+    endswith(addr, ".css") ? Vector{UInt8}("body { color: red }") : nothing
+  end
+  l = Live.live("<!DOCTYPE html><head></head><body><div id=d a=1 b=2></div></body>"; wide=800, high=600, base="https://example.com/", load=loader)
+  Live.page!(l)
+  # 1. fetch forwards custom headers and returns content-type header on Response
+  js(l, """
+    globalThis.rscCt = '';
+    globalThis.rscBody = '';
+    fetch('/page?_rsc=1', {headers: {rsc: '1', 'next-url': '/'}}).then(r => {
+      globalThis.rscCt = r.headers.get('content-type');
+      return r.text();
+    }).then(t => { globalThis.rscBody = t; });
+  """)
+  Live.step!(l)
+  @test js(l, "globalThis.rscCt") == "text/x-component"
+  @test js(l, "globalThis.rscBody") == "0:{\"ok\":true}\n"
+  @test !isempty(seen_headers) && any(h -> lowercase(h) == "rsc: 1", seen_headers[1])
+  # 2. history.pushState / replaceState update location.href and URL setters normalize leading delimiters
+  js(l, "history.pushState({p: 1}, '', '/components/button');")
+  @test js(l, "location.href") == "https://example.com/components/button"
+  @test js(l, "location.pathname") == "/components/button"
+  js(l, "history.replaceState({p: 2}, '', '/components/card?tab=code#api');")
+  @test js(l, "location.pathname") == "/components/card" && js(l, "location.search") == "?tab=code" && js(l, "location.hash") == "#api"
+  @test js(l, "var u = new URL('https://example.com'); u.pathname = 'v1/client'; u.search = 'a=1'; u.hash = 'top'; u.href") == "https://example.com/v1/client?a=1#top"
+  # 3. Dynamic <link rel="preload" as="style"> and <link rel="stylesheet"> fire load and populate .sheet
+  js(l, """
+    globalThis.linkLoads = [];
+    const l1 = document.createElement('link');
+    l1.rel = 'preload'; l1.as = 'style'; l1.href = '/a.css';
+    l1.addEventListener('load', () => globalThis.linkLoads.push('preload'));
+    document.head.appendChild(l1);
+    const l2 = document.createElement('link');
+    l2.rel = 'stylesheet'; l2.href = '/b.css';
+    l2.addEventListener('load', () => globalThis.linkLoads.push('sheet:' + !!l2.sheet));
+    document.head.appendChild(l2);
+  """)
+  Live.step!(l)
+  @test js(l, "globalThis.linkLoads.join(',')") == "preload,sheet:true"
+  # 4. Live attributes NamedNodeMap + removeAttributeNode (React 19 clearNode loop)
+  @test js(l, """
+    const d = document.getElementById('d');
+    const attrs = d.attributes;
+    let removed = 0;
+    while (attrs.length > 0 && removed < 10) { d.removeAttributeNode(attrs[0]); removed++; }
+    removed + ':' + d.attributes.length;
+  """) == "3:0"
+  # 5. PopStateEvent and standard event constructors
+  @test js(l, "new PopStateEvent('popstate', {state: {x: 1}}).state.x === 1 && new HashChangeEvent('hashchange', {newURL: 'a'}).newURL === 'a'") == true
+  close(l)
+end
+
+@testset "incremental style caching and invalidation" begin
+  html = """<!DOCTYPE html><html><head><style>
+    * { margin: 0; padding: 0; }
+    .group { width: 100px; height: 40px; }
+    .group:hover .gchild { color: rgb(255, 0, 0); }
+    .peer:hover ~ .psib { color: rgb(0, 128, 0); }
+    .a { color: rgb(1, 2, 3); }
+    .a.on + .b { color: rgb(4, 5, 6); }
+    .wrap:has(.flag.yes) .target { color: rgb(7, 8, 9); }
+    .list > span:last-child { color: rgb(10, 20, 30); }
+    .untouched { color: rgb(50, 60, 70); }
+  </style></head><body>
+    <div id=demos>
+      <div id=g class=group><span id=gc class=gchild>Hover me</span></div>
+      <div><div id=p class=peer style="width:100px;height:40px">Peer</div><div id=ps class=psib>Sib</div></div>
+      <div id=a class=a>A</div><div id=b class=b>B</div>
+      <div id=w class=wrap><span id=f class=flag>F</span><span id=t class=target>T</span></div>
+      <div id=ls class=list><span id=s1>1</span><span id=s2>2</span></div>
+    </div>
+    <div id=u class=untouched><span id=uc>Static</span></div>
+  </body></html>"""
+  l = Live.live(html; wide=400, high=400)
+  Live.page!(l)
+  @test js(l, "getComputedStyle(document.getElementById('gc')).color") == "rgb(0, 0, 0)"
+  @test js(l, "getComputedStyle(document.getElementById('ps')).color") == "rgb(0, 0, 0)"
+  @test js(l, "getComputedStyle(document.getElementById('b')).color") == "rgb(0, 0, 0)"
+  @test js(l, "getComputedStyle(document.getElementById('t')).color") == "rgb(0, 0, 0)"
+  @test js(l, "getComputedStyle(document.getElementById('s2')).color") == "rgb(10, 20, 30)"
+  @test js(l, "getComputedStyle(document.getElementById('uc')).color") == "rgb(50, 60, 70)"
+  @test js(l, "document.getElementById('g').getBoundingClientRect().height") == 40
+  # Capture Style identity of untouched element before mutations
+  u_el = only(filter(c -> c isa Dom.Element && Dom.attr(c, "id") == "u", l.doc.body.children))
+  Live.fill_boxes!(l)
+  u_style_before = l.boxes[u_el].style
+  # 1. Hover .group -> .gchild turns red, untouched element reuses exact Style pointer
+  Live.move!(l, 10.0, 10.0)
+  Live.page!(l)
+  @test js(l, "getComputedStyle(document.getElementById('gc')).color") == "rgb(255, 0, 0)"
+  Live.fill_boxes!(l)
+  @test l.boxes[u_el].style === u_style_before
+  # 2. Move hover to .peer -> .gchild resets, .psib turns green
+  Live.move!(l, 10.0, 55.0)
+  Live.page!(l)
+  @test js(l, "getComputedStyle(document.getElementById('gc')).color") == "rgb(0, 0, 0)"
+  @test js(l, "getComputedStyle(document.getElementById('ps')).color") == "rgb(0, 128, 0)"
+  # 3. Attribute class change invalidates `+` sibling and `:has()` ancestor descendant
+  js(l, "document.getElementById('a').classList.add('on'); document.getElementById('f').classList.add('yes');")
+  Live.page!(l)
+  @test js(l, "getComputedStyle(document.getElementById('b')).color") == "rgb(4, 5, 6)"
+  @test js(l, "getComputedStyle(document.getElementById('t')).color") == "rgb(7, 8, 9)"
+  Live.fill_boxes!(l)
+  @test l.boxes[u_el].style === u_style_before
+  # 4. Structural insertion invalidates :last-child on previous sibling
+  js(l, "const s3 = document.createElement('span'); s3.id = 's3'; s3.textContent = '3'; document.getElementById('ls').appendChild(s3);")
+  Live.page!(l)
+  @test js(l, "getComputedStyle(document.getElementById('s2')).color") == "rgb(0, 0, 0)"
+  @test js(l, "getComputedStyle(document.getElementById('s3')).color") == "rgb(10, 20, 30)"
+  close(l)
+end
+
+@testset "@starting-style, calc() transition delay, and live prefers-reduced-motion" begin
+  html = """<!DOCTYPE html><html><head><style>
+    .menu { --menu-y: -10px; opacity: 1; transform: none; transition: opacity 4s linear, transform 6s linear; }
+    .item { opacity: 1; transition: opacity 4s linear calc(min(var(--i, 0), 4) * 500ms); }
+    @starting-style {
+      .menu[data-state="open"] { opacity: 0; transform: translate(0px, var(--menu-y)) scale(0.9); }
+      .menu[data-state="open"] .item { opacity: 0; }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .menu, .item { transition: none; }
+    }
+  </style></head><body><div id=host></div></body></html>"""
+  l = Live.live(html; wide=400, high=400)
+  Live.page!(l)
+  # Live pages report prefers-reduced-motion: no-preference (both explicit and boolean media feature)
+  @test js(l, "window.matchMedia('(prefers-reduced-motion: reduce)').matches") == false
+  @test js(l, "window.matchMedia('(prefers-reduced-motion)').matches") == false
+  @test js(l, "window.matchMedia('(prefers-reduced-motion: no-preference)').matches") == true
+  # Elements inside opacity: 0 (without transform) still report non-zero layout rects for getBoundingClientRect
+  l_op = Live.live("""<!doctype html><style>body{margin:0} #wrap{opacity:0} #inner{display:inline-block;width:72px;height:20px;visibility:hidden} #btn{cursor:pointer}</style><div id="wrap"><span id="inner">Forward</span></div><button id="btn"><span id="lbl">Click</span></button>"""; wide=400, high=200)
+  Live.page!(l_op)
+  @test js(l_op, "document.getElementById('inner').getBoundingClientRect().width") ≈ 72.0 atol=0.5
+  @test js(l_op, "getComputedStyle(document.getElementById('btn')).cursor") == "pointer"
+  @test js(l_op, "getComputedStyle(document.getElementById('lbl')).cursor") == "pointer"
+  close(l_op)
+  # Mount an element with @starting-style and staggered calc() delay child
+  js(l, """
+    const m = document.createElement('div');
+    m.id = 'm'; m.className = 'menu'; m.setAttribute('data-state', 'open');
+    const it = document.createElement('div');
+    it.id = 'it'; it.className = 'item'; it.style.setProperty('--i', '2');
+    m.appendChild(it);
+    document.getElementById('host').appendChild(m);
+  """)
+  p0 = Live.page!(l)
+  # Entry transitions started from @starting-style (opacity 0, transform translate/scale)
+  m_el = only(filter(c -> c isa Dom.Element && Dom.attr(c, "id") == "m", only(filter(c -> c isa Dom.Element && Dom.attr(c, "id") == "host", l.doc.body.children)).children))
+  it_el = only(filter(c -> c isa Dom.Element && Dom.attr(c, "id") == "it", m_el.children))
+  sh_m = l.options.clock.shown[m_el]
+  sh_it = l.options.clock.shown[it_el]
+  @test length(sh_m.runs) == 2
+  @test any(r -> r.field == :opacity && r.from == 0.0 && r.to == 1.0 && r.long ≈ 4.0, sh_m.runs)
+  @test any(r -> r.field == :transform && r.long ≈ 6.0, sh_m.runs)
+  @test length(sh_it.runs) == 1 && sh_it.runs[1].field == :opacity && sh_it.runs[1].delay ≈ 1.0
+  # Reset start times to now so cold-JIT compile time doesn't skew the compositor check
+  now0 = time() - l.scripts.started
+  for who in (m_el, it_el)
+    sh = l.options.clock.shown[who]
+    l.options.clock.shown[who] = Live.StyleMod.Shown(sh.style, [Live.StyleMod.Run(r.field, r.from, r.to, now0, r.long, r.delay, r.ease, r.name) for r in sh.runs], sh.busy)
+  end
+  # Compositor fast path advances opacity/transform in-place without relayout
+  sleep(0.05)
+  p1 = Live.page!(l)
+  @test p1 === p0
+  @test 0.0 < p1.list.composited[m_el][2].opacity < 1.0
+  close(l)
+end
+
+@testset "Window, web globals, data: modules, and ES module live bindings" begin
+  files = Dict{String,String}(
+    "https://example.com/live-src.js" => """
+      let fn;
+      export function setFn(f) { fn = f; }
+      export { fn as liveFn };
+    """,
+    "https://example.com/live-use.js" => """
+      import { setFn, liveFn } from './live-src.js';
+      window.beforeSet = typeof liveFn;
+      setFn(x => x * 3);
+      window.afterSet = liveFn(7);
+    """,
+    "https://example.com/cyc-a.js" => """
+      import { getB } from './cyc-b.js';
+      export const A = 40;
+      window.cycResult = getB();
+    """,
+    "https://example.com/cyc-b.js" => """
+      import { A } from './cyc-a.js';
+      export function getB() { return A + 2; }
+    """,
+  )
+  html = """<!DOCTYPE html><html><head>
+    <script type="module" src="https://example.com/live-use.js"></script>
+    <script type="module" src="https://example.com/cyc-a.js"></script>
+    <script type="module">
+      import { v as plainV } from "data:text/javascript,export%20const%20v%20%3D%2011%3B";
+      import { v as b64V } from "data:text/javascript;base64,ZXhwb3J0IGNvbnN0IHYgPSAzMTs=";
+      window.dataSum = plainV + b64V;
+    </script>
+  </head><body></body></html>"""
+  l = Live.live(html; base="https://example.com/", load=u -> get(files, u, nothing))
+  for _ in 1:5; Live.step!(l); end
+  # Window constructor & browser identity (used by Ember's isBrowser detection)
+  @test js(l, "typeof Window === 'function'") == true
+  @test js(l, "self.constructor === Window") == true
+  @test js(l, "window instanceof Window && window instanceof EventTarget") == true
+  @test js(l, "Object.prototype.toString.call(window)") == "[object Window]"
+  # structuredClone, PerformanceObserver, Blob/File/FormData, DOMParser
+  @test js(l, "(() => { const a = {n: 1, d: new Date(1000), m: new Map([['k', [2,3]]])}; a.self = a; const b = structuredClone(a); return b !== a && b.self === b && b.d.getTime() === 1000 && b.m.get('k')[1] === 3; })()") == true
+  @test js(l, "(() => { const po = new PerformanceObserver(() => {}); po.observe({entryTypes: ['measure']}); const r = po.takeRecords(); po.disconnect(); return Array.isArray(r) && Array.isArray(PerformanceObserver.supportedEntryTypes); })()") == true
+  @test js(l, "(() => { const fd = new FormData(); fd.append('a', '1'); fd.append('f', new File(['hi'], 'a.txt', {type: 'text/plain'})); return fd instanceof FormData && fd.get('a') === '1' && fd.get('f') instanceof Blob && fd.get('f').name === 'a.txt'; })()") == true
+  @test js(l, "(() => { const d = new DOMParser().parseFromString('<div id=\"x\">hello</div>', 'text/html'); return d !== document && d.body !== document.body && d.getElementById('x').textContent === 'hello'; })()") == true
+  # data: URL ES modules & live ES module bindings (mutable export + circular import)
+  @test js(l, "window.beforeSet") == "undefined"
+  @test js(l, "window.afterSet") == 21
+  @test js(l, "window.cycResult") == 42
+  @test js(l, "window.dataSum") == 42
+  @test isempty(filter(e -> e[1] == :error, l.scripts.log))
+  close(l)
+end
+
+@testset "button wrapping, @container incremental cache, compositor transform-origin, and offscreen keyframes" begin
+  html = """<!DOCTYPE html><html><head><style>
+    body { margin: 0; font: 14px/18px Helvetica; }
+    .frame { container-type: inline-size; width: 400px; }
+    @container (min-width: 300px) {
+      .card { width: 90px; padding: 6px; text-align: left; }
+    }
+    .ring { width: 40px; height: 20px; }
+    @keyframes shimmer { 0% { background-position: 100% 0; } 100% { background-position: 0 0; } }
+    .far { margin-top: 2500px; height: 20px; background: linear-gradient(90deg, #eee, #fff); animation: shimmer 2s linear infinite; }
+  </style></head><body>
+    <div class="frame">
+      <button id="plan" class="card"><span id="blurb" style="display:block">Core docs and boards</span></button>
+      <div id="ring" class="ring" style="transform: none; transform-origin: 50% 50% 0; opacity: 1;"></div>
+    </div>
+    <div id="far" class="far">Offscreen shimmer</div>
+  </body></html>"""
+  l = Live.live(html; wide=600, high=400)
+  p0 = Live.page!(l)
+  # Button does not inherit UA white-space: pre, so long text inside wraps to multiple lines
+  @test js(l, "getComputedStyle(document.getElementById('plan')).whiteSpace") == "normal"
+  @test js(l, "document.getElementById('blurb').getBoundingClientRect().height") > 24.0
+  # Incremental style memo is active even with @container rules on the page
+  @test haskey(Live.StyleMod.STYLE_MEMO, l.options.clock)
+  @test Live.StyleMod.last_containers(l.options.clock) !== nothing
+  # Offscreen infinite keyframe animation does not report active visible motion at scroll=0
+  @test Live.all_animations_offscreen(l) == true
+  @test Live.active_motion(l) == false
+  # Updating transform + transform-origin + opacity: 1 hits compositor fast path without relayout
+  js(l, "const r = document.getElementById('ring'); r.style.transform = 'translate3d(25px, 0px, 0px)'; r.style.transformOrigin = '50% 50% 0'; r.style.opacity = '1';")
+  p1 = Live.page!(l)
+  @test p1 === p0
+  @test js(l, "Math.round(document.getElementById('ring').getBoundingClientRect().left)") == 25
+  # Microtask DOM mutations scheduled inside rAF are flushed before the very same frame's page!
+  js(l, "requestAnimationFrame(() => { Promise.resolve().then(() => { document.getElementById('ring').style.transform = 'translate3d(60px, 0px, 0px)'; }); });")
+  sleep(0.02)
+  Live.step!(l)
+  p2 = Live.page!(l)
+  @test p2 === p0
+  @test occursin("60px", Dom.attr(only(filter(c -> c isa Dom.Element && Dom.attr(c, "id") == "ring", only(filter(c -> c isa Dom.Element && Dom.attr(c, "class") == "frame", l.doc.body.children)).children)), "style"))
+  @test js(l, "Math.round(document.getElementById('ring').getBoundingClientRect().left)") == 60
+  # SVG descendant presentation attribute animations (e.g. stroke-dashoffset/pathLength) composite in-place without relayout
+  l_svg = Live.live("""<!DOCTYPE html><svg width="20" height="20" viewBox="0 0 20 20"><path id="chk" d="M2 10 L8 16 L18 4" fill="none" stroke="black" stroke-dasharray="1 1" stroke-dashoffset="1" pathLength="1"/></svg>"""; wide=200, high=200)
+  ps0 = Live.page!(l_svg)
+  js(l_svg, "const p = document.getElementById('chk'); p.setAttribute('stroke-dashoffset', '0.25'); p.setAttribute('stroke', 'green');")
+  ps1 = Live.page!(l_svg)
+  @test ps1 === ps0
+  svg_look = Live.Paint.SVG_LOOK[ps1.list]
+  chk_el = only(filter(c -> c isa Dom.Element && Dom.attr(c, "id") == "chk", only(filter(c -> c isa Dom.Element && c.tag == "svg", l_svg.doc.body.children)).children))
+  @test svg_look[chk_el].vars["stroke-dashoffset"] == "0.25"
+  @test svg_look[chk_el].vars["stroke"] == "green"
+  close(l_svg)
+  close(l)
+end
+
+@testset "WAAPI KeyframeEffect, HTMLStyleElement.sheet, and SVGSVGElement" begin
+  l = Live.live("""<!DOCTYPE html><html><head></head><body><div id="box">hi</div></body></html>"""; wide=400, high=300)
+  # Standard KeyframeEffect + Animation constructor (used by Wix Motion, etc.)
+  @test js(l, "typeof KeyframeEffect === 'function' && typeof Animation === 'function' && typeof CSSAnimation === 'function' && document.timeline instanceof DocumentTimeline") == true
+  @test js(l, """
+    (() => {
+      const box = document.getElementById('box');
+      const eff = new KeyframeEffect(box, [], {duration: 20, fill: 'forwards'});
+      eff.updateTiming({duration: 10});
+      eff.setKeyframes([{opacity: '0'}, {opacity: '0.5'}]);
+      const anim = new Animation(eff, document.timeline);
+      window._done = false;
+      anim.addEventListener('finish', () => { window._done = true; });
+      anim.play();
+      return anim.playState + ':' + eff.getKeyframes().length + ':' + eff.getTiming().duration;
+    })()
+  """) == "running:2:10"
+  sleep(0.03)
+  Live.step!(l)
+  @test js(l, "window._done") == true
+  @test js(l, "document.getElementById('box').style.opacity") == "0.5"
+
+  # HTMLStyleElement.sheet + insertRule/deleteRule + document.styleSheets (used by styled-components)
+  @test js(l, """
+    (() => {
+      const st = document.createElement('style');
+      if (st.sheet !== null) return 'detached-should-be-null';
+      document.head.appendChild(st);
+      if (!st.sheet || st.sheet.ownerNode !== st) return 'missing-sheet';
+      st.sheet.insertRule('#box { color: rgb(255, 0, 0); }', 0);
+      const found = document.styleSheets.some(s => s.ownerNode === st);
+      return found + ':' + st.sheet.cssRules.length + ':' + st.textContent.includes('rgb(255, 0, 0)');
+    })()
+  """) == "true:1:true"
+  # Detached createHTMLDocument().body style.sheet works too
+  @test js(l, """
+    (() => {
+      const s = document.createElement('style');
+      document.implementation.createHTMLDocument().body.insertBefore(s, null);
+      s.innerHTML = '.a { display: block; }';
+      return !!(s.sheet && s.sheet.cssRules.length === 1);
+    })()
+  """) == true
+
+  # SVGSVGElement & SVG subclass hierarchy
+  @test js(l, """
+    (() => {
+      const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+      const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+      return (svg instanceof SVGSVGElement) && (svg instanceof SVGGraphicsElement) && (svg instanceof SVGElement) &&
+             (path instanceof SVGPathElement) && (path instanceof SVGGraphicsElement);
+    })()
+  """) == true
+  close(l)
+end
+
+@testset "Shadow DOM rendering, live iframes + postMessage, async Image onload, POST fetch/XHR" begin
+  # Shadow DOM renders with scoped styles, <slot> projection, and does not leak IDs into document.getElementById
+  l_sh = Live.live("""<!DOCTYPE html><html><head><style>.card { height: 10px; }</style></head><body style="margin:0">
+    <div id="host"><span class="slotted">Projected</span></div>
+    <script>
+      const h = document.getElementById('host');
+      const sr = h.attachShadow({mode: 'open'});
+      sr.innerHTML = '<style>.card { height: 80px; background: rgb(0, 128, 0); }</style><div id="inner" class="card"><slot></slot></div>';
+    </script>
+  </body></html>"""; wide=400, high=300)
+  p_sh = Live.page!(l_sh)
+  @test js(l_sh, "document.getElementById('inner')") === nothing
+  @test js(l_sh, "document.getElementById('host').shadowRoot.getElementById('inner') !== null") == true
+  @test js(l_sh, "Math.round(document.getElementById('host').getBoundingClientRect().height)") == 80
+  @test any(w -> occursin("Projected", String(w.letters)), p_sh.words)
+  close(l_sh)
+
+  # Live <iframe> renders child page clipped in Subframe + bidirectional postMessage + XMLSerializer
+  child_html = """<!DOCTYPE html><html><body style="margin:0"><div id="msg" style="height:40px">waiting</div><script>
+    window.addEventListener('message', e => {
+      document.getElementById('msg').textContent = 'got:' + e.data.kind;
+      window.parent.postMessage({ack: e.data.kind}, '*');
+    });
+    window.parent.postMessage({ready: true}, '*');
+  </script></body></html>"""
+  parent_html = """<!DOCTYPE html><html><body style="margin:0">
+    <iframe id="f" src="https://embed.example.com/frame.html" style="width:200px;height:100px;border:0"></iframe>
+    <script>
+      window._got = [];
+      window.addEventListener('message', e => {
+        window._got.push({data: e.data, origin: e.origin, fromFrame: e.source === document.getElementById('f').contentWindow});
+        if (e.data && e.data.ready) document.getElementById('f').contentWindow.postMessage({kind: 'ping'}, '*');
+      });
+    </script>
+  </body></html>"""
+  l_if = Live.live(parent_html; wide=400, high=300, base="https://site.example.com/",
+                   load=src -> src == "https://embed.example.com/frame.html" ? Vector{UInt8}(codeunits(child_html)) : nothing)
+  p_if = Live.page!(l_if)
+  for _ in 1:6
+    Live.step!(l_if)
+    p_if = Live.page!(l_if)
+  end
+  @test any(i -> i isa Live.Paint.Subframe, p_if.list.items)
+  @test js(l_if, "window._got.length >= 2 && window._got[0].fromFrame && window._got[0].origin === 'https://embed.example.com' && window._got[1].data.ack === 'ping'") == true
+  @test js(l_if, "new XMLSerializer().serializeToString(document.createElementNS('http://www.w3.org/2000/svg', 'svg')).includes('<svg')") == true
+  close(l_if)
+
+  # Async HTMLImageElement waits on :waiting without premature error, then fires load once bytes arrive
+  ready_img = Ref(false)
+  png1x1 = UInt8[0x89,0x50,0x4e,0x47,0x0d,0x0a,0x1a,0x0a,0x00,0x00,0x00,0x0d,0x49,0x48,0x44,0x52,0x00,0x00,0x00,0x01,0x00,0x00,0x00,0x01,0x08,0x06,0x00,0x00,0x00,0x1f,0x15,0xc4,0x89,0x00,0x00,0x00,0x0d,0x49,0x44,0x41,0x54,0x78,0x9c,0x63,0x60,0x60,0x60,0xf8,0x0f,0x00,0x01,0x04,0x01,0x00,0x18,0xdd,0x8d,0xb4,0x00,0x00,0x00,0x00,0x49,0x45,0x4e,0x44,0xae,0x42,0x60,0x82]
+  seen_post = Ref{Any}(nothing)
+  loader_fn = (src, hdrs=nothing, method="GET", body=nothing) -> begin
+    if src == "https://site.example.com/slow.png"
+      return ready_img[] ? png1x1 : :waiting
+    elseif src == "https://api.example.com/rpc" && method == "POST"
+      seen_post[] = (hdrs, body)
+      return (text="{\"ok\":true}", type="application/json", url=src, status=200)
+    end
+    nothing
+  end
+  l_async = Live.live("""<!DOCTYPE html><body><script>
+    window._events = [];
+    const im = new Image();
+    im.onload = () => window._events.push('load');
+    im.onerror = () => window._events.push('error');
+    im.src = 'https://site.example.com/slow.png';
+    const x = new XMLHttpRequest();
+    x.open('POST', 'https://api.example.com/rpc');
+    x.setRequestHeader('Content-Type', 'application/json');
+    x.onload = () => { window._rpc = x.responseText; };
+    x.send('{"a":1}');
+  </script></body>"""; wide=200, high=200, base="https://site.example.com/", load=loader_fn)
+  Live.step!(l_async)
+  @test js(l_async, "window._events.length") == 0
+  ready_img[] = true
+  Live.step!(l_async)
+  Live.step!(l_async)
+  @test js(l_async, "window._events.join(',')") == "load"
+  @test js(l_async, "window._rpc") == "{\"ok\":true}"
+  @test seen_post[] !== nothing && seen_post[][2] == "{\"a\":1}"
+  close(l_async)
+
+  # Comments preserved, HTML attribute order preserved, :host styling, cloneNode custom element upgrade, HTMLSlotElement, iframe.sandbox, FileList, performance.timing
+  l_wc = Live.live("""<!DOCTYPE html><body><!--ssr-marker--><div id="ord" z-attr="1" a-attr="2" m-attr="3"></div><iframe id="sb" sandbox="allow-scripts allow-same-origin"></iframe></body>"""; wide=300, high=200)
+  @test js(l_wc, "document.body.firstChild.nodeType === 8 && document.body.firstChild.data === 'ssr-marker'") == true
+  @test js(l_wc, "document.getElementById('ord').getAttributeNames().join(',')") == "id,z-attr,a-attr,m-attr"
+  @test js(l_wc, "document.getElementById('sb').sandbox.contains('allow-scripts') && document.getElementById('sb').sandbox.toString().includes('allow-same-origin')") == true
+  @test js(l_wc, "typeof FileList === 'function' && typeof HTMLSlotElement === 'function' && performance.timing.navigationStart > 0") == true
+  js(l_wc, """
+    class XBtn extends HTMLElement {
+      static observedAttributes = ['variant'];
+      constructor() { super(); this.variant = 'primary'; this.attachShadow({mode: 'open'}); }
+      attributeChangedCallback(name, _old, val) { if (name === 'variant') this.variant = val; }
+    }
+    customElements.define('x-btn', XBtn);
+    const tpl = document.createElement('template');
+    tpl.innerHTML = '<!--part--><x-btn variant="plain"><span>Go</span></x-btn>';
+    const frag = document.importNode(tpl.content, true);
+    window._cloneComment = frag.firstChild.nodeType === 8 && frag.firstChild.data === 'part';
+    const b = frag.querySelector('x-btn');
+    document.body.appendChild(frag);
+    const sh = new CSSStyleSheet();
+    sh.replaceSync(':host([variant="plain"]) { background-color: rgb(10, 200, 30); }');
+    b.shadowRoot.adoptedStyleSheets = [sh];
+    b.shadowRoot.innerHTML = '<slot></slot>';
+    window._b = b;
+  """)
+  @test js(l_wc, "window._cloneComment && window._b.variant === 'plain'") == true
+  @test js(l_wc, "window._b.shadowRoot.childNodes.length === 1 && window._b.shadowRoot.firstChild instanceof HTMLSlotElement && window._b.shadowRoot.firstChild.assignedElements().length === 1") == true
+  @test js(l_wc, "getComputedStyle(window._b).backgroundColor") == "rgb(10, 200, 30)"
+
+  # React-style `inputValueTracking`: native user typing must bypass an instance `value` setter override so the framework sees the change
+  l_trk = Live.live("""<!DOCTYPE html><body><input id="q" value=""><script>
+    const q = document.getElementById('q');
+    const desc = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
+    let tracked = q.value;
+    Object.defineProperty(q, 'value', {
+      configurable: true,
+      get() { return desc.get.call(this); },
+      set(v) { tracked = String(v); desc.set.call(this, v); }
+    });
+    window._seen = [];
+    q.addEventListener('input', () => {
+      if (tracked !== q.value) {
+        tracked = q.value;
+        window._seen.push(q.value);
+      }
+    });
+  </script></body>"""; wide=200, high=100)
+  q_el = Ref{Any}(nothing)
+  Live.walk(e -> Live.attr(e, "id") == "q" && (q_el[] = e), l_trk.doc.root)
+  Live.input!(l_trk, q_el[], "radio")
+  @test js(l_trk, "window._seen.join(',')") == "radio"
+  close(l_trk)
+
+  # offsetParent/offsetLeft/offsetTop relative to nearest positioned ancestor (excluding ancestor border)
+  l_off = Live.live("""<!DOCTYPE html><body style="margin:0">
+    <div id="rel" style="position:relative;margin:40px 0 0 60px;border:4px solid black;padding:10px">
+      <div id="child" style="margin:5px 0 0 8px;width:50px;height:20px"></div>
+    </div>
+  </body>"""; wide=300, high=200)
+  @test js(l_off, "var c = document.getElementById('child'); [c.offsetParent === document.getElementById('rel'), c.offsetLeft, c.offsetTop].join(',')") == "true,18,15"
+  close(l_off)
+
+  # WAAPI Animation Origin: external inline style writes during active animation or before cancel() in onfinish must not flicker/revert
+  l_wa = Live.live("""<!DOCTYPE html><body><div id="t" style="opacity: 0; filter: blur(2px)">Hi</div><script>
+    const t = document.getElementById('t');
+    window._done = null;
+    const anim = t.animate({ opacity: [0, 1] }, { duration: 250, fill: 'both' });
+    anim.addEventListener('finish', () => {
+      t.style.opacity = '1';
+      anim.cancel();
+      window._done = t.style.opacity;
+    });
+    window._anim = anim;
+  </script></body>"""; wide=200, high=100)
+  Live.page!(l_wa)
+  sleep(0.06)
+  Live.step!(l_wa)
+  # Simulate React re-render writing stale inline opacity=0 mid-animation: live WAAPI value must win
+  mid_val = js(l_wa, "(() => { const t = document.getElementById('t'); t.style.opacity = '0'; return Number(t.style.opacity); })()")
+  @test mid_val > 0.1
+  sleep(0.25)
+  Live.step!(l_wa)
+  @test js(l_wa, "window._done") == "1"
+  @test js(l_wa, "document.getElementById('t').style.opacity") == "1"
+  close(l_wa)
+
+  # :focus-visible matches keyboard focus & text inputs, but NOT pointer clicks on buttons
+  l_fv = Live.live("""<!DOCTYPE html><style>
+    button:focus-visible { outline: 2px solid rgb(255, 0, 0); }
+    input:focus-visible { outline: 2px solid rgb(0, 128, 0); }
+  </style><body style="margin:0">
+    <button id="b" style="width:100px;height:30px">Go</button>
+    <input id="inp" type="text" style="width:100px;height:30px">
+  </body>"""; wide=300, high=100)
+  Live.page!(l_fv)
+  Live.click!(l_fv, 40.0, 15.0)
+  b_el = Ref{Any}(nothing)
+  Live.walk(e -> Live.attr(e, "id") == "b" && (b_el[] = e), l_fv.doc.root)
+  Live.focus!(l_fv, b_el[])
+  p_click = Live.page!(l_fv)
+  @test !any(it -> it isa Live.Paint.Edge && it.colors[1] == 0xffff0000, p_click.list.items)
+  Live.key!(l_fv, "keydown", "Tab")
+  p_key = Live.page!(l_fv)
+  @test any(it -> it isa Live.Paint.Edge && it.colors[1] == 0xffff0000, p_key.list.items)
+  Live.click!(l_fv, 150.0, 15.0)
+  inp_el = Ref{Any}(nothing)
+  Live.walk(e -> Live.attr(e, "id") == "inp" && (inp_el[] = e), l_fv.doc.root)
+  Live.focus!(l_fv, inp_el[])
+  p_inp = Live.page!(l_fv)
+  @test any(it -> it isa Live.Paint.Edge && it.colors[1] == 0xff008000, p_inp.list.items)
+  close(l_fv)
+
+  # Pure CSS @keyframes transform & inline filter compositing advance in-place without replacing Paint.List
+  l_cmp = Live.live("""<!DOCTYPE html><style>
+    @keyframes spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
+    #sp { width: 20px; height: 20px; animation: spin 1s linear infinite; }
+  </style><body>
+    <div id="sp"></div>
+    <div id="fl" style="opacity: 1; filter: blur(0px); width: 40px; height: 20px;">Hi</div>
+  </body>"""; wide=200, high=100)
+  p1 = Live.page!(l_cmp)
+  sp_el = Ref{Any}(nothing); fl_el = Ref{Any}(nothing)
+  Live.walk(e -> Live.attr(e, "id") == "sp" && (sp_el[] = e), l_cmp.doc.root)
+  Live.walk(e -> Live.attr(e, "id") == "fl" && (fl_el[] = e), l_cmp.doc.root)
+  m1 = p1.list.composited[sp_el[]][1].m
+  sleep(0.04)
+  p2 = Live.page!(l_cmp)
+  @test p2.list === p1.list
+  @test p2.list.composited[sp_el[]][1].m != m1
+  js(l_cmp, "document.getElementById('fl').style.filter = 'blur(4px)'")
+  p3 = Live.page!(l_cmp)
+  @test p3.list === p1.list
+  lay_fl = p3.list.composited[fl_el[]][2]
+  @test length(lay_fl.effects) == 1 && lay_fl.effects[1].kind == :blur && lay_fl.effects[1].x ≈ 4.0
+  close(l_cmp)
+
+  # Clean-subtree paint caching preserves stacking order (background behind foreground stacking-context child)
+  l_po = Live.live("""<!DOCTYPE html><body style="margin:0">
+    <div id="other" style="width:100px;height:20px">A</div>
+    <div id="wrap">
+      <div id="pill" style="position:relative;width:120px;height:32px;background:#fff;overflow:hidden">
+        <div id="face" style="opacity:1"><button id="btn" style="width:120px;height:32px">Click me</button></div>
+      </div>
+    </div>
+    <script>
+      window._hits = 0;
+      document.getElementById('btn').addEventListener('click', () => { window._hits++; });
+    </script>
+  </body>"""; wide=300, high=120)
+  Live.page!(l_po)
+  js(l_po, "document.getElementById('other').style.width = '140px'")
+  Live.page!(l_po)
+  js(l_po, "document.getElementById('other').style.width = '160px'")
+  Live.page!(l_po)
+  Live.click!(l_po, 60.0, 36.0)
+  @test js(l_po, "window._hits") == 1
+  close(l_po)
+
+  close(l_wc)
 end

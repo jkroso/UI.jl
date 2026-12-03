@@ -27,7 +27,7 @@
 # and `::after`, the numbers of its counters, and the bullet or the number of
 # each list item. A form's parts get the text that they show.
 
-@use "./dom" Element Text Document Node attr text
+@use "./dom" Element Text Document Node attr text shadow enclosing_shadow_host
 @use "./css" media
 @use "./style" Style Look Context Len ZERO sides child len px isauto alpha colour
 @use "./text" font width
@@ -373,7 +373,7 @@ shown(text, s::Style) = s.textcase == :uppercase ? uppercase(text) : s.textcase 
 no_pictures(src) = nothing
 
 "What's known while the boxes of a page are made"
-struct Env
+mutable struct Env
   look::Any                          # the style of each element, and of its parts
   pictures::Function
   films::Function                    # the video at an address, as video.jl reads it, or nothing
@@ -384,7 +384,12 @@ struct Env
   wide::Float64                      # how wide and how high the window is, for a picture that has a file for each size of window
   high::Float64
   small::IdDict{Style,Style}         # for each style that asks for small capitals, the style of its small letters
+  clean::Union{Base.IdSet{Element},Nothing}
+  box_cache::Union{IdDict{Element,Box},Nothing}
+  reused::Union{Base.IdSet{Box},Nothing}
+  dynamic::Int
 end
+counters_empty(c::Counters) = c.quotes == 0 && all(isempty, values(c.values))
 
 "A copy of the style `s`"
 clone(s::Style) = Style((getfield(s, f) for f in fieldnames(Style))...)
@@ -416,13 +421,56 @@ end
 "How many pixels to the px the picture of one file of a `srcset` has: `2x` is 2, and `800w` is 800 over how wide the picture is shown"
 candidates(srcset, shown) = begin
   out = Tuple{String,Float64}[]
-  for part in split(srcset, r",\s+|,(?=\S+\s+[0-9.]+[wx])")
-    ws = split(strip(part))
-    isempty(ws) && continue
-    how = length(ws) > 1 ? lowercase(ws[end]) : "1x"
-    n = tryparse(Float64, how[1:end-1])
-    n === nothing && continue
-    push!(out, (String(ws[1]), endswith(how, 'w') ? n / max(shown, 1.0) : n))
+  # WHATWG HTML "parse a srcset attribute": commas inside URLs (e.g. Wix/Cloudinary transforms) are part of the URL,
+  # only trailing commas before whitespace/end or commas after descriptors separate candidates.
+  isws(c::Char) = c == ' ' || c == '\t' || c == '\n' || c == '\f' || c == '\r'
+  n = lastindex(srcset)
+  i = firstindex(srcset)
+  while i <= n
+    while i <= n && (isws(srcset[i]) || srcset[i] == ',')
+      i = nextind(srcset, i)
+    end
+    i > n && break
+    u0 = i
+    while i <= n && !isws(srcset[i])
+      i = nextind(srcset, i)
+    end
+    u1 = prevind(srcset, i)
+    url = srcset[u0:u1]
+    if endswith(url, ',')
+      url = rstrip(url, ',')
+      isempty(url) || push!(out, (String(url), 1.0))
+      continue
+    end
+    # Skip whitespace before optional descriptor
+    while i <= n && isws(srcset[i])
+      i = nextind(srcset, i)
+    end
+    d0 = i
+    in_parens = false
+    while i <= n
+      c = srcset[i]
+      if c == '('
+        in_parens = true
+      elseif c == ')'
+        in_parens = false
+      elseif c == ',' && !in_parens
+        break
+      end
+      i = nextind(srcset, i)
+    end
+    desc = d0 < i ? strip(srcset[d0:prevind(srcset, i)]) : ""
+    i <= n && srcset[i] == ',' && (i = nextind(srcset, i))
+    if isempty(desc)
+      push!(out, (String(url), 1.0))
+    else
+      ws = split(desc)
+      how = lowercase(ws[end])
+      val = length(how) >= 2 ? tryparse(Float64, how[1:end-1]) : nothing
+      if val !== nothing && isfinite(val) && val > 0 && (endswith(how, 'w') || endswith(how, 'x'))
+        push!(out, (String(url), endswith(how, 'w') ? val / max(shown, 1.0) : val))
+      end
+    end
   end
   out
 end
@@ -647,8 +695,29 @@ end
 "Add to `out` the boxes that the node makes. `link` is where the link that the node is in goes."
 add!(out, n::Text, parent::Style, env::Env, link) = texts!(out, n.text, parent, env, link)
 add!(out, e::Element, parent::Style, env::Env, link) = begin
+  e.tag == "#comment" && return
   s = env.look[e]
   s.display == :none && return
+  # Fast path: reuse cached Box subtree when element & entire subtree are style/DOM-clean and self-contained
+  if env.clean !== nothing && env.box_cache !== nothing && e in env.clean && counters_empty(env.counters)
+    prev = get(env.box_cache, e, nothing)
+    if prev !== nothing && prev.style === s && prev.link == link && prev.kind == :block && !prev.atomic && s.display in (:block, :flex, :grid, :flow_root)
+      prev.item = false
+      prev.forced = NaN
+      prev.cbh = NaN
+      prev.still = (false, false)
+      prev.anchor = nothing
+      prev.lone = nothing
+      push!(out, prev)
+      env.reused !== nothing && push!(env.reused, prev)
+      return
+    end
+  end
+  dyn0 = env.dynamic
+  ce0 = env.box_cache !== nothing && counters_empty(env.counters)
+  if e.tag in ("video", "audio", "canvas", "iframe", "slot") || shadow(e) !== nothing
+    env.dynamic += 1
+  end
   e.tag == "a" && haskey(e.attrs, "href") && (link = strip(e.attrs["href"]))
   count!(env.counters, s, e)
   if e.tag == "br"
@@ -658,6 +727,24 @@ add!(out, e::Element, parent::Style, env::Env, link) = begin
     # A place where a line can break
     push!(out, Box(kind=:text, style=parent, text="\u200b"))
     return
+  elseif e.tag == "slot"
+    # A <slot> inside a shadow tree projects matching light-DOM children of the shadow host, or its own fallback children
+    host = enclosing_shadow_host(e)
+    if host !== nothing
+      want = attr(e, "name")
+      assigned = Node[]
+      for c in host.children
+        if c isa Element
+          attr(c, "slot") == want && push!(assigned, c)
+        elseif isempty(want)
+          push!(assigned, c)
+        end
+      end
+      for c in (isempty(assigned) ? e.children : assigned)
+        add!(out, c, parent, env, link)
+      end
+      return
+    end
   elseif e.tag == "img" || (e.tag == "input" && lowercase(strip(attr(e, "type"))) == "image")
     b = piece(e, s, link)
     src, dense = source(e, env)
@@ -666,6 +753,7 @@ add!(out, e::Element, parent::Style, env::Env, link) = begin
       b.natural = (Float64(found[1]) / dense, Float64(found[2]) / dense)
       # A picture that moves, like a GIF, is drawn as it is at the moment that the page is drawn
       moving = env.reels(src)
+      moving === nothing || (env.dynamic += 1)
       b.picture = moving === nothing ? found[3] : moving
       b.keeps = get(found, 4, nothing)
     end
@@ -705,7 +793,8 @@ add!(out, e::Element, parent::Style, env::Env, link) = begin
   end
   before, after = get(env.look.before, e, nothing), get(env.look.after, e, nothing)
   before === nothing || part!(kids, e, before, env, link)
-  for c in e.children
+  sr = shadow(e)
+  for c in (sr === nothing ? e.children : sr.children)
     add!(kids, c, s, env, link)
   end
   after === nothing || part!(kids, e, after, env, link)
@@ -730,6 +819,14 @@ add!(out, e::Element, parent::Style, env::Env, link) = begin
     b.markerimage = m === nothing ? nothing : env.pictures(String(strip(something(m[1], m[2], m[3]))))
   end
   complete!(b)
+  if env.box_cache !== nothing
+    if ce0 && env.dynamic == dyn0 && counters_empty(env.counters) && b.kind == :block && !b.atomic && s.display in (:block, :flex, :grid, :flow_root) &&
+       isempty(s.counterreset) && isempty(s.counterincrement) && isempty(s.counterset) && s.display != :list_item
+      env.box_cache[e] = b
+    else
+      delete!(env.box_cache, e)
+    end
+  end
   push!(out, b)
 end
 
@@ -818,9 +915,10 @@ The box of the page's <html> element, with the boxes of all that's in it.
 `wide` and `high` are how big the window is, for a picture that has a file
 for each size of window.
 """
-boxes(doc::Document, look; pictures=no_pictures, films=no_pictures, reels=no_pictures, embeds=no_pictures, at=nothing, wide=1024.0, high=800.0) = begin
+boxes(doc::Document, look; pictures=no_pictures, films=no_pictures, reels=no_pictures, embeds=no_pictures, at=nothing, wide=1024.0, high=800.0,
+      clean=nothing, box_cache=nothing, reused=nothing) = begin
   out = Box[]
-  env = Env(look, pictures, films, reels, embeds, at, Counters(), Float64(wide), Float64(high), IdDict{Style,Style}())
+  env = Env(look, pictures, films, reels, embeds, at, Counters(), Float64(wide), Float64(high), IdDict{Style,Style}(), clean, box_cache, reused, 0)
   add!(out, doc.root, Style(), env, "")
   isempty(out) ? Box(kind=:block, style=Style(display=:block)) : (out[1].kind = :block; out[1])
 end

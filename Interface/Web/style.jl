@@ -32,8 +32,8 @@
 # colour of `light-dark()`. A page that says `color-scheme: dark` is dark on
 # any screen. One that says nothing stays light, as in a browser.
 
-@use "./dom" Element Text Document attr walk
-@use "./css" Declaration Rule Stylesheet Selector sheet read! declarations matches media container container_name pieces closing resolve selectors DARK each_token element_bloom HOVERED ACTIVED FOCUSED STATE_HOVER STATE_ACTIVE STATE_FOCUS STATE_FOCUS_WITHIN has_descendant
+@use "./dom" Element Text Document attr walk text shadow shadow_host enclosing_shadow_host shadow_adopted
+@use "./css" Declaration Rule Stylesheet Selector sheet read! declarations matches media container container_name pieces closing resolve selectors DARK REDUCED_MOTION each_token element_bloom compound_bloom Bloom BLOOM_ZERO BLOOM_ALL bloom_has starting_rules merge_sheet! HOVERED ACTIVED FOCUSED FOCUSED_VISIBLE STATE_HOVER STATE_ACTIVE STATE_FOCUS STATE_FOCUS_WITHIN has_descendant CURRENT_HOST
 using Base.ScopedValues: ScopedValue, with
 @use "./text" => Fonts
 
@@ -618,6 +618,7 @@ struct Template
   names::Dict{String,Vector{Int}}   # the lines that have each name
 end
 const NO_TEMPLATE = Template(Track[], Track[], Track[], false, Dict{String,Vector{Int}}())
+Base.:(==)(a::Template, b::Template) = a === b || (a.fit == b.fit && a.tracks == b.tracks && a.again == b.again && a.after == b.after && a.names == b.names)
 
 const NO_STRINGS = String[]
 const NO_TURNS = Turn[]
@@ -625,7 +626,192 @@ const NO_SHADES = Shade[]
 const NO_EFFECTS = Effect[]
 const NO_TRACKS = Track[]
 const NO_AREAS = Vector{String}[]
-const NO_VARS = Dict{String,String}()
+# Persistent/layered variable map for `Style.vars`: avoids copying hundreds of `:root` custom properties
+# on every descendant that sets 1-4 `--tw-*` / `cursor` / SVG variables.
+mutable struct VarDict <: AbstractDict{String,String}
+  small::Vector{Pair{String,Union{String,Nothing}}}
+  big::Union{Nothing,Dict{String,Union{String,Nothing}}}
+  parent::Union{Nothing,VarDict}
+  depth::Int
+end
+VarDict() = VarDict(Pair{String,Union{String,Nothing}}[], nothing, nothing, 0)
+
+function Base.get(d::VarDict, k::AbstractString, default)
+  cur = d
+  while true
+    b = cur.big
+    if b !== nothing
+      v = get(b, k, missing)
+      if v !== missing
+        return v === nothing ? default : (v::String)
+      end
+    else
+      sm = cur.small
+      @inbounds for i in 1:length(sm)
+        p = sm[i]
+        if p.first == k
+          v = p.second
+          return v === nothing ? default : (v::String)
+        end
+      end
+    end
+    p = cur.parent
+    p === nothing && return default
+    cur = p
+  end
+end
+
+Base.haskey(d::VarDict, k::AbstractString) = get(d, k, missing) !== missing
+Base.getindex(d::VarDict, k::AbstractString) = (v = get(d, k, missing); v === missing ? throw(KeyError(k)) : v::String)
+
+function _vardict_set!(d::VarDict, k::String, v::Union{String,Nothing})
+  b = d.big
+  if b !== nothing
+    b[k] = v
+    return d
+  end
+  sm = d.small
+  @inbounds for i in 1:length(sm)
+    if sm[i].first == k
+      sm[i] = k => v
+      return d
+    end
+  end
+  if length(sm) >= 12
+    nb = Dict{String,Union{String,Nothing}}()
+    sizehint!(nb, 24)
+    @inbounds for p in sm
+      nb[p.first] = p.second
+    end
+    nb[k] = v
+    empty!(sm)
+    d.big = nb
+  else
+    push!(sm, k => v)
+  end
+  d
+end
+
+Base.setindex!(d::VarDict, v::AbstractString, k::AbstractString) = _vardict_set!(d, String(k), String(v))
+
+function Base.delete!(d::VarDict, k::AbstractString)
+  if d.parent !== nothing && haskey(d.parent, k)
+    return _vardict_set!(d, String(k), nothing)
+  end
+  b = d.big
+  if b !== nothing
+    delete!(b, k)
+  else
+    sm = d.small
+    @inbounds for i in 1:length(sm)
+      if sm[i].first == k
+        deleteat!(sm, i)
+        break
+      end
+    end
+  end
+  d
+end
+
+function _vardict_flatten(d::VarDict)
+  out = Dict{String,String}()
+  chain = VarDict[]
+  cur = d
+  while cur !== nothing
+    push!(chain, cur)
+    cur = cur.parent
+  end
+  for i in length(chain):-1:1
+    c = chain[i]
+    if c.big !== nothing
+      for (k, v) in c.big
+        v === nothing ? delete!(out, k) : (out[k] = v)
+      end
+    else
+      for (k, v) in c.small
+        v === nothing ? delete!(out, k) : (out[k] = v)
+      end
+    end
+  end
+  out
+end
+
+function Base.copy(d::VarDict)
+  if d.parent === nothing && d.big === nothing && isempty(d.small)
+    return VarDict()
+  end
+  if d.depth < 8 && (d.big !== nothing || length(d.small) >= 4)
+    return VarDict(Pair{String,Union{String,Nothing}}[], nothing, d, d.depth + 1)
+  end
+  # Flatten ONLY the small delta chain above the nearest large (`big !== nothing`) base,
+  # so `:root`'s large custom-property Dict is never copied on deep descendants.
+  chain = VarDict[]
+  cur = d
+  base = nothing
+  while cur !== nothing
+    if cur.big !== nothing
+      base = cur
+      break
+    end
+    push!(chain, cur)
+    cur = cur.parent
+  end
+  if isempty(chain)
+    return VarDict(Pair{String,Union{String,Nothing}}[], nothing, d, d.depth + 1)
+  end
+  out = Pair{String,Union{String,Nothing}}[]
+  for i in length(chain):-1:1
+    @inbounds for (k, v) in chain[i].small
+      replaced = false
+      for j in 1:length(out)
+        if out[j].first == k
+          out[j] = k => v
+          replaced = true
+          break
+        end
+      end
+      replaced || push!(out, k => v)
+    end
+  end
+  bdepth = base === nothing ? 0 : base.depth + 1
+  if length(out) > 12
+    nb = Dict{String,Union{String,Nothing}}()
+    sizehint!(nb, length(out) + 8)
+    for (k, v) in out
+      nb[k] = v
+    end
+    return VarDict(Pair{String,Union{String,Nothing}}[], nb, base, bdepth)
+  end
+  VarDict(out, nothing, base, bdepth)
+end
+
+function Base.merge(a::Dict{String,String}, b::VarDict)
+  flat = copy(a)
+  for (k, v) in _vardict_flatten(b)
+    flat[k] = v
+  end
+  nb = Dict{String,Union{String,Nothing}}()
+  sizehint!(nb, length(flat))
+  for (k, v) in flat
+    nb[k] = v
+  end
+  VarDict(Pair{String,Union{String,Nothing}}[], nb, nothing, 0)
+end
+
+Base.isempty(d::VarDict) = (d.parent === nothing && d.big === nothing && isempty(d.small)) || isempty(_vardict_flatten(d))
+Base.length(d::VarDict) = (d.parent === nothing && d.big === nothing) ? length(d.small) : length(_vardict_flatten(d))
+function Base.iterate(d::VarDict)
+  flat = _vardict_flatten(d)
+  res = iterate(flat)
+  res === nothing ? nothing : (res[1], (flat, res[2]))
+end
+function Base.iterate(::VarDict, state)
+  flat, st = state
+  res = iterate(flat, st)
+  res === nothing ? nothing : (res[1], (flat, res[2]))
+end
+
+const NO_VARS = VarDict()
 const ONE_REPEAT = [(:repeat, :repeat)]
 const ONE_PLACE = [(ZERO, ZERO)]
 const ONE_SIZE = Any[:auto]
@@ -779,7 +965,7 @@ Base.@kwdef mutable struct Style
   linecolor::UInt32 = 0xff000000
   linestyle::Symbol = :solid
   linethick::Float64 = 0.0                      # 0 for as thick as the font says
-  vars::Dict{String,String} = NO_VARS           # the page's variables (`--x`), and how an SVG shape is drawn (`fill`, `stroke`)
+  vars::VarDict = NO_VARS                       # the page's variables (`--x`), and how an SVG shape is drawn (`fill`, `stroke`)
 end
 
 const INHERITED = (:visible, :color, :family, :size, :sizeword, :sizefixed, :weight, :italic, :stretch, :smallcaps, :lineheight, :align, :alignlast, :direction, :textcase,
@@ -854,7 +1040,7 @@ words!("clear", :clear, "none", "left", "right", "both", "inline-start" => :left
 prop!("overflow", :overflow) do v, _, _, _
   ws = split(v)
   (isempty(ws) || length(ws) > 2 || !all(w -> w in ("visible", "hidden", "clip", "scroll", "auto", "overlay"), ws)) && return nothing
-  all(==("visible"), ws) ? :visible : :hidden
+  all(==("visible"), ws) ? :visible : any(w -> w in ("hidden", "scroll", "auto", "overlay"), ws) ? :hidden : :clip
 end
 words!("box-sizing", :borderbox, "border-box" => true, "content-box" => false)
 words!("visibility", :visible, "visible" => true, "hidden" => false, "collapse" => false)
@@ -1525,6 +1711,8 @@ const FLOW_SIZES = Dict("inline-size" => "width", "block-size" => "height", "min
                         "-webkit-background-clip" => "background-clip", "-webkit-mask-image" => "mask-image", "text-wrap-mode" => "text-wrap-mode",
                         "-webkit-box-flex" => "flex-grow", "-webkit-text-decoration-color" => "text-decoration-color", "font-stretch" => "font-width")
 
+const CSS_WIDE = ("inherit", "initial", "unset", "revert", "revert-layer")
+
 "The longer names that the property `name` stands for, each with its value, or nothing when it stands for itself"
 expand(name, value) = begin
   out = Pair{String,String}[]
@@ -1542,6 +1730,14 @@ expand(name, value) = begin
       push!(out, "border-$side-$kind" => v)
     end
   elseif name == "border" || name in ("border-top", "border-right", "border-bottom", "border-left")
+    lv = lowercase(strip(value))
+    if lv in CSS_WIDE
+      for side in (name == "border" ? SIDE_NAMES : (name[8:end],)), kind in ("width", "style", "color")
+        push!(out, "border-$side-$kind" => lv)
+      end
+      name == "border" && push!(out, "border-image" => lv)
+      return out
+    end
     parts = border_parts(value)
     parts === nothing && return out
     for side in (name == "border" ? SIDE_NAMES : (name[8:end],)), (kind, v) in zip(("width", "style", "color"), parts)
@@ -1576,10 +1772,20 @@ expand(name, value) = begin
     isempty(ws) && return out
     push!(out, "border-$corner-radius-x" => ws[1], "border-$corner-radius-y" => ws[end])
   elseif name == "outline"
+    lv = lowercase(strip(value))
+    if lv in CSS_WIDE
+      push!(out, "outline-width" => lv, "outline-style" => lv, "outline-color" => lv)
+      return out
+    end
     parts = border_parts(value)
     parts === nothing && return out
     push!(out, "outline-width" => parts[1], "outline-style" => parts[2], "outline-color" => parts[3])
   elseif name == "column-rule"
+    lv = lowercase(strip(value))
+    if lv in CSS_WIDE
+      push!(out, "column-rule-width" => lv, "column-rule-style" => lv, "column-rule-color" => lv)
+      return out
+    end
     parts = border_parts(value)
     parts === nothing && return out
     push!(out, "column-rule-width" => parts[1], "column-rule-style" => parts[2], "column-rule-color" => parts[3])
@@ -1589,6 +1795,12 @@ expand(name, value) = begin
       lowercase(w) == "auto" || push!(out, (occursin(r"^[0-9]+$", w) ? "column-count" : "column-width") => w)
     end
   elseif name == "background"
+    lv = lowercase(strip(value))
+    if lv in CSS_WIDE
+      push!(out, "background-color" => lv, "background-image" => lv, "background-repeat" => lv,
+            "background-position" => lv, "background-size" => lv, "background-origin" => lv, "background-clip" => lv)
+      return out
+    end
     layers = [background_layer(p) for p in pieces(value, ',')]
     (isempty(layers) || any(isnothing, layers)) && return out
     col(i, default) = join((something(l[i], default) for l in layers), ", ")
@@ -1597,6 +1809,11 @@ expand(name, value) = begin
           "background-clip" => col(7, "border-box"))
   elseif name == "font"
     lv = lowercase(strip(value))
+    if lv in CSS_WIDE
+      push!(out, "font-style" => lv, "font-weight" => lv, "font-variant-caps" => lv, "font-width" => lv,
+            "font-size" => lv, "line-height" => lv, "font-family" => lv)
+      return out
+    end
     if lv in ("caption", "icon", "menu", "message-box", "small-caption", "status-bar")
       push!(out, "font-style" => "normal", "font-weight" => "normal", "font-size" => "13px", "line-height" => "normal", "font-family" => "system-ui")
       return out
@@ -1623,12 +1840,22 @@ expand(name, value) = begin
     push!(out, "font-style" => style, "font-weight" => weight, "font-variant-caps" => caps, "font-width" => width, "font-size" => size[1], "line-height" => height,
           "font-family" => join(ws[i+1:end], " "))
   elseif name == "list-style"
+    lv = lowercase(strip(value))
+    if lv in CSS_WIDE
+      push!(out, "list-style-type" => lv, "list-style-position" => lv, "list-style-image" => lv)
+      return out
+    end
     for w in terms(value)
       lw = lowercase(w)
       lw in ("inside", "outside") ? push!(out, "list-style-position" => lw) : startswith(lw, "url(") ? push!(out, "list-style-image" => w) :
       lw == "none" ? push!(out, "list-style-type" => "none", "list-style-image" => "none") : push!(out, "list-style-type" => w)
     end
   elseif name in ("text-decoration", "-webkit-text-decoration")
+    lv = lowercase(strip(value))
+    if lv in CSS_WIDE
+      push!(out, "text-decoration-line" => lv, "text-decoration-style" => lv, "text-decoration-color" => lv, "text-decoration-thickness" => lv)
+      return out
+    end
     lines = String[]
     push!(out, "text-decoration-style" => "solid", "text-decoration-color" => "currentcolor", "text-decoration-thickness" => "auto")
     for w in terms(value)
@@ -1638,9 +1865,13 @@ expand(name, value) = begin
       lw in ("auto", "from-font") || occursin(r"^[0-9.]", lw) ? push!(out, "text-decoration-thickness" => lw) :
       colour(lw) !== nothing ? push!(out, "text-decoration-color" => lw) : nothing
     end
-    isempty(lines) || push!(out, "text-decoration-line" => join(lines, " "))
+    push!(out, "text-decoration-line" => (isempty(lines) ? "none" : join(lines, " ")))
   elseif name == "flex"
     ws = terms(lowercase(value))
+    if length(ws) == 1 && ws[1] in CSS_WIDE && ws[1] != "initial"
+      push!(out, "flex-grow" => ws[1], "flex-shrink" => ws[1], "flex-basis" => ws[1])
+      return out
+    end
     grow, shrink, basis = "1", "1", "0%"
     if ws == ["none"]
       grow, shrink, basis = "0", "0", "auto"
@@ -1660,7 +1891,12 @@ expand(name, value) = begin
     end
     push!(out, "flex-grow" => grow, "flex-shrink" => shrink, "flex-basis" => basis)
   elseif name == "flex-flow"
-    for w in terms(lowercase(value))
+    lv = lowercase(strip(value))
+    if lv in CSS_WIDE
+      push!(out, "flex-direction" => lv, "flex-wrap" => lv)
+      return out
+    end
+    for w in terms(lv)
       push!(out, (w in ("nowrap", "wrap", "wrap-reverse") ? "flex-wrap" : "flex-direction") => w)
     end
   elseif name in ("gap", "grid-gap")
@@ -1769,7 +2005,7 @@ const SHAPE = Set(["fill", "fill-opacity", "fill-rule", "stroke", "stroke-width"
                    "paint-order", "vector-effect", "shape-rendering", "marker-start", "marker-mid", "marker-end", "flood-color", "flood-opacity"])
 
 # What's understood and changes nothing in a page that's drawn once: no mouse, no time, no printer
-const UNUSED = Set(["cursor", "pointer-events", "user-select", "resize", "caret-color", "touch-action", "will-change", "transition", "transition-property",
+const UNUSED = Set(["pointer-events", "user-select", "resize", "caret-color", "touch-action", "will-change", "transition", "transition-property",
                     "transition-duration", "transition-timing-function", "transition-delay", "transition-behavior", "animation", "animation-name",
                     "animation-duration", "animation-timing-function", "animation-delay", "animation-iteration-count", "animation-direction",
                     "animation-fill-mode", "animation-play-state", "animation-composition", "animation-timeline", "scroll-behavior", "scroll-snap-type",
@@ -1803,7 +2039,7 @@ known(name, value) = begin
   end
   longer = expand(name, value)
   longer !== nothing && return !isempty(longer) && all(((n, v),) -> n == name || known(n, v), longer)
-  (name in SHAPE || name in UNUSED) && return true
+  (name == "cursor" || name in SHAPE || name in UNUSED) && return true
   m = match(r"^-(?:webkit|moz|ms|o)-(.+)$", name)
   m !== nothing && known(m[1], value)
 end
@@ -1834,7 +2070,7 @@ end
   $(_gen_get_side(1, length(STYLE_FIELDS)))
 end
 
-@eval function set_side!(s::Style, p::Prop, v)
+@eval function set_side!(s::Style, p::Prop, @nospecialize(v))
   fid = p.fid
   side = p.side
   $(_gen_set_side(1, length(STYLE_FIELDS)))
@@ -1953,9 +2189,11 @@ set!(s::Style, name::AbstractString, value::AbstractString, c::Context, parent::
     elseif name in UNUSED
       return nothing
     elseif name in ("overflow-x", "overflow-y")
-      # What's cut off across or down is cut off: the other way then scrolls, which is cut off too
+      # What's cut off across or down is cut off: `clip` clips without creating a scroll container (so `position: sticky` still sticks to the viewport)
       v = lower_strip(value)
-      v in ("hidden", "clip", "scroll", "auto", "overlay") ? (s.overflow = :hidden) : v == "inherit" ? (s.overflow = parent.overflow) : nothing
+      v in ("hidden", "scroll", "auto", "overlay") ? (s.overflow = :hidden) :
+      v == "clip" ? (s.overflow == :visible && (s.overflow = :clip)) :
+      v == "inherit" ? (s.overflow = parent.overflow) : nothing
       return nothing
     elseif name == "text-wrap-mode"
       v = lower_strip(value)
@@ -1969,9 +2207,21 @@ set!(s::Style, name::AbstractString, value::AbstractString, c::Context, parent::
     end
     longer = expand_cached(name, value)
     if longer === nothing
-      if name in SHAPE
-        s.vars === parent.vars && (s.vars = copy(s.vars))
-        lower_strip(value) == "inherit" ? (haskey(parent.vars, name) ? (s.vars[name] = parent.vars[name]) : delete!(s.vars, name)) : (s.vars[name] = String(strip(value)))
+      if name == "cursor"
+        v = lower_strip(value)
+        want = v == "inherit" ? get(parent.vars, "cursor", nothing) :
+               v in ("initial", "unset", "revert", "revert-layer") ? nothing : String(v)
+        if get(s.vars, "cursor", nothing) != want
+          s.vars === parent.vars && (s.vars = copy(s.vars))
+          want === nothing ? delete!(s.vars, "cursor") : (s.vars["cursor"] = want)
+        end
+        return nothing
+      elseif name in SHAPE
+        want = lower_strip(value) == "inherit" ? get(parent.vars, name, nothing) : String(strip(value))
+        if get(s.vars, name, nothing) != want
+          s.vars === parent.vars && (s.vars = copy(s.vars))
+          want === nothing ? delete!(s.vars, name) : (s.vars[name] = want)
+        end
         return nothing
       end
       # A name with a browser's own start, like -webkit-transform, is the name without it
@@ -2129,7 +2379,8 @@ col { display: table-column }
 colgroup { display: table-column-group }
 img, input, button, select, textarea, svg, video, canvas, iframe, object, embed, audio, progress, meter, marquee { display: inline-block }
 button, input[type=submit], input[type=button], input[type=reset] { padding: 2px 8px 3px; border: 0 solid #c8c8c8; border-radius: 5px; background-color: light-dark(#e9e9eb, #2f2f2f);
-  color: light-dark(buttontext, #dfdfdf); font: 11px system-ui; text-align: center; white-space: pre; text-indent: 0; letter-spacing: normal; text-transform: none; box-sizing: border-box }
+  color: light-dark(buttontext, #dfdfdf); font: 11px system-ui; text-align: center; text-indent: 0; letter-spacing: normal; text-transform: none; box-sizing: border-box }
+input[type=submit], input[type=button], input[type=reset] { white-space: pre }
 input { padding: 3px 6px; border: 1px solid #c8c8c8; border-radius: 5px; font: 11px system-ui; width: 141px; background-color: light-dark(field, #1e1e1e); color: light-dark(fieldtext, #fff); white-space: pre;
   overflow: hidden; text-indent: 0; letter-spacing: normal; text-transform: none; text-align: start }
 input[type=submit], input[type=button], input[type=reset], input[type=image] { width: auto; overflow: visible }
@@ -2389,40 +2640,87 @@ struct Index
   attrs::Dict{String,Vector{Rule}}
   roots::Vector{Rule}
   universal::Vector{Rule}   # bare `*` / `*::before` / `*::after` rules (always match every element without calling `matches`)
+  hosts::Vector{Rule}       # `:host` / `:host(...)` rules (only tested on shadow hosts, never on light DOM)
   rest::Vector{Rule}
 end
 
+function _push_unique_rule!(bucket::Vector{Rule}, r::Rule)
+  (!isempty(bucket) && bucket[end] === r) || any(x -> x === r, bucket) || push!(bucket, r)
+end
+
+function _index_branch_bucket(s::Index, sp)
+  !isempty(sp.id) && return get!(() -> Rule[], s.ids, sp.id)
+  !isempty(sp.classes) && return get!(() -> Rule[], s.classes, sp.classes[1])
+  !isempty(sp.tag) && return get!(() -> Rule[], s.tags, sp.tag)
+  !isempty(sp.attrs) && return get!(() -> Rule[], s.attrs, sp.attrs[1][1])
+  nothing
+end
+
 Index(rules) = begin
-  s = Index(Dict{String,Vector{Rule}}(), Dict{String,Vector{Rule}}(), Dict{String,Vector{Rule}}(), Dict{String,Vector{Rule}}(), Rule[], Rule[], Rule[])
+  s = Index(Dict{String,Vector{Rule}}(), Dict{String,Vector{Rule}}(), Dict{String,Vector{Rule}}(), Dict{String,Vector{Rule}}(), Rule[], Rule[], Rule[], Rule[])
   for r in rules
     p = r.selector.pseudo
     (p == :none || p == :before || p == :after || p == :marker) || continue
     part = r.selector.parts[1]
     any(x -> x[1] == :never, part.pseudos) && continue
-    into = !isempty(part.id) ? get!(() -> Rule[], s.ids, part.id) :
-           !isempty(part.classes) ? get!(() -> Rule[], s.classes, part.classes[1]) :
-           !isempty(part.tag) ? get!(() -> Rule[], s.tags, part.tag) :
-           !isempty(part.attrs) ? get!(() -> Rule[], s.attrs, part.attrs[1][1]) :
-           any(x -> x[1] == :root, part.pseudos) ? s.roots :
-           (length(r.selector.parts) == 1 && isempty(part.pseudos)) ? s.universal : s.rest
-    push!(into, r)
+    if any(x -> x[1] == :host, part.pseudos)
+      push!(s.hosts, r)
+      continue
+    end
+    if !isempty(part.id)
+      push!(get!(() -> Rule[], s.ids, part.id), r)
+    elseif !isempty(part.classes)
+      push!(get!(() -> Rule[], s.classes, part.classes[1]), r)
+    elseif !isempty(part.tag)
+      push!(get!(() -> Rule[], s.tags, part.tag), r)
+    elseif !isempty(part.attrs)
+      push!(get!(() -> Rule[], s.attrs, part.attrs[1][1]), r)
+    elseif any(x -> x[1] == :root, part.pseudos)
+      push!(s.roots, r)
+    elseif length(r.selector.parts) == 1 && isempty(part.pseudos)
+      push!(s.universal, r)
+    else
+      # Try to index `:is(...)` / `:where(...)` rules into concrete buckets when every branch has a key
+      indexed = false
+      for (pk, pv) in part.pseudos
+        if (pk == :is || pk == :where) && pv isa Vector{Selector} && !isempty(pv)
+          all_ok = true
+          for sel in pv
+            sp = sel.parts[1]
+            if isempty(sp.id) && isempty(sp.classes) && isempty(sp.tag) && isempty(sp.attrs)
+              all_ok = false
+              break
+            end
+          end
+          if all_ok
+            for sel in pv
+              b = _index_branch_bucket(s, sel.parts[1])
+              b !== nothing && _push_unique_rule!(b, r)
+            end
+            indexed = true
+            break
+          end
+        end
+      end
+      indexed || push!(s.rest, r)
+    end
   end
   s
 end
 
-@inline function try_rules(f, rules::Vector{Rule}, e::Element, anc_bits::UInt64, parent_bits::UInt64, state_bits::UInt8)
+@inline function try_rules(f, rules::Vector{Rule}, e::Element, anc_bits::Bloom, parent_bits::Bloom, state_bits::UInt8)
   @inbounds for r in rules
     sel = r.selector
     ((sel.state_mask & state_bits) == sel.state_mask) &&
-    ((sel.parent_mask & parent_bits) == sel.parent_mask) &&
-    ((sel.anc_mask & anc_bits) == sel.anc_mask) &&
+    bloom_has(parent_bits, sel.parent_mask) &&
+    bloom_has(anc_bits, sel.anc_mask) &&
     matches(sel, e) && f(r)
   end
   nothing
 end
 
 "Call `f` with each rule of `s` that's for the element `e`, or for a part of it"
-each_rule(f, s::Index, e::Element, anc_bits::UInt64=typemax(UInt64), parent_bits::UInt64=typemax(UInt64), state_bits::UInt8=UInt8(0x0f)) = begin
+each_rule(f, s::Index, e::Element, anc_bits::Bloom=BLOOM_ALL, parent_bits::Bloom=BLOOM_ALL, state_bits::UInt8=UInt8(0x0f)) = begin
   if !isempty(s.ids)
     id = attr(e, "id")
     if !isempty(id)
@@ -2540,7 +2838,7 @@ Clock() = Clock(IdDict{Any,Dict{String,Tuple{Float64,Bool}}}(), IdDict{Any,Shown
                 IdDict{Any,Dict{String,Tuple{Float64,Bool}}}(), IdDict{Any,Shown}(), Tuple{Any,String,String,Float64}[])
 
 "Start to work the styles out again: what the last time noted and didn't commit is dropped"
-again!(k::Clock) = (empty!(k.nextbegan); empty!(k.nextshown); empty!(k.nextended); k)
+again!(k::Clock) = (empty!(k.nextbegan); empty!(k.nextshown); empty!(k.nextended); delete!(PENDING_MEMO, k); delete!(PENDING_CONTAINERS, k); delete!(PENDING_ANIMS, k); k)
 
 """
 When the animation `name` of `who` started: now, `at` seconds after the page
@@ -2562,8 +2860,48 @@ const NO_STARTS = Dict{String,Tuple{Float64,Bool}}()
 commit!(k::Clock) = begin
   k.began, k.nextbegan = k.nextbegan, IdDict{Any,Dict{String,Tuple{Float64,Bool}}}()
   k.shown, k.nextshown = k.nextshown, IdDict{Any,Shown}()
+  act = Pair{Any,Shown}[]
+  for (who, sh) in k.shown
+    (sh.busy || !isempty(sh.runs)) && push!(act, who => sh)
+  end
+  ACTIVE_SHOWN[k] = act
   append!(k.ended, k.nextended)
   empty!(k.nextended)
+  pa = pop!(PENDING_ANIMS, k, nothing)
+  if pa === nothing || isempty(pa)
+    delete!(ACTIVE_ANIMS, k)
+  else
+    ACTIVE_ANIMS[k] = pa
+  end
+  memo = pop!(PENDING_MEMO, k, nothing)
+  if memo !== nothing
+    STYLE_MEMO[k] = memo
+    if haskey(PENDING_CONTAINERS, k)
+      pc = pop!(PENDING_CONTAINERS, k)
+      if pc === nothing
+        delete!(MEMO_CONTAINERS, k)
+      else
+        MEMO_CONTAINERS[k] = pc
+      end
+    else
+      delete!(MEMO_CONTAINERS, k)
+    end
+    st = get(TRACKED_DIRTY, memo.root, nothing)
+    if st !== nothing
+      st.all = false
+      empty!(st.els)
+      empty!(st.subtrees)
+    end
+    ss = get(TRACKED_SELF, memo.root, nothing)
+    ss === nothing || empty!(ss)
+    sa = get(TRACKED_ATTRS, memo.root, nothing)
+    sa === nothing || empty!(sa)
+    sc = get(TRACKED_CHILDREN, memo.root, nothing)
+    sc === nothing || empty!(sc)
+  else
+    delete!(STYLE_MEMO, k)
+    delete!(MEMO_CONTAINERS, k)
+  end
   k
 end
 
@@ -2575,10 +2913,21 @@ const FILLS = Dict("none" => :none, "forwards" => :forwards, "backwards" => :bac
 const EASES = Dict("ease" => (0.25, 0.1, 0.25, 1.0), "ease-in" => (0.42, 0.0, 1.0, 1.0), "ease-out" => (0.0, 0.0, 0.58, 1.0), "ease-in-out" => (0.42, 0.0, 0.58, 1.0))
 const NO_MOTIONS = Motion[]
 
-"How many seconds a time like `1.5s` or `200ms` is, or nothing"
+const TIME_CTX = Context(0.0, 16.0, false, 0.0)
+
+"How many seconds a time like `1.5s`, `200ms`, or `calc(min(2, 4) * 35ms)` is, or nothing"
 seconds(v) = begin
   m = match(r"^([+-]?(?:[0-9]*\.)?[0-9]+)(s|ms)$", v)
-  m === nothing ? nothing : Base.parse(Float64, m[1]) / (m[2] == "ms" ? 1000 : 1)
+  m !== nothing && return Base.parse(Float64, m[1]) / (m[2] == "ms" ? 1000 : 1)
+  occursin(r"^(?:calc|min|max|clamp)\(", v) || return nothing
+  has_time = false
+  norm = replace(v, r"([+-]?(?:[0-9]*\.)?[0-9]+)(ms|s)\b" => s -> begin
+    has_time = true
+    endswith(s, "ms") ? string(Base.parse(Float64, s[1:end-2]) / 1000) : s[1:end-1]
+  end)
+  has_time || return nothing
+  res = math(norm, TIME_CTX)
+  res isa Float64 && isfinite(res) ? res : nothing
 end
 
 iseasing(w) = haskey(EASES, w) || w in ("linear", "step-start", "step-end") || occursin(r"^(cubic-bezier|steps|linear)\(", w)
@@ -2722,6 +3071,15 @@ mix(a::Float64, b::Float64, t) = a == b ? a : isfinite(a) && isfinite(b) ? betwe
 mix(a::Int, b::Int, t) = a == b || a == NO_Z || b == NO_Z ? (t < 0.5 ? a : b) : round(Int, between(Float64(a), Float64(b), t))
 simple(l::Len) = !l.auto && l.how == :length && l.math === nothing
 mix(a::Len, b::Len, t) = a === b ? a : simple(a) && simple(b) ? Len(between(a.px, b.px, t), between(a.pct, b.pct, t), between(a.em, b.em, t), false, :length, nothing) : t < 0.5 ? a : b
+mix(a::Size, b::Size, t) = a == b ? a : a.kind == b.kind ?
+  (a.kind == :fr ? Size(:fr, ZERO, between(a.fr, b.fr, t)) : a.kind == :length ? Size(:length, mix(a.len, b.len, t), 0.0) : a) :
+  (t < 0.5 ? a : b)
+mix(a::Track, b::Track, t) = Track(mix(a.min, b.min, t), mix(a.max, b.max, t))
+mix(a::Template, b::Template, t) =
+  a === b ? a :
+  (length(a.tracks) == length(b.tracks) && isempty(a.again) && isempty(b.again) && isempty(a.after) && isempty(b.after)) ?
+    Template(Track[mix(x, y, t) for (x, y) in zip(a.tracks, b.tracks)], a.again, a.after, a.fit, t < 0.5 ? a.names : b.names) :
+  (t < 0.5 ? a : b)
 mix(a::UInt32, b::UInt32, t) = begin
   (a == b || a == CURRENT || b == CURRENT) && return t < 0.5 ? a : b
   part(x, k) = Float64((x >> k) & 0xff)
@@ -2995,6 +3353,142 @@ same(a, b) = a === b || isequal(a, b)
   true
 end
 
+const USED_VARS_CACHE = IdDict{Vector{Rule},Set{String}}()
+const INLINE_USED_VARS = WeakKeyDict{Element,Set{String}}()
+const EMPTY_STR_SET = Set{String}()
+const CURRENT_USED_VARS = Ref{Set{String}}(EMPTY_STR_SET)
+const CURRENT_INLINE_VARS = Ref{Set{String}}(EMPTY_STR_SET)
+
+function scan_vars!(out::Set{String}, s::AbstractString)
+  occursin("var(", s) || return false
+  added = false
+  i = 1
+  n = lastindex(s)
+  while i <= n
+    r = findnext("var(", s, i)
+    r === nothing && break
+    j = nextind(s, last(r))
+    while j <= n && (s[j] == ' ' || s[j] == '\t' || s[j] == '\n' || s[j] == '\r')
+      j = nextind(s, j)
+    end
+    k = j
+    while k <= n
+      c = s[k]
+      (c == ',' || c == ')' || c == ' ' || c == '\t' || c == '\n' || c == '\r') && break
+      k = nextind(s, k)
+    end
+    if k > j
+      nm = String(SubString(s, j, prevind(s, k)))
+      if startswith(nm, "--") && !(nm in out)
+        push!(out, nm)
+        added = true
+      end
+    end
+    i = k
+  end
+  added
+end
+
+function get_used_vars(idx::Index, css::Stylesheet)
+  hit = get(USED_VARS_CACHE, idx.rest, nothing)
+  hit !== nothing && return hit
+  out = Set{String}()
+  scan_rules(rules::Vector{Rule}) = begin
+    @inbounds for r in rules
+      for d in r.prop_decls
+        scan_vars!(out, d.value)
+      end
+      for d in r.var_decls
+        scan_vars!(out, d.value)
+      end
+    end
+  end
+  for v in values(idx.ids); scan_rules(v); end
+  for v in values(idx.classes); scan_rules(v); end
+  for v in values(idx.tags); scan_rules(v); end
+  for v in values(idx.attrs); scan_rules(v); end
+  scan_rules(idx.roots)
+  scan_rules(idx.rest)
+  sidx = get(STARTING_INDEX_CACHE, idx.rest, nothing)
+  if sidx !== nothing
+    for v in values(sidx.ids); scan_rules(v); end
+    for v in values(sidx.classes); scan_rules(v); end
+    for v in values(sidx.tags); scan_rules(v); end
+    for v in values(sidx.attrs); scan_rules(v); end
+    scan_rules(sidx.roots)
+    scan_rules(sidx.rest)
+  end
+  for stops in values(css.frames)
+    for (_, decls) in stops
+      for d in decls
+        scan_vars!(out, d.value)
+      end
+    end
+  end
+  length(USED_VARS_CACHE) >= 64 && empty!(USED_VARS_CACHE)
+  USED_VARS_CACHE[idx.rest] = out
+  out
+end
+
+function _var_used(k::String, used::Set{String}, inline_used::Set{String})
+  !startswith(k, "--") || k in used || k in inline_used
+end
+
+function vars_equal_used(a::VarDict, b::VarDict, used::Set{String}, inline_used::Set{String})
+  a === b && return true
+  if a.parent === b.parent
+    # Fast path: both fork from the exact same parent VarDict; only compare their local delta keys!
+    if a.big !== nothing
+      for (k, _) in a.big
+        _var_used(k, used, inline_used) && get(a, k, nothing) != get(b, k, nothing) && return false
+      end
+    else
+      @inbounds for p in a.small
+        k = p.first
+        _var_used(k, used, inline_used) && get(a, k, nothing) != get(b, k, nothing) && return false
+      end
+    end
+    if b.big !== nothing
+      for (k, _) in b.big
+        _var_used(k, used, inline_used) && get(a, k, nothing) != get(b, k, nothing) && return false
+      end
+    else
+      @inbounds for p in b.small
+        k = p.first
+        _var_used(k, used, inline_used) && get(a, k, nothing) != get(b, k, nothing) && return false
+      end
+    end
+    return true
+  end
+  fa = _vardict_flatten(a)
+  fb = _vardict_flatten(b)
+  for (k, v) in fa
+    if _var_used(k, used, inline_used) && get(fb, k, nothing) != v
+      return false
+    end
+  end
+  for (k, _) in fb
+    if _var_used(k, used, inline_used) && !haskey(fa, k)
+      return false
+    end
+  end
+  true
+end
+
+@eval function inherited_equal(a::Style, b::Style)
+  a === b && return true
+  a.display == b.display || return false
+  $((:(same(a.$f, b.$f) || return false) for f in INHERITED if f != :vars)...)
+  vars_equal_used(a.vars, b.vars, CURRENT_USED_VARS[], CURRENT_INLINE_VARS[])
+end
+
+const INHERIT_NON_INH = WeakKeyDict{Element,Bool}()
+const LAST_STYLES_CHANGED = Ref{Bool}(true)
+const LAST_CLEAN_ROOTS = Base.IdSet{Element}()
+
+@inline same_opt_style(a::Union{Style,Nothing}, b::Union{Style,Nothing}) =
+  a === b || (a !== nothing && b !== nothing && styles_equal(a, b))
+
 "The value of a change that's under way, `t` seconds after it started to move"
 value(r::Run, t) = t <= 0 ? r.from : r.field == :visible ? (r.from || r.to) : mix(r.from, r.to, eased(r.ease, t / r.long))
 
@@ -3018,8 +3512,8 @@ that an animation of the element runs.
 Gives the parts that are changing for what's in the element, and when the last
 of the changes ends.
 """
-change!(k::Clock, s::Style, parent::Style, found::Vector{Found}, who, moving, busy::Bool, at) = begin
-  before = get(k.shown, who, nothing)
+change!(k::Clock, s::Style, parent::Style, found::Vector{Found}, who, moving, busy::Bool, at; starting::Union{Shown,Nothing}=nothing) = begin
+  before = starting !== nothing ? starting : get(k.shown, who, nothing)
   runs = before === nothing ? NO_RUNS : before.runs
   # Fast path: when no transition is already running and the computed Style is identical to last frame, skip transition scanning completely!
   if before !== nothing && isempty(runs) && styles_equal(before.style::Style, s)
@@ -3042,8 +3536,16 @@ change!(k::Clock, s::Style, parent::Style, found::Vector{Found}, who, moving, bu
     still = busy || before.busy
     kept = Run[]
     # A change that's under way goes on while what it goes to is still the style
+    pinned = PIN_TRANSITIONS[]
+    unp = pinned ? get!(() -> IdDict{Any,Bool}(), UNPAINTED_RUNS, k) : get(UNPAINTED_RUNS, k, nothing)
+    was_unp = unp !== nothing && haskey(unp, who)
     for r in runs
-      same(r.to, getfield(s, r.field)) && push!(kept, r)
+      if same(r.to, getfield(s, r.field))
+        push!(kept, was_unp ? Run(r.field, r.from, r.to, at, r.long, r.delay, r.ease, r.name) : r)
+      end
+    end
+    if !pinned && was_unp
+      delete!(unp, who)
     end
     if !still && !isempty(specs)
       seen = Set{Symbol}()
@@ -3063,6 +3565,7 @@ change!(k::Clock, s::Style, parent::Style, found::Vector{Found}, who, moving, bu
         f == :visible || (mid = mix(from, to, 0.5); !same(mid, from) && !same(mid, to)) || continue
         i === nothing || (from = value(runs[i], at - runs[i].start - runs[i].delay))
         push!(kept, Run(f, from, to, at, spec.long, spec.delay, spec.ease, property(f, from, to)))
+        pinned && (unp[who] = true)
       end
     end
     runs = kept
@@ -3079,7 +3582,8 @@ change!(k::Clock, s::Style, parent::Style, found::Vector{Found}, who, moving, bu
       if t >= r.long
         push!(k.nextended, (who, "transitionend", r.name, r.long))
       else
-        setfield!(s, r.field, value(r, t))
+        v = value(r, t)
+        setfield!(s, r.field, r.field == :opacity ? clamp(Float64(v), 0.0, 1.0) : v)
         until = max(until, r.start + r.delay + r.long)
         push!(left, r)
       end
@@ -3096,6 +3600,46 @@ change!(k::Clock, s::Style, parent::Style, found::Vector{Found}, who, moving, bu
   busy && (going = EVERY)
   k.nextshown[who] = Shown(target, runs, busy)
   (going, until)
+end
+const PIN_TRANSITIONS = ScopedValue(false)
+const UNPAINTED_RUNS = WeakKeyDict{Clock,IdDict{Any,Bool}}()
+
+"Anchor any transitions started during synchronous JS layout queries to the first real painted frame `now`"
+function anchor_unpainted!(k::Clock, now::Float64)
+  unp = get(UNPAINTED_RUNS, k, nothing)
+  (unp === nothing || isempty(unp)) && return 0.0
+  max_until = 0.0
+  for who in keys(unp)
+    sh = get(k.shown, who, nothing)
+    (sh === nothing || isempty(sh.runs)) && continue
+    new_runs = Run[Run(r.field, r.from, r.to, now, r.long, r.delay, r.ease, r.name) for r in sh.runs]
+    for r in new_runs
+      max_until = max(max_until, r.start + r.delay + r.long)
+    end
+    k.shown[who] = Shown(sh.style, new_runs, sh.busy)
+  end
+  empty!(unp)
+  max_until
+end
+
+"Shift any `Run`s started at `began_at` forward to `done_at` so Frame 1 layout time isn't eaten out of the animation"
+function shift_new_runs!(k::Clock, began_at::Float64, done_at::Float64)
+  done_at <= began_at && return 0.0
+  max_until = 0.0
+  for (who, sh) in k.shown
+    isempty(sh.runs) && continue
+    any_new = false
+    for r in sh.runs
+      abs(r.start - began_at) < 1e-6 && (any_new = true; break)
+    end
+    any_new || continue
+    new_runs = Run[abs(r.start - began_at) < 1e-6 ? Run(r.field, r.from, r.to, done_at, r.long, r.delay, r.ease, r.name) : r for r in sh.runs]
+    for r in new_runs
+      max_until = max(max_until, r.start + r.delay + r.long)
+    end
+    k.shown[who] = Shown(sh.style, new_runs, sh.busy)
+  end
+  max_until
 end
 const NOT_MOVING = Symbol[]
 
@@ -3213,24 +3757,27 @@ struct CachedSheet
   contained::Bool
   imports::Vector{Tuple{String,Any,UInt64}}
 end
-const SHEET_CACHE = Dict{Tuple{String,String,Float64,Float64,Bool,Vector{Tuple{String,String}}},CachedSheet}()
+const SHEET_CACHE = Dict{Tuple{String,String,Float64,Float64,Bool,Bool,Vector{Tuple{String,String}}},CachedSheet}()
+const SINGLE_SHEET_CACHE = Dict{Tuple{String,String,String,Float64,Float64,Bool,Bool},Tuple{Stylesheet,Vector{Tuple{String,Any,UInt64}}}}()
+const STARTING_INDEX_CACHE = IdDict{Vector{Rule},Index}()
 
-"Look up or parse the page's stylesheets and build its media-filtered selector index"
-cached_sheet(doc::Document, wide::Float64, high::Float64, extra::AbstractString, from::AbstractString, load) = begin
-  key = (String(from), String(extra), wide, high, DARK[], doc.sheets)
-  entry = get(SHEET_CACHE, key, nothing)
-  if entry !== nothing
-    valid = true
-    for (addr, prev_ref, prev_h) in entry.imports
-      got = try load(addr) catch; nothing end
-      if got === prev_ref
-        continue
-      elseif got === nothing || prev_ref === nothing || hash(got) != prev_h
-        valid = false
-        break
-      end
+function imports_valid(imports::Vector{Tuple{String,Any,UInt64}}, load)
+  for (addr, prev_ref, prev_h) in imports
+    got = try load(addr) catch; nothing end
+    if got === prev_ref
+      continue
+    elseif got === nothing || prev_ref === nothing || hash(got) != prev_h
+      return false
     end
-    valid && return entry
+  end
+  true
+end
+
+function parsed_single_sheet(words::String, m::String, from::String, wide::Float64, high::Float64, load)
+  skey = (words, m, from, wide, high, DARK[], REDUCED_MOTION[])
+  hit = get(SINGLE_SHEET_CACHE, skey, nothing)
+  if hit !== nothing && imports_valid(hit[2], load)
+    return hit
   end
   raw_imports = Tuple{String,Any,UInt64}[]
   text(address) = begin
@@ -3238,20 +3785,67 @@ cached_sheet(doc::Document, wide::Float64, high::Float64, extra::AbstractString,
     push!(raw_imports, (address, found, found === nothing ? UInt64(0) : hash(found)))
     found === nothing ? nothing : found isa AbstractString ? String(found) : String(copy(found))
   end
-  css = Stylesheet(load=text, supports=known)
+  single = Stylesheet(load=text, supports=known)
+  single.wide, single.high = wide, high
+  read!(single, words; media=isempty(strip(m)) ? String[] : [m], base=from)
+  length(SINGLE_SHEET_CACHE) >= 128 && empty!(SINGLE_SHEET_CACHE)
+  res = (single, raw_imports)
+  SINGLE_SHEET_CACHE[skey] = res
+  res
+end
+
+"Look up or parse a list of `(css_text, media)` sheets and build its media-filtered selector index"
+cached_sheet_list(sheets::Vector{Tuple{String,String}}, wide::Float64, high::Float64, extra::AbstractString, from::AbstractString, load) = begin
+  key = (String(from), String(extra), wide, high, DARK[], REDUCED_MOTION[], sheets)
+  entry = get(SHEET_CACHE, key, nothing)
+  if entry !== nothing && imports_valid(entry.imports, load)
+    return entry
+  end
+  raw_imports = Tuple{String,Any,UInt64}[]
+  css = Stylesheet(load=address -> nothing, supports=known)
   css.wide, css.high = wide, high
-  for (words, m) in doc.sheets
-    read!(css, words; media=isempty(strip(m)) ? String[] : [m], base=from)
+  from_s = String(from)
+  for (words, m) in sheets
+    single, imp = parsed_single_sheet(words, m, from_s, wide, high, load)
+    merge_sheet!(css, single)
+    isempty(imp) || append!(raw_imports, imp)
   end
   isempty(extra) || read!(css, extra)
   media_ok = Dict{String,Bool}()
   rules = filter(r -> isempty(r.media) || all(q -> get!(() -> media(q, wide, high), media_ok, q), r.media), css.rules)
   idx = Index(rules)
+  raw_start = starting_rules(css)
+  if !isempty(raw_start)
+    srules = filter(r -> isempty(r.media) || all(q -> get!(() -> media(q, wide, high), media_ok, q), r.media), raw_start)
+    if !isempty(srules)
+      length(STARTING_INDEX_CACHE) >= 64 && empty!(STARTING_INDEX_CACHE)
+      STARTING_INDEX_CACHE[idx.rest] = Index(srules)
+    end
+  end
   contained = any(r -> !isempty(r.container), rules)
   entry = CachedSheet(css, idx, contained, raw_imports)
   length(SHEET_CACHE) >= 32 && empty!(SHEET_CACHE)
-  SHEET_CACHE[(String(from), String(extra), wide, high, DARK[], copy(doc.sheets))] = entry
+  SHEET_CACHE[(String(from), String(extra), wide, high, DARK[], REDUCED_MOTION[], copy(sheets))] = entry
   entry
+end
+
+"Look up or parse the page's stylesheets and build its media-filtered selector index"
+cached_sheet(doc::Document, wide::Float64, high::Float64, extra::AbstractString, from::AbstractString, load) =
+  cached_sheet_list(doc.sheets, wide, high, extra, from, load)
+
+"Collect `<style>` and `<link rel=stylesheet>` sheets inside a shadow root `sr`"
+function collect_shadow_sheets(sr::Element)
+  out = Tuple{String,String}[]
+  walk(sr) do e
+    if e.tag == "style"
+      push!(out, (text(e), attr(e, "media")))
+    elseif e.tag == "link" && occursin(r"\bstylesheet\b"i, attr(e, "rel")) && !isempty(strip(attr(e, "href")))
+      push!(out, ("@import url(\"" * replace(strip(attr(e, "href")), '"' => "%22") * "\");", attr(e, "media")))
+    end
+  end
+  ad = shadow_adopted(sr)
+  isempty(ad) || push!(out, (ad, ""))
+  out
 end
 
 @inline function found_lt(a::Found, b::Found)
@@ -3297,7 +3891,7 @@ mutable struct StyleEnv{L,C,A,K}
   own_vars::Dict{String,String}
   made_vars::Dict{String,Union{String,Nothing}}
   busy_vars::Set{String}
-  rule_vars_noop::IdDict{Dict{String,String},IdDict{Rule,Bool}}
+  rule_vars_noop::IdDict{VarDict,IdDict{Rule,Bool}}
 end
 
 @inline function env_family(env::StyleEnv, name::String)
@@ -3330,7 +3924,7 @@ end
   push!(into, (important, origin, rank_layer(layer, important), weight, order, name, value))
 end
 
-function collect_rules!(env::StyleEnv, index::Index, origin::Int, e::Element, anc_bits::UInt64, parent_bits::UInt64, state_bits::UInt8)
+function collect_rules!(env::StyleEnv, index::Index, origin::Int, e::Element, anc_bits::Bloom, parent_bits::Bloom, state_bits::UInt8)
   each_rule(index, e, anc_bits, parent_bits, state_bits) do r
     isempty(r.container) || env_inside(env, r, e) || return
     p = r.selector.pseudo
@@ -3342,21 +3936,21 @@ function collect_rules!(env::StyleEnv, index::Index, origin::Int, e::Element, an
         add_found!(env.found, origin, lay, w, ord, d.name, d.value, d.important)
       end
       if !isempty(r.var_decls)
-        push!(env.var_rules, (r, origin))
+        any(x -> x[1] === r, env.var_rules) || push!(env.var_rules, (r, origin))
       end
     elseif p == :before
-      push!(env.before_rules, (r, origin))
+      any(x -> x[1] === r, env.before_rules) || push!(env.before_rules, (r, origin))
       r.has_content && (env.has_before_content = true)
     elseif p == :after
-      push!(env.after_rules, (r, origin))
+      any(x -> x[1] === r, env.after_rules) || push!(env.after_rules, (r, origin))
       r.has_content && (env.has_after_content = true)
     elseif p == :marker
-      push!(env.marker_rules, (r, origin))
+      any(x -> x[1] === r, env.marker_rules) || push!(env.marker_rules, (r, origin))
     end
   end
 end
 
-function is_rule_vars_noop(env::StyleEnv, before::Dict{String,String}, r::Rule)
+function is_rule_vars_noop(env::StyleEnv, before::VarDict, r::Rule)
   inner = get!(env.rule_vars_noop, before) do
     IdDict{Rule,Bool}()
   end
@@ -3448,11 +4042,63 @@ function resolve_vars!(env::StyleEnv, s::Style, var_found::Vector{Found}, var_ru
   nothing
 end
 
-function run_move!(env::StyleEnv, s::Style, found::Vector{Found}, c::Context, parent::Style, who)
+struct CompositedAnim
+  base::Style
+  motions::Vector{Tuple{Motion,Vector{Tuple{Float64,Vector{Declaration}}},Float64}}
+  ctx::Context
+  parent::Style
+  has_transform::Bool
+  has_opacity::Bool
+  has_filter::Bool
+end
+
+const ACTIVE_ANIMS = WeakKeyDict{Clock,IdDict{Any,Union{CompositedAnim,Nothing}}}()
+const PENDING_ANIMS = WeakKeyDict{Clock,IdDict{Any,Union{CompositedAnim,Nothing}}}()
+
+function run_move!(env::StyleEnv, s::Style, found::Vector{Found}, c::Context, parent::Style, who, allow_composite::Bool=true)
+  base_before = (allow_composite && env.clock !== nothing && env.at !== nothing && who isa Element) ? copy(s) : nothing
   start(name, over) = env.clock === nothing ? 0.0 : started!(env.clock, who, name, something(env.at, 0.0); over)
   stops = move!(s, found, env.css.frames, c, parent, env.at, start)
   env.look.until = max(env.look.until, stops)
-  env.at !== nothing && env.at < stops && (env.animated = true)
+  if env.at !== nothing && env.at < stops
+    env.animated = true
+    if env.clock !== nothing
+      pa = get!(() -> IdDict{Any,Union{CompositedAnim,Nothing}}(), PENDING_ANIMS, env.clock)
+      if base_before === nothing
+        pa[who] = nothing
+      else
+        ok = true
+        has_tr = false; has_op = false; has_flt = false
+        ms = Tuple{Motion,Vector{Tuple{Float64,Vector{Declaration}}},Float64}[]
+        began_map = get(env.clock.nextbegan, who, NO_STARTS)
+        for m in motions(found, base_before.vars)
+          steps = get(env.css.frames, m.name, nothing)
+          steps === nothing && continue
+          for (_, decls) in steps
+            for d in decls
+              dn = d.name
+              if dn == "animation-timing-function"
+                continue
+              elseif dn in ("transform", "rotate", "scale", "translate", "transform-origin")
+                has_tr = true
+              elseif dn == "opacity"
+                has_op = true
+              elseif dn == "filter"
+                has_flt = true
+              else
+                ok = false; break
+              end
+            end
+            ok || break
+          end
+          ok || break
+          began = get(began_map, m.name, (Float64(env.at), false))[1]
+          push!(ms, (m, steps, began))
+        end
+        pa[who] = (ok && !isempty(ms)) ? CompositedAnim(base_before, ms, c, parent, has_tr, has_op, has_flt) : nothing
+      end
+    end
+  end
   nothing
 end
 
@@ -3487,7 +4133,7 @@ function apply_style!(env::StyleEnv, s::Style, found::Vector{Found}, var_found::
     # What an animation makes of the element goes over what isn't !important
     if normal && important
       normal = false
-      has_anim && run_move!(env, s, found, c, parent, who)
+      has_anim && run_move!(env, s, found, c, parent, who, false)
     end
     # Whether the margins that win are the browser's own
     if ncodeunits(name) >= 6 && codeunit(name, 1) == UInt8('m') && startswith(name, "margin")
@@ -3554,35 +4200,872 @@ end
   b
 end
 
-function finish_el!(env::StyleEnv, e::Element, s::Style, parent::Style, c::Context, moving_in, here::String, anc_bits::UInt64)
+# --- incremental subtree style cache (for tracked live documents) -------------------------
+
+mutable struct DirtyState
+  all::Bool
+  els::Base.IdSet{Element}
+  subtrees::Base.IdSet{Element}
+end
+DirtyState() = DirtyState(true, Base.IdSet{Element}(), Base.IdSet{Element}())
+
+const TRACKED_DIRTY = WeakKeyDict{Element,DirtyState}()
+const TRACKED_SELF = WeakKeyDict{Element,Base.IdSet{Element}}()
+const TRACKED_ATTRS = WeakKeyDict{Element,Vector{Tuple{Element,String}}}()
+const TRACKED_CHILDREN = WeakKeyDict{Element,Base.IdSet{Element}}()
+const DOM_EPOCH = Ref(0)
+
+"Opt document root `root` into incremental style caching (all DOM mutations must report via `dirty_el!`/`dirty_subtree!`/`dirty_all!`)"
+track!(root::Element) = (get!(TRACKED_DIRTY, root) do; DirtyState(); end; nothing)
+
+@inline function dirty_shadow_host!(root::Element, e::Element)
+  h = enclosing_shadow_host(e)
+  h === nothing || dirty_subtree!(root, h)
+  nothing
+end
+
+"Mark element `e` as having mutated attributes/text under tracked `root`"
+@inline function dirty_el!(root::Element, e::Element)
+  DOM_EPOCH[] += 1
+  st = get(TRACKED_DIRTY, root, nothing)
+  (st === nothing || st.all) && return nothing
+  push!(st.els, e)
+  dirty_shadow_host!(root, e)
+  nothing
+end
+
+"Mark only element `e` itself (not its untouched children) under tracked `root`"
+@inline function dirty_self!(root::Element, e::Element)
+  DOM_EPOCH[] += 1
+  st = get(TRACKED_DIRTY, root, nothing)
+  (st === nothing || st.all) && return nothing
+  push!(get!(() -> Base.IdSet{Element}(), TRACKED_SELF, root), e)
+  dirty_shadow_host!(root, e)
+  nothing
+end
+
+"Mark parent `p` and its direct children (without forcing untouched grandchild subtrees unless a positional/sibling ancestor selector watches them)"
+@inline function dirty_children!(root::Element, p::Element)
+  DOM_EPOCH[] += 1
+  st = get(TRACKED_DIRTY, root, nothing)
+  (st === nothing || st.all) && return nothing
+  push!(get!(() -> Base.IdSet{Element}(), TRACKED_CHILDREN, root), p)
+  dirty_shadow_host!(root, p)
+  nothing
+end
+
+"Mark attribute `attr_name` mutation on element `e` under tracked `root`"
+@inline function dirty_attr!(root::Element, e::Element, attr_name::String)
+  DOM_EPOCH[] += 1
+  st = get(TRACKED_DIRTY, root, nothing)
+  (st === nothing || st.all) && return nothing
+  if attr_name == "class" || attr_name == "id"
+    push!(st.els, e)
+  else
+    if attr_name == "style"
+      sv = get(e.attrs, "style", "")
+      if !isempty(sv) && occursin("var(", sv)
+        iv = get!(() -> Set{String}(), INLINE_USED_VARS, root)
+        if scan_vars!(iv, sv)
+          st.all = true
+          return nothing
+        end
+      end
+    end
+    push!(get!(() -> Tuple{Element,String}[], TRACKED_ATTRS, root), (e, attr_name))
+  end
+  dirty_shadow_host!(root, e)
+  nothing
+end
+
+"Mark element `e` and its entire subtree as structurally mutated under tracked `root`"
+@inline function dirty_subtree!(root::Element, e::Element)
+  DOM_EPOCH[] += 1
+  st = get(TRACKED_DIRTY, root, nothing)
+  (st === nothing || st.all) && return nothing
+  push!(st.subtrees, e)
+  dirty_shadow_host!(root, e)
+  nothing
+end
+
+"Invalidate all cached styles under tracked `root`"
+@inline function dirty_all!(root::Element)
+  DOM_EPOCH[] += 1
+  st = get(TRACKED_DIRTY, root, nothing)
+  st === nothing && return nothing
+  st.all = true
+  empty!(st.els)
+  empty!(st.subtrees)
+  ss = get(TRACKED_SELF, root, nothing)
+  ss === nothing || empty!(ss)
+  sa = get(TRACKED_ATTRS, root, nothing)
+  sa === nothing || empty!(sa)
+  sc = get(TRACKED_CHILDREN, root, nothing)
+  sc === nothing || empty!(sc)
+  nothing
+end
+
+mutable struct WatchSpec
+  tags::Set{String}
+  classes::Set{String}
+  ids::Set{String}
+  attrs::Set{String}
+  any::Bool
+end
+WatchSpec() = WatchSpec(Set{String}(), Set{String}(), Set{String}(), Set{String}(), false)
+
+const ANC_ATTRS_CACHE = IdDict{Vector{Rule},Dict{String,Tuple{WatchSpec,Bool}}}()
+
+function collect_part_attrs!(out::Set{String}, p)
+  for a in p.attrs
+    push!(out, a[1])
+  end
+  for (kind, arg) in p.pseudos
+    if kind == :is || kind == :where || kind == :not
+      for s in arg
+        for sp in s.parts
+          collect_part_attrs!(out, sp)
+        end
+      end
+    elseif kind == :has
+      for x in arg
+        for sp in x[2].parts
+          collect_part_attrs!(out, sp)
+        end
+      end
+    end
+  end
+  nothing
+end
+
+function get_anc_attrs(idx::Index)
+  hit = get(ANC_ATTRS_CACHE, idx.rest, nothing)
+  hit !== nothing && return hit
+  out = Dict{String,Tuple{WatchSpec,Bool}}()
+  tmp = Set{String}()
+  scan(rules::Vector{Rule}) = begin
+    @inbounds for r in rules
+      parts = r.selector.parts
+      length(parts) <= 1 && continue
+      empty!(tmp)
+      for i in 2:length(parts)
+        collect_part_attrs!(tmp, parts[i])
+      end
+      isempty(tmp) && continue
+      has_sib = any(c -> c == '+' || c == '~', r.selector.links)
+      subj = parts[1]
+      for k in tmp
+        entry = get(out, k, nothing)
+        if entry === nothing
+          ws = WatchSpec()
+          record_part_watch!(ws, subj)
+          out[k] = (ws, has_sib)
+        else
+          ws, old_sib = entry
+          record_part_watch!(ws, subj)
+          (has_sib && !old_sib) && (out[k] = (ws, true))
+        end
+      end
+    end
+  end
+  for v in values(idx.ids); scan(v); end
+  for v in values(idx.classes); scan(v); end
+  for v in values(idx.tags); scan(v); end
+  for v in values(idx.attrs); scan(v); end
+  scan(idx.roots)
+  scan(idx.rest)
+  length(ANC_ATTRS_CACHE) >= 64 && empty!(ANC_ATTRS_CACHE)
+  ANC_ATTRS_CACHE[idx.rest] = out
+  out
+end
+
+struct AncWatch
+  state::WatchSpec
+  has::WatchSpec
+end
+
+const ANC_WATCH_CACHE = IdDict{Vector{Rule},AncWatch}()
+
+function compound_has_state(p)
+  @inbounds for (kind, arg) in p.pseudos
+    if kind == :hover || kind == :active || kind == :focus || kind == :focus_visible || kind == :focus_within
+      return true
+    elseif kind == :is || kind == :where || kind == :not
+      for s in arg
+        for sp in s.parts
+          compound_has_state(sp) && return true
+        end
+      end
+    elseif kind == :has
+      for x in arg
+        for sp in x[2].parts
+          compound_has_state(sp) && return true
+        end
+      end
+    end
+  end
+  false
+end
+
+function compound_has_has(p)
+  @inbounds for (kind, arg) in p.pseudos
+    if kind == :has
+      return true
+    elseif kind == :is || kind == :where || kind == :not
+      for s in arg
+        for sp in s.parts
+          compound_has_has(sp) && return true
+        end
+      end
+    end
+  end
+  false
+end
+
+function record_part_watch!(spec::WatchSpec, p)
+  spec.any && return nothing
+  if !isempty(p.id)
+    push!(spec.ids, p.id)
+    return nothing
+  elseif !isempty(p.classes)
+    push!(spec.classes, p.classes[1])
+    return nothing
+  elseif !isempty(p.tag)
+    push!(spec.tags, p.tag)
+    return nothing
+  elseif !isempty(p.attrs)
+    push!(spec.attrs, p.attrs[1][1])
+    return nothing
+  end
+  # Try extracting exact keys from :is(...) / :where(...) branches
+  for (kind, arg) in p.pseudos
+    if (kind == :is || kind == :where) && !isempty(arg)
+      all_keyed = true
+      for s in arg
+        sp = s.parts[1]
+        if isempty(sp.id) && isempty(sp.classes) && isempty(sp.tag) && isempty(sp.attrs)
+          all_keyed = false
+          break
+        end
+      end
+      if all_keyed
+        for s in arg
+          record_part_watch!(spec, s.parts[1])
+        end
+        return nothing
+      end
+    end
+  end
+  spec.any = true
+  nothing
+end
+
+function get_anc_watch(idx::Index)
+  hit = get(ANC_WATCH_CACHE, idx.rest, nothing)
+  hit !== nothing && return hit
+  state = WatchSpec()
+  has = WatchSpec()
+  scan_rules(rules::Vector{Rule}) = begin
+    @inbounds for r in rules
+      parts = r.selector.parts
+      length(parts) <= 1 && continue
+      for i in 2:length(parts)
+        p = parts[i]
+        isempty(p.pseudos) && continue
+        if !state.any && compound_has_state(p)
+          record_part_watch!(state, p)
+        end
+        if !has.any && compound_has_has(p)
+          record_part_watch!(has, p)
+        end
+      end
+    end
+  end
+  for v in values(idx.ids); scan_rules(v); end
+  for v in values(idx.classes); scan_rules(v); end
+  for v in values(idx.tags); scan_rules(v); end
+  for v in values(idx.attrs); scan_rules(v); end
+  scan_rules(idx.roots)
+  scan_rules(idx.rest)
+  w = AncWatch(state, has)
+  length(ANC_WATCH_CACHE) >= 64 && empty!(ANC_WATCH_CACHE)
+  ANC_WATCH_CACHE[idx.rest] = w
+  w
+end
+
+@inline function matches_watch(e::Element, spec::WatchSpec)
+  spec.any && return true
+  !isempty(spec.tags) && (e.tag in spec.tags) && return true
+  if !isempty(e.attrs)
+    if !isempty(spec.ids)
+      id = get(e.attrs, "id", "")
+      !isempty(id) && (id in spec.ids) && return true
+    end
+    if !isempty(spec.classes)
+      cls = get(e.attrs, "class", "")
+      if !isempty(cls)
+        hit = false
+        each_token(cls) do tok
+          tok in spec.classes && (hit = true)
+        end
+        hit && return true
+      end
+    end
+    if !isempty(spec.attrs)
+      for k in keys(e.attrs)
+        k in spec.attrs && return true
+      end
+    end
+  end
+  false
+end
+
+struct MemoNode
+  style::Style
+  parent::Style
+  scheme::String
+  here::String
+  before::Union{Style,Nothing}
+  after::Union{Style,Nothing}
+  marker::Union{Style,Nothing}
+end
+
+struct StyleMemo
+  root::Element
+  sheet::Stylesheet
+  wide::Float64
+  high::Float64
+  dark::Bool
+  quirks::Bool
+  page_scheme::String
+  rootsize::Float64
+  root_dark::Bool
+  hov::Union{Element,Nothing}
+  act::Union{Element,Nothing}
+  foc::Union{Element,Nothing}
+  foc_vis::Bool
+  nodes::IdDict{Element,MemoNode}
+end
+
+const STYLE_MEMO = WeakKeyDict{Clock,StyleMemo}()
+const PENDING_MEMO = WeakKeyDict{Clock,StyleMemo}()
+const MEMO_CONTAINERS = WeakKeyDict{Clock,IdDict{Any,Tuple{Float64,Float64,String}}}()
+const PENDING_CONTAINERS = WeakKeyDict{Clock,Union{Nothing,IdDict{Any,Tuple{Float64,Float64,String}}}}()
+const ACTIVE_SHOWN = WeakKeyDict{Clock,Vector{Pair{Any,Shown}}}()
+
+active_shown(k::Clock) = get(ACTIVE_SHOWN, k, Pair{Any,Shown}[])
+
+last_containers(k::Clock) = get(MEMO_CONTAINERS, k, nothing)
+
+function same_containers(a, b)
+  a === b && return true
+  (a === nothing || b === nothing) && return false
+  length(a) == length(b) || return false
+  for (k, v) in a
+    bv = get(b, k, nothing)
+    (bv !== nothing && isequal(v, bv)) || return false
+  end
+  true
+end
+
+function dirty_containers!(ds::Base.IdSet{Element}, prev_c, curr_c)
+  same_containers(prev_c, curr_c) && return nothing
+  if prev_c !== nothing
+    for (el, pv) in prev_c
+      el isa Element || continue
+      cv = curr_c === nothing ? nothing : get(curr_c, el, nothing)
+      (cv !== nothing && isequal(pv, cv)) || push!(ds, el)
+    end
+  end
+  if curr_c !== nothing
+    for (el, cv) in curr_c
+      el isa Element || continue
+      pv = prev_c === nothing ? nothing : get(prev_c, el, nothing)
+      (pv !== nothing && isequal(pv, cv)) || push!(ds, el)
+    end
+  end
+  nothing
+end
+
+struct IncrementalCtx
+  prev::Union{StyleMemo,Nothing}
+  next_nodes::IdDict{Element,MemoNode}
+  dirty_subtrees::Base.IdSet{Element}
+  dirty_self::Base.IdSet{Element}
+end
+
+function mark_with_siblings!(dirty_subtrees::Base.IdSet{Element}, e::Element)
+  push!(dirty_subtrees, e)
+  p = e.parent
+  p === nothing && return nothing
+  found = false
+  @inbounds for k in p.children
+    if !found
+      k === e && (found = true)
+    elseif k isa Element
+      push!(dirty_subtrees, k)
+    end
+  end
+  nothing
+end
+
+function mark_ancestors!(dirty_self::Base.IdSet{Element}, dirty_subtrees::Base.IdSet{Element}, e::Element, watch::AncWatch, check_state::Bool)
+  a = e.parent
+  while a !== nothing
+    push!(dirty_self, a)
+    if (check_state && matches_watch(a, watch.state)) || matches_watch(a, watch.has)
+      mark_with_siblings!(dirty_subtrees, a)
+    end
+    a = a.parent
+  end
+  nothing
+end
+
+const POS_WATCH_CACHE = IdDict{Vector{Rule},WatchSpec}()
+const POS_PSEUDOS = Set{Symbol}([:first_child, :last_child, :nth_child, :nth_last_child, :only_child,
+                                 :first_of_type, :last_of_type, :nth_of_type, :nth_last_of_type, :only_of_type, :empty])
+
+function compound_has_pos(p)
+  @inbounds for (kind, arg) in p.pseudos
+    if kind in POS_PSEUDOS
+      return true
+    elseif kind == :is || kind == :where || kind == :not
+      for s in arg
+        for sp in s.parts
+          compound_has_pos(sp) && return true
+        end
+      end
+    end
+  end
+  false
+end
+
+function get_pos_watch(idx::Index)
+  hit = get(POS_WATCH_CACHE, idx.rest, nothing)
+  hit !== nothing && return hit
+  spec = WatchSpec()
+  scan_rules(rules::Vector{Rule}) = begin
+    @inbounds for r in rules
+      parts = r.selector.parts
+      length(parts) <= 1 && continue
+      links = r.selector.links
+      for i in 2:length(parts)
+        p = parts[i]
+        has_sib = i <= length(links) && (links[i] == '+' || links[i] == '~')
+        if has_sib || (!isempty(p.pseudos) && compound_has_pos(p))
+          record_part_watch!(spec, p)
+          spec.any && return nothing
+        end
+      end
+    end
+  end
+  for v in values(idx.ids); scan_rules(v); end
+  for v in values(idx.classes); scan_rules(v); end
+  for v in values(idx.tags); scan_rules(v); end
+  for v in values(idx.attrs); scan_rules(v); end
+  scan_rules(idx.roots)
+  scan_rules(idx.rest)
+  length(POS_WATCH_CACHE) >= 64 && empty!(POS_WATCH_CACHE)
+  POS_WATCH_CACHE[idx.rest] = spec
+  spec
+end
+
+function build_dirty_sets(st::DirtyState, prev::StyleMemo, clock::Clock, watch::AncWatch, hov, act, foc,
+                          self_els::Union{Base.IdSet{Element},Nothing}=nothing,
+                          attr_edits::Union{Vector{Tuple{Element,String}},Nothing}=nothing,
+                          anc_attrs::Union{Dict{String,Tuple{WatchSpec,Bool}},Nothing}=nothing,
+                          child_parents::Union{Base.IdSet{Element},Nothing}=nothing,
+                          pos_watch::Union{WatchSpec,Nothing}=nothing)
+  dirty_subtrees = Base.IdSet{Element}()
+  dirty_self = Base.IdSet{Element}()
+  for e in st.subtrees
+    push!(dirty_subtrees, e)
+    mark_ancestors!(dirty_self, dirty_subtrees, e, watch, false)
+  end
+  for e in st.els
+    mark_with_siblings!(dirty_subtrees, e)
+    mark_ancestors!(dirty_self, dirty_subtrees, e, watch, false)
+  end
+  if self_els !== nothing
+    for e in self_els
+      push!(dirty_self, e)
+      mark_ancestors!(dirty_self, dirty_subtrees, e, watch, false)
+    end
+  end
+  if child_parents !== nothing
+    for p in child_parents
+      push!(dirty_self, p)
+      mark_ancestors!(dirty_self, dirty_subtrees, p, watch, false)
+      for k in p.children
+        k isa Element || continue
+        if pos_watch !== nothing && matches_watch(k, pos_watch)
+          push!(dirty_subtrees, k)
+        else
+          push!(dirty_self, k)
+        end
+      end
+    end
+  end
+  if attr_edits !== nothing
+    for (e, k) in attr_edits
+      push!(dirty_self, e)
+      entry = anc_attrs !== nothing ? get(anc_attrs, k, nothing) : nothing
+      if entry !== nothing
+        wspec, has_sib = entry
+        if wspec.any
+          mark_with_siblings!(dirty_subtrees, e)
+        else
+          mark_matching_spec!(dirty_self, e, wspec)
+          if has_sib && e.parent !== nothing
+            found = false
+            for sib in e.parent.children
+              if !found
+                sib === e && (found = true)
+              elseif sib isa Element
+                mark_matching_spec!(dirty_self, sib, wspec)
+              end
+            end
+          end
+        end
+      end
+      mark_ancestors!(dirty_self, dirty_subtrees, e, watch, false)
+    end
+  end
+  if hov !== prev.hov
+    if prev.hov !== nothing
+      mark_with_siblings!(dirty_subtrees, prev.hov)
+      mark_ancestors!(dirty_self, dirty_subtrees, prev.hov, watch, true)
+    end
+    if hov !== nothing
+      mark_with_siblings!(dirty_subtrees, hov)
+      mark_ancestors!(dirty_self, dirty_subtrees, hov, watch, true)
+    end
+  end
+  if act !== prev.act
+    if prev.act !== nothing
+      mark_with_siblings!(dirty_subtrees, prev.act)
+      mark_ancestors!(dirty_self, dirty_subtrees, prev.act, watch, true)
+    end
+    if act !== nothing
+      mark_with_siblings!(dirty_subtrees, act)
+      mark_ancestors!(dirty_self, dirty_subtrees, act, watch, true)
+    end
+  end
+  if foc !== prev.foc || FOCUSED_VISIBLE[] != prev.foc_vis
+    if prev.foc !== nothing
+      mark_with_siblings!(dirty_subtrees, prev.foc)
+      mark_ancestors!(dirty_self, dirty_subtrees, prev.foc, watch, true)
+    end
+    if foc !== nothing
+      mark_with_siblings!(dirty_subtrees, foc)
+      mark_ancestors!(dirty_self, dirty_subtrees, foc, watch, true)
+    end
+  end
+  # Any element with active CSS animations or transitions must always be evaluated fresh
+  for who in keys(clock.began)
+    el = who isa Element ? who : (who isa Tuple && who[1] isa Element ? who[1] : nothing)
+    if el !== nothing
+      push!(dirty_self, el)
+      a = el.parent
+      while a !== nothing
+        push!(dirty_self, a)
+        a = a.parent
+      end
+    end
+  end
+  for (who, sh) in clock.shown
+    if !isempty(sh.runs) || sh.busy
+      el = who isa Element ? who : (who isa Tuple && who[1] isa Element ? who[1] : nothing)
+      if el !== nothing
+        push!(dirty_self, el)
+        a = el.parent
+        while a !== nothing
+          push!(dirty_self, a)
+          a = a.parent
+        end
+      end
+    end
+  end
+  (dirty_subtrees, dirty_self)
+end
+
+function reuse_node!(look::Look, prev_nodes::IdDict{Element,MemoNode}, next_nodes::IdDict{Element,MemoNode}, timed::Bool, clock, e::Element, mn::MemoNode)
+  look.styles[e] = mn.style
+  next_nodes[e] = mn
+  mn.before === nothing || (look.before[e] = mn.before)
+  mn.after === nothing || (look.after[e] = mn.after)
+  mn.marker === nothing || (look.marker[e] = mn.marker)
+  if timed && clock !== nothing
+    sh = get(clock.shown, e, nothing)
+    sh === nothing || (clock.nextshown[e] = sh)
+    if mn.before !== nothing
+      shb = get(clock.shown, (e, :before), nothing)
+      shb === nothing || (clock.nextshown[(e, :before)] = shb)
+    end
+    if mn.after !== nothing
+      sha = get(clock.shown, (e, :after), nothing)
+      sha === nothing || (clock.nextshown[(e, :after)] = sha)
+    end
+    if mn.marker !== nothing
+      shm = get(clock.shown, (e, :marker), nothing)
+      shm === nothing || (clock.nextshown[(e, :marker)] = shm)
+    end
+  end
+  if !isempty(e.children)
+    @inbounds for k in e.children
+      if k isa Element
+        kmn = get(prev_nodes, k, nothing)
+        kmn === nothing || reuse_node!(look, prev_nodes, next_nodes, timed, clock, k, kmn)
+      end
+    end
+  end
+  sr = shadow(e)
+  if sr !== nothing && !isempty(sr.children)
+    @inbounds for k in sr.children
+      if k isa Element
+        kmn = get(prev_nodes, k, nothing)
+        kmn === nothing || reuse_node!(look, prev_nodes, next_nodes, timed, clock, k, kmn)
+      end
+    end
+  end
+  nothing
+end
+
+"Compute `@starting-style` baseline `Shown` for a newly-rendered element `e`, or `nothing` if no `@starting-style` rule matches"
+function starting_before_style!(env::StyleEnv, e::Element, s::Style, parent::Style, c::Context, anc_bits::Bloom, parent_bits::Bloom, state_bits::UInt8)
+  s.display == :none && return nothing
+  prev_shown = get(env.clock.shown, e, nothing)
+  (prev_shown === nothing || (prev_shown.style::Style).display == :none) || return nothing
+  sidx = get(STARTING_INDEX_CACHE, env.page.rest, nothing)
+  sidx === nothing && return nothing
+  start_found = Found[]
+  start_var_rules = Tuple{Rule,Int}[]
+  each_rule(sidx, e, anc_bits, parent_bits, state_bits) do r
+    isempty(r.container) || env_inside(env, r, e) || return
+    r.selector.pseudo == :none || return
+    w = r.selector.weight
+    ord = r.order
+    lay = r.layer
+    @inbounds for d in r.prop_decls
+      add_found!(start_found, 2, lay, w, ord, d.name, d.value, d.important)
+    end
+    isempty(r.var_decls) || push!(start_var_rules, (r, 2))
+  end
+  (isempty(start_found) && isempty(start_var_rules)) && return nothing
+  all_found = vcat(env.found, start_found)
+  all_var_rules = isempty(start_var_rules) ? env.var_rules : vcat(env.var_rules, start_var_rules)
+  start_s = child(parent)
+  saved_until, saved_anim = env.look.until, env.animated
+  apply_style!(env, start_s, all_found, env.var_found, c, parent, e, all_var_rules)
+  env.look.until, env.animated = saved_until, saved_anim
+  settle!(start_s, parent, e.tag)
+  Shown(start_s, NO_RUNS, false)
+end
+
+function sheet_diff_spec(prev::Stylesheet, css::Stylesheet)
+  prev.faces == css.faces || return nothing
+  prev.props == css.props || return nothing
+  prev.frames == css.frames || return nothing
+  prev.layers == css.layers || return nothing
+  pr = prev.rules
+  nr = css.rules
+  np, nn = length(pr), length(nr)
+  @inline same_rule(a::Rule, b::Rule) = a.selector === b.selector && a.declarations === b.declarations && a.layer == b.layer && a.media === b.media && a.container === b.container
+  lo = 1
+  minn = min(np, nn)
+  while lo <= minn && same_rule(pr[lo], nr[lo])
+    lo += 1
+  end
+  hip, hin = np, nn
+  while hip >= lo && hin >= lo && same_rule(pr[hip], nr[hin])
+    hip -= 1
+    hin -= 1
+  end
+  psr = starting_rules(prev)
+  nsr = starting_rules(css)
+  length(psr) == length(nsr) || return nothing
+  @inbounds for i in eachindex(psr)
+    same_rule(psr[i], nsr[i]) || return nothing
+  end
+  diff_count = max(0, hip - lo + 1) + max(0, hin - lo + 1)
+  diff_count > 32 && return nothing
+  spec = WatchSpec()
+  @inbounds for i in lo:hip
+    record_part_watch!(spec, pr[i].selector.parts[1])
+    spec.any && return nothing
+  end
+  @inbounds for i in lo:hin
+    record_part_watch!(spec, nr[i].selector.parts[1])
+    spec.any && return nothing
+  end
+  spec
+end
+
+function mark_matching_spec!(dirty_self::Base.IdSet{Element}, e::Element, spec::WatchSpec)
+  if matches_watch(e, spec)
+    push!(dirty_self, e)
+    a = e.parent
+    while a !== nothing
+      push!(dirty_self, a)
+      a = a.parent
+    end
+  end
+  if !isempty(e.children)
+    @inbounds for k in e.children
+      k isa Element && mark_matching_spec!(dirty_self, k, spec)
+    end
+  end
+  nothing
+end
+
+function has_non_inherited_inherit(found::Vector{Found})
+  @inbounds for f in found
+    val = f[7]
+    nc = ncodeunits(val)
+    nc >= 7 || continue
+    b1 = codeunit(val, 1)
+    if b1 == UInt8('i') || b1 == UInt8('I') || b1 == UInt8(' ') || b1 == UInt8('\t')
+      if lower_strip(val) == "inherit"
+        nm = f[6]
+        p = get(PROPS, nm, nothing)
+        if p === nothing
+          (nm == "all" || nm == "overflow-x" || nm == "overflow-y") && return true
+        elseif !p.inherited
+          return true
+        end
+      end
+    end
+  end
+  false
+end
+
+function collect_host_rules!(env::StyleEnv, index::Index, origin::Int, e::Element, anc_bits::Bloom, parent_bits::Bloom, state_bits::UInt8)
+  isempty(index.hosts) && return nothing
+  prev = CURRENT_HOST[]
+  CURRENT_HOST[] = e
+  try
+    try_rules(index.hosts, e, anc_bits, parent_bits, state_bits) do r
+      isempty(r.container) || env_inside(env, r, e) || return
+      p = r.selector.pseudo
+      if p == :none
+        w = r.selector.weight
+        ord = r.order
+        lay = r.layer
+        @inbounds for d in r.prop_decls
+          add_found!(env.found, origin, lay, w, ord, d.name, d.value, d.important)
+        end
+        if !isempty(r.var_decls)
+          push!(env.var_rules, (r, origin))
+        end
+      elseif p == :before
+        push!(env.before_rules, (r, origin))
+        r.has_content && (env.has_before_content = true)
+      elseif p == :after
+        push!(env.after_rules, (r, origin))
+        r.has_content && (env.has_after_content = true)
+      end
+    end
+  finally
+    CURRENT_HOST[] = prev
+  end
+end
+
+function finish_el!(env::StyleEnv, e::Element, s::Style, parent::Style, c::Context, moving_in, scheme_in::String, here::String, anc_bits::Bloom, parent_bits::Bloom, state_bits::UInt8, inc, force_subtree::Bool, scached=nothing)
   env.animated = false
   top, bottom = apply_style!(env, s, env.found, env.var_found, c, parent, e, env.var_rules)
   settle!(s, parent, e.tag)
   e.tag in LOOSE && (s.loose = (top, bottom))
   isempty(env.css.faces) || s.family === parent.family || (s.family = String[env_family(env, name) for name in s.family])
   next_moving = if env.timed
-    going, stops = change!(env.clock, s, parent, env.found, e, moving_in, env.animated, env.at)
+    starting = starting_before_style!(env, e, s, parent, c, anc_bits, parent_bits, state_bits)
+    going, stops = change!(env.clock, s, parent, env.found, e, moving_in, env.animated, env.at; starting)
     env.look.until = max(env.look.until, stops)
     going
   else
     moving_in
   end
   e.parent === nothing && (env.rootsize = s.size)
+  if has_non_inherited_inherit(env.found)
+    INHERIT_NON_INH[e] = true
+  else
+    delete!(INHERIT_NON_INH, e)
+  end
+  prev_mn = (inc !== nothing && inc.prev !== nothing) ? get(inc.prev.nodes, e, nothing) : nothing
+  reused_style = false
+  if prev_mn !== nothing && next_moving === NOT_MOVING && !env.animated
+    if prev_mn.here == here && styles_equal(s, prev_mn.style) && vars_equal_used(s.vars, prev_mn.style.vars, CURRENT_USED_VARS[], CURRENT_INLINE_VARS[])
+      reused_style = true
+      if !force_subtree && !(e in inc.dirty_subtrees)
+        s = prev_mn.style
+        if env.timed
+          env.clock.nextshown[e] = Shown(s, NO_RUNS, false)
+        end
+      end
+    end
+  end
   env.look.styles[e] = s
   env.has_before_content && apply_pseudo!(env, :before, env.before_rules, e, s, c, next_moving)
   env.has_after_content && apply_pseudo!(env, :after, env.after_rules, e, s, c, next_moving)
   isempty(env.marker_rules) || apply_pseudo!(env, :marker, env.marker_rules, e, s, c, next_moving)
+  bef = get(env.look.before, e, nothing)
+  aft = get(env.look.after, e, nothing)
+  mrk = get(env.look.marker, e, nothing)
+  if inc !== nothing && inc.prev !== nothing && !LAST_STYLES_CHANGED[]
+    if !reused_style || prev_mn === nothing || !same_opt_style(bef, prev_mn.before) || !same_opt_style(aft, prev_mn.after) || !same_opt_style(mrk, prev_mn.marker)
+      LAST_STYLES_CHANGED[] = true
+    end
+  end
+  if inc !== nothing
+    inc.next_nodes[e] = MemoNode(s, parent, scheme_in, here, bef, aft, mrk)
+  end
   if !isempty(e.children)
     eb = element_bloom(e)
     child_bits = anc_bits | eb
+    child_force = force_subtree || (inc !== nothing && (e in inc.dirty_subtrees))
     for k in e.children
-      k isa Element && visit_el!(env, k, s, next_moving, here, child_bits, eb)
+      k isa Element && visit_el!(env, k, s, next_moving, here, child_bits, eb, inc, child_force)
+    end
+  end
+  sr = shadow(e)
+  if sr !== nothing && !isempty(sr.children)
+    if scached === nothing
+      ssheets = collect_shadow_sheets(sr)
+      scached = cached_sheet_list(ssheets, env.wide, env.high, "", env.from, env.load)
+    end
+    senv = StyleEnv(
+      env.wide, env.high, env.quirks, scached.css, scached.index, env.look,
+      env.containers, env.at, env.clock, env.timed, env.prefers,
+      env.load, env.from, Dict{String,String}(), env.rootsize, env.root_dark, false,
+      Found[], Found[], Tuple{Rule,Int}[], Found[], Found[], Pair{String,String}[],
+      Tuple{Rule,Int}[], Tuple{Rule,Int}[], Tuple{Rule,Int}[],
+      false, false,
+      Dict{String,String}(), Dict{String,Union{String,Nothing}}(), Set{String}(),
+      IdDict{VarDict,IdDict{Rule,Bool}}(),
+    )
+    for k in sr.children
+      k isa Element && visit_el!(senv, k, s, next_moving, here, BLOOM_ZERO, BLOOM_ZERO, inc, true)
     end
   end
   nothing
 end
 
-function visit_el!(env::StyleEnv, e::Element, parent::Style, moving, scheme::String, anc_bits::UInt64, parent_bits::UInt64)
+function visit_el!(env::StyleEnv, e::Element, parent::Style, moving, scheme::String, anc_bits::Bloom, parent_bits::Bloom, inc=nothing, force_subtree::Bool=false)
+  e.tag == "#comment" && return nothing
+  if inc !== nothing && inc.prev !== nothing && !force_subtree && moving === NOT_MOVING && (e.parent === nothing || env.rootsize == inc.prev.rootsize)
+    if !(e in inc.dirty_subtrees) && !(e in inc.dirty_self)
+      mn = get(inc.prev.nodes, e, nothing)
+      if mn !== nothing && mn.scheme == scheme &&
+         (e.parent === nothing || mn.parent === parent || (!haskey(INHERIT_NON_INH, e) && inherited_equal(mn.parent, parent)))
+        if e.parent === nothing
+          env.rootsize = inc.prev.rootsize
+          env.root_dark = inc.prev.root_dark
+        end
+        push!(LAST_CLEAN_ROOTS, e)
+        reuse_node!(env.look, inc.prev.nodes, inc.next_nodes, env.timed, env.clock, e, mn)
+        return nothing
+      end
+    end
+  end
   c = Context(env.wide, env.rootsize, env.quirks, env.high)
   s = child(parent)
   empty!(env.found)
@@ -3603,9 +5086,17 @@ function visit_el!(env::StyleEnv, e::Element, parent::Style, moving, scheme::Str
       add_found!(env.found, 1, 0, (0, 0, 0), i, name, value, false)
     end
   end
+  sr = shadow(e)
+  scached = nothing
+  if sr !== nothing
+    ssheets = collect_shadow_sheets(sr)
+    scached = cached_sheet_list(ssheets, env.wide, env.high, "", env.from, env.load)
+    collect_host_rules!(env, scached.index, 1, e, anc_bits, parent_bits, state_bits)
+  end
   collect_rules!(env, env.page, 2, e, anc_bits, parent_bits, state_bits)
   style_attr = attr(e, "style")
   if !isempty(style_attr)
+    occursin("var(", style_attr) && CURRENT_INLINE_VARS[] !== EMPTY_STR_SET && scan_vars!(CURRENT_INLINE_VARS[], style_attr)
     for (i, d) in enumerate(declarations(style_attr))
       if startswith(d.name, "--")
         add_found!(env.var_found, 3, 0, (0, 0, 0), i, d.name, d.value, d.important)
@@ -3623,9 +5114,9 @@ function visit_el!(env::StyleEnv, e::Element, parent::Style, moving, scheme::Str
   dark = dark_scheme(here, env.prefers)
   e.parent === nothing && (env.root_dark = dark)
   if dark == DARK_SCHEME[]
-    finish_el!(env, e, s, parent, c, moving, here, anc_bits)
+    finish_el!(env, e, s, parent, c, moving, scheme, here, anc_bits, parent_bits, state_bits, inc, force_subtree, scached)
   else
-    with(() -> finish_el!(env, e, s, parent, c, moving, here, anc_bits), DARK_SCHEME => dark)
+    with(() -> finish_el!(env, e, s, parent, c, moving, scheme, here, anc_bits, parent_bits, state_bits, inc, force_subtree, scached), DARK_SCHEME => dark)
   end
   nothing
 end
@@ -3637,6 +5128,45 @@ styles(doc::Document, wide; extra="", high=800, load=address -> nothing, base=""
   css = cached.css
   page = cached.index
   look = Look(IdDict{Element,Style}(), IdDict{Element,Style}(), IdDict{Element,Style}(), IdDict{Element,Style}(), css, cached.contained, 0.0)
+  pscheme = page_scheme(doc)
+  hov, act, foc = HOVERED[], ACTIVED[], FOCUSED[]
+  tracked_st = clock !== nothing ? get(TRACKED_DIRTY, doc.root, nothing) : nothing
+  CURRENT_USED_VARS[] = tracked_st !== nothing ? get_used_vars(page, css) : EMPTY_STR_SET
+  CURRENT_INLINE_VARS[] = tracked_st !== nothing ? get!(() -> Set{String}(), INLINE_USED_VARS, doc.root) : EMPTY_STR_SET
+  LAST_STYLES_CHANGED[] = true
+  empty!(LAST_CLEAN_ROOTS)
+  inc = if tracked_st !== nothing
+    prev = get(STYLE_MEMO, clock, nothing)
+    base_reuse = prev !== nothing && !tracked_st.all &&
+                 prev.root === doc.root &&
+                 prev.wide == Float64(wide) && prev.high == Float64(high) &&
+                 prev.dark == DARK[] && prev.quirks == (doc.mode == :quirks) &&
+                 prev.page_scheme == pscheme &&
+                 (length(tracked_st.els) + length(tracked_st.subtrees) <= 256)
+    diff_spec = if base_reuse && prev.sheet !== css
+      sheet_diff_spec(prev.sheet, css)
+    else
+      nothing
+    end
+    can_reuse = base_reuse && (prev.sheet === css || diff_spec !== nothing)
+    if can_reuse
+      LAST_STYLES_CHANGED[] = false
+      watch = get_anc_watch(page)
+      self_els = get(TRACKED_SELF, doc.root, nothing)
+      attr_edits = get(TRACKED_ATTRS, doc.root, nothing)
+      anc_attrs = (attr_edits !== nothing && !isempty(attr_edits)) ? get_anc_attrs(page) : nothing
+      child_parents = get(TRACKED_CHILDREN, doc.root, nothing)
+      pos_watch = (child_parents !== nothing && !isempty(child_parents)) ? get_pos_watch(page) : nothing
+      ds, dself = build_dirty_sets(tracked_st, prev, clock, watch, hov, act, foc, self_els, attr_edits, anc_attrs, child_parents, pos_watch)
+      dirty_containers!(ds, get(MEMO_CONTAINERS, clock, nothing), containers)
+      diff_spec !== nothing && mark_matching_spec!(dself, doc.root, diff_spec)
+      IncrementalCtx(prev, IdDict{Element,MemoNode}(), ds, dself)
+    else
+      IncrementalCtx(nothing, IdDict{Element,MemoNode}(), Base.IdSet{Element}(), Base.IdSet{Element}())
+    end
+  else
+    nothing
+  end
   env = StyleEnv(
     Float64(wide), Float64(high), doc.mode == :quirks, css, page, look,
     containers, at, clock, clock !== nothing && at !== nothing, DARK[],
@@ -3645,17 +5175,39 @@ styles(doc::Document, wide; extra="", high=800, load=address -> nothing, base=""
     Tuple{Rule,Int}[], Tuple{Rule,Int}[], Tuple{Rule,Int}[],
     false, false,
     Dict{String,String}(), Dict{String,Union{String,Nothing}}(), Set{String}(),
-    IdDict{Dict{String,String},IdDict{Rule,Bool}}(),
+    IdDict{VarDict,IdDict{Rule,Bool}}(),
   )
-  visit_el!(env, doc.root, Style(), NOT_MOVING, page_scheme(doc), UInt64(0), UInt64(0))
+  visit_el!(env, doc.root, Style(), NOT_MOVING, pscheme, BLOOM_ZERO, BLOOM_ZERO, inc, false)
+  if inc !== nothing && inc.prev !== nothing && (look.until > 0.0 || length(inc.next_nodes) != length(inc.prev.nodes))
+    LAST_STYLES_CHANGED[] = true
+  end
+  if inc !== nothing && clock !== nothing
+    PENDING_MEMO[clock] = StyleMemo(doc.root, css, Float64(wide), Float64(high), DARK[], doc.mode == :quirks, pscheme, env.rootsize, env.root_dark, hov, act, foc, FOCUSED_VISIBLE[], inc.next_nodes)
+    PENDING_CONTAINERS[clock] = containers === nothing ? nothing : copy(containers)
+  end
   # What the page's <html> or <body> says of what overflows is for the window, which shows all of the page here
   top = look.styles[doc.root]
-  top.overflow == :visible && haskey(look.styles, doc.body) && (look.styles[doc.body].overflow = :visible)
-  top.overflow = :visible
+  if top.overflow == :visible && haskey(look.styles, doc.body)
+    bs = look.styles[doc.body]
+    if bs.overflow != :visible
+      bs = copy(bs)
+      bs.overflow = :visible
+      look.styles[doc.body] = bs
+    end
+  end
+  if top.overflow != :visible
+    top = copy(top)
+    top.overflow = :visible
+    look.styles[doc.root] = top
+  end
   # Where a page whose colour scheme is dark gives no background, it's dark, as the window is in a browser
   if env.root_dark && alpha(top.background) == 0 && isempty(top.image)
     body = get(look.styles, doc.body, nothing)
-    (body === nothing || (alpha(body.background) == 0 && isempty(body.image))) && (top.background = DARK_CANVAS)
+    if body === nothing || (alpha(body.background) == 0 && isempty(body.image))
+      top = copy(top)
+      top.background = DARK_CANVAS
+      look.styles[doc.root] = top
+    end
   end
   clock === nothing || !commit || commit!(clock)
   look

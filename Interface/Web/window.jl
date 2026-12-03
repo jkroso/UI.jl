@@ -26,7 +26,7 @@ const ID = Symbol('id'), LISTENERS = Symbol('listeners'), HANDLERS = Symbol('han
 const STOP = Symbol('stop'), PATH = Symbol('path'), NOTE = Symbol('note')
 const TAG = Symbol('tag'), TAG_UPPER = Symbol('tagUpper'), ATTRS = Symbol('attrs'), DATA = Symbol('data')
 const PARENT = Symbol('parent'), FIRST = Symbol('first'), LAST = Symbol('last'), PREV = Symbol('prev'), NEXT = Symbol('next')
-const CONNECTED = Symbol('connected'), CONTENT = Symbol('content')
+const CONNECTED = Symbol('connected'), CONTENT = Symbol('content'), IN_SHADOW = Symbol('inShadow')
 const STYLE_MAP = Symbol('styleMap'), STYLE_RAW = Symbol('styleRaw'), STYLE_DIRTY = Symbol('styleDirty'), STYLE_LAYOUT = Symbol('styleLayout')
 const ROOT = native.root()
 const QUIRKS = native.quirks()
@@ -224,6 +224,40 @@ class MessageEvent extends Event {
     this.ports = init.ports ? [...init.ports] : []
   }
 }
+class PopStateEvent extends Event {
+  constructor(type, init = {}) { super(type, init); this.state = init.state ?? null }
+}
+class HashChangeEvent extends Event {
+  constructor(type, init = {}) { super(type, init); this.oldURL = String(init.oldURL ?? ''); this.newURL = String(init.newURL ?? '') }
+}
+class PageTransitionEvent extends Event {
+  constructor(type, init = {}) { super(type, init); this.persisted = !!init.persisted }
+}
+class StorageEvent extends Event {
+  constructor(type, init = {}) {
+    super(type, init)
+    this.key = init.key ?? null; this.oldValue = init.oldValue ?? null; this.newValue = init.newValue ?? null
+    this.url = String(init.url ?? ''); this.storageArea = init.storageArea ?? null
+  }
+}
+class PromiseRejectionEvent extends Event {
+  constructor(type, init = {}) { super(type, init); this.promise = init.promise ?? null; this.reason = init.reason }
+}
+class TransitionEvent extends Event {
+  constructor(type, init = {}) { super(type, init); this.propertyName = String(init.propertyName ?? ''); this.elapsedTime = Number(init.elapsedTime) || 0; this.pseudoElement = String(init.pseudoElement ?? '') }
+}
+class AnimationEvent extends Event {
+  constructor(type, init = {}) { super(type, init); this.animationName = String(init.animationName ?? ''); this.elapsedTime = Number(init.elapsedTime) || 0; this.pseudoElement = String(init.pseudoElement ?? '') }
+}
+class ClipboardEvent extends Event {
+  constructor(type, init = {}) { super(type, init); this.clipboardData = init.clipboardData ?? null }
+}
+class DragEvent extends MouseEvent {
+  constructor(type, init = {}) { super(type, init); this.dataTransfer = init.dataTransfer ?? null }
+}
+class SubmitEvent extends Event {
+  constructor(type, init = {}) { super(type, init); this.submitter = init.submitter ?? null }
+}
 
 // The names that a handler can have as a property (`el.onclick = f`) or in a tag (`<a onclick="...">`)
 const HANDLED = ['abort', 'blur', 'change', 'click', 'contextmenu', 'dblclick', 'error', 'focus', 'focusin', 'focusout', 'input', 'keydown', 'keypress',
@@ -233,6 +267,9 @@ const HANDLED = ['abort', 'blur', 'change', 'click', 'contextmenu', 'dblclick', 
   'wheel', 'DOMContentLoaded', 'hashchange', 'popstate', 'unload', 'beforeunload', 'message', 'visibilitychange', 'pointerlockchange', 'pointerlockerror']
 
 class EventTarget {
+  static [Symbol.hasInstance](x) {
+    return (this === EventTarget && x === global) || (this.prototype != null && Object.prototype.isPrototypeOf.call(this.prototype, x))
+  }
   addEventListener(type, listener, options) {
     if (listener == null) return
     const capture = typeof options === 'boolean' ? options : !!(options && options.capture)
@@ -350,14 +387,17 @@ function removeId(id, el) {
     else if (cur.size === 1) idMap.set(id, cur.values().next().value)
   }
 }
-function setConnected(n, conn) {
-  if (n[CONNECTED] === conn) return
+function setConnected(n, conn, inSh = false) {
+  const sh = inSh || n instanceof ShadowRoot
+  if (n[CONNECTED] === conn && !!n[IN_SHADOW] === sh) return
   n[CONNECTED] = conn
-  if (n.nodeType === 1) {
+  n[IN_SHADOW] = sh
+  if (n.nodeType === 1 && !sh) {
     const id = n[ATTRS].get('id')
     if (id) conn ? addId(id, n) : removeId(id, n)
   }
-  for (let c = n[FIRST]; c; c = c[NEXT]) setConnected(c, conn)
+  if (n[SHADOW]) setConnected(n[SHADOW], conn, true)
+  for (let c = n[FIRST]; c; c = c[NEXT]) setConnected(c, conn, sh)
 }
 
 function initNode(w, id, kind, tag, data) {
@@ -379,13 +419,13 @@ function initNode(w, id, kind, tag, data) {
   return w
 }
 
-function makeNode(kind, tag, data) {
+function makeNode(kind, tag, data, doUpgrade = true) {
   const id = --nextId
   const C = kind === 1 ? classes[tag] || HTMLElement : kind === 3 ? Text : kind === 8 ? Comment : DocumentFragment
   const w = initNode(Object.create(C.prototype), id, kind, tag, data)
   if (kind === 1) {
     emit1s(OP_CREATE_EL, id, tag)
-    if (defined.has(tag)) upgrade(w)
+    if (doUpgrade && defined.has(tag)) upgrade(w)
   } else if (kind === 3) {
     emit1s(OP_CREATE_TEXT, id, data)
   } else if (kind === 8) {
@@ -413,7 +453,7 @@ function link(parent, child, before) {
     if (prev) prev[NEXT] = child
     else parent[FIRST] = child
   }
-  if (parent[CONNECTED]) setConnected(child, true)
+  if (parent[CONNECTED]) setConnected(child, true, !!parent[IN_SHADOW] || parent instanceof ShadowRoot)
 }
 
 function unlink(child) {
@@ -427,7 +467,7 @@ function unlink(child) {
   child[PARENT] = null
   child[PREV] = null
   child[NEXT] = null
-  if (child[CONNECTED]) setConnected(child, false)
+  if (child[CONNECTED]) setConnected(child, false, !!child[IN_SHADOW])
 }
 
 function clearChildrenJS(parent) {
@@ -512,12 +552,13 @@ function cloneNodeJS(n, deep) {
   } else if (n.nodeType === 11) {
     copy = makeNode(11, '', '')
   } else {
-    copy = makeNode(1, n[TAG], '')
+    copy = makeNode(1, n[TAG], '', false)
     syncStyle(n)
     for (const [k, v] of n[ATTRS]) {
       copy[ATTRS].set(k, v)
       emit1s2(OP_SET_ATTR, copy[ID], k, v)
     }
+    if (defined.has(n[TAG])) upgrade(copy)
     if (deep && n[CONTENT]) {
       const fc = cloneNodeJS(n[CONTENT], true)
       copy[CONTENT] = fc
@@ -620,7 +661,24 @@ function place(parent, child, before) {
   if (defined.size && child.nodeType === 1 && child[CONNECTED]) arrived(child)
   // A <script> that a script adds to the page runs
   if (child instanceof HTMLScriptElement && child[CONNECTED]) { flush(); native.run(child[ID]) }
+  if (child instanceof HTMLLinkElement && child[CONNECTED]) loadLink(child)
   return child
+}
+
+// Load a <link rel="stylesheet"> or <link rel="preload"> and dispatch its load/error event asynchronously (React 19 Suspense waits on this)
+function loadLink(el) {
+  if (el._linkLoaded || !el[CONNECTED]) return
+  const rel = (el.getAttribute('rel') || '').toLowerCase()
+  const href = el.getAttribute('href')
+  if (!href || !/\b(stylesheet|preload)\b/.test(rel)) return
+  el._linkLoaded = true
+  const finish = text => {
+    if (text != null) el._linkOk = true
+    if (el[CONNECTED]) dispatch(el, new Event(text == null ? 'error' : 'load'))
+  }
+  const got = native.load(href)
+  if (got === false) asks.push([href, null, finish])
+  else microtask(() => finish(got))
 }
 
 function unplace(child) {
@@ -698,7 +756,12 @@ class Node extends EventTarget {
     for (let n = other; n instanceof Node; n = n[PARENT]) if (n === this) return true
     return false
   }
-  getRootNode() { let n = this; while (n[PARENT]) n = n[PARENT]; return n }
+  getRootNode(options) {
+    let n = this
+    while (n[PARENT]) n = n[PARENT]
+    if (options && options.composed && n instanceof ShadowRoot && n.host) return n.host.getRootNode(options)
+    return n
+  }
   isSameNode(other) { return other === this }
   isEqualNode(other) {
     if (other === this) return true
@@ -958,14 +1021,36 @@ function style(element) {
     setProperty(name, value, priority = '') {
       const found = read()
       name = lower(name)
-      const isLayout = name !== 'opacity' && name !== 'transform'
-      if (value == null || String(value).trim() === '') found.delete(name)
-      else found.set(name, [String(value).trim(), String(priority).toLowerCase() === 'important'])
+      const val = value == null ? '' : String(value).trim()
+      const imp = String(priority).toLowerCase() === 'important'
+      if (!animApplying) {
+        const owned = animOwned.get(element)
+        if (owned && owned.has(name)) {
+          let saved = animSaved.get(element)
+          if (!saved) animSaved.set(element, saved = new Map())
+          saved.set(name, val === '' ? null : [val, imp])
+          if (!imp) return
+        }
+      }
+      const isLayout = name !== 'opacity' && name !== 'transform' && name !== 'filter' && name !== 'transform-origin'
+      if (val === '') found.delete(name)
+      else found.set(name, [val, imp])
       write(found, isLayout)
     },
     removeProperty(name) {
       const found = read(), k = lower(name), d = found.get(k)
-      if (d) { found.delete(k); write(found, true) }
+      if (!animApplying) {
+        const owned = animOwned.get(element)
+        if (owned && owned.has(k)) {
+          let saved = animSaved.get(element)
+          if (!saved) animSaved.set(element, saved = new Map())
+          const prev = saved.get(k)
+          saved.set(k, null)
+          return prev ? prev[0] : (d ? d[0] : '')
+        }
+      }
+      const isLayout = k !== 'opacity' && k !== 'transform' && k !== 'filter' && k !== 'transform-origin'
+      if (d) { found.delete(k); write(found, isLayout) }
       return d ? d[0] : ''
     },
     item(i) { return [...read().keys()][i] ?? '' },
@@ -985,6 +1070,19 @@ function style(element) {
         dirtyStyles.delete(element)
         element[STYLE_MAP] = null
         value ? element.setAttribute('style', String(value)) : element.removeAttribute('style')
+        const owned = !animApplying && animOwned.get(element)
+        if (owned && owned.size) {
+          const decls = read()
+          let saved = animSaved.get(element)
+          if (!saved) animSaved.set(element, saved = new Map())
+          const seen = new Set()
+          for (const [p, a] of owned) {
+            const d = decls.get(p)
+            saved.set(p, d ? [d[0], d[1]] : null)
+            seen.add(a)
+          }
+          for (const a of seen) a._apply(a.currentTime)
+        }
       } else target.setProperty(dashed(name), value)
       return true
     },
@@ -1074,13 +1172,14 @@ class Element extends Node {
       this[STYLE_MAP] = null
       this[STYLE_RAW] = value
     }
-    const old = observers.size || this[MADE] || (name === 'id' && this[CONNECTED]) ? (this[ATTRS].get(name) ?? null) : null
-    if (name === 'id' && this[CONNECTED] && old !== value) {
+    const old = observers.size || this[MADE] || (name === 'id' && this[CONNECTED] && !this[IN_SHADOW]) ? (this[ATTRS].get(name) ?? null) : null
+    if (name === 'id' && this[CONNECTED] && !this[IN_SHADOW] && old !== value) {
       if (old) removeId(old, this)
       if (value) addId(value, this)
     }
     this[ATTRS].set(name, value)
     emit1s2(OP_SET_ATTR, this[ID], name, value)
+    if (name === 'src' && this instanceof HTMLImageElement) loadImage(this, value)
     if (name.startsWith('on') && this[HANDLERS]) delete this[HANDLERS][name.slice(2)]
     if (observers.size) record(this, 'attributes', {attributeName: name, oldValue: old})
     if (this[MADE]) changed(this, name, old, value)
@@ -1094,7 +1193,7 @@ class Element extends Node {
       this[STYLE_MAP] = null
       this[STYLE_RAW] = ''
     }
-    if (name === 'id' && this[CONNECTED]) removeId(old, this)
+    if (name === 'id' && this[CONNECTED] && !this[IN_SHADOW]) removeId(old, this)
     this[ATTRS].delete(name)
     emit1s(OP_REMOVE_ATTR, this[ID], name)
     if (name.startsWith('on') && this[HANDLERS]) delete this[HANDLERS][name.slice(2)]
@@ -1117,18 +1216,55 @@ class Element extends Node {
   setAttributeNS(ns, name, value) { this.setAttribute(String(name).replace(/^.*:/, ''), value) }
   removeAttributeNS(ns, name) { this.removeAttribute(name) }
   hasAttributeNS(ns, name) { return this.hasAttribute(name) }
-  getAttributeNode(name) { const value = this.getAttribute(name); return value == null ? null : {name: String(name).toLowerCase(), value, ownerElement: this, specified: true} }
+  getAttributeNode(name) { const k = String(name).toLowerCase(), value = this.getAttribute(k); return value == null ? null : {name: k, localName: k, nodeName: k, value, nodeValue: value, ownerElement: this, specified: true} }
+  setAttributeNode(attr) {
+    if (!attr || attr.name == null) return null
+    const prev = this.getAttributeNode(attr.name)
+    this.setAttribute(attr.name, attr.value ?? '')
+    return prev
+  }
+  removeAttributeNode(attr) {
+    if (!attr || attr.name == null) throw wrong('NotFoundError', 'The attribute could not be found.')
+    this.removeAttribute(attr.name)
+    return attr
+  }
   get attributes() {
-    syncStyle(this)
-    const all = []
-    for (const [k, v] of this[ATTRS]) {
-      const a = {name: k, localName: k, nodeName: k, value: v, nodeValue: v, ownerElement: this, specified: true}
-      all.push(a)
-      if (!(k in all)) all[k] = a
+    const el = this
+    const makeAttr = (k, v) => ({name: k, localName: k, nodeName: k, value: v, nodeValue: v, ownerElement: el, specified: true})
+    const entries = () => { syncStyle(el); return [...el[ATTRS].entries()] }
+    const map = {
+      item(i) { const e = entries()[i]; return e ? makeAttr(e[0], e[1]) : null },
+      getNamedItem(name) { return el.getAttributeNode(name) },
+      setNamedItem(attr) { return el.setAttributeNode(attr) },
+      removeNamedItem(name) { const a = el.getAttributeNode(name); if (a) el.removeAttribute(a.name); return a },
+      [Symbol.iterator]() { return entries().map(([k, v]) => makeAttr(k, v))[Symbol.iterator]() },
     }
-    all.getNamedItem = name => all.find(a => a.name === String(name).toLowerCase()) ?? null
-    all.item = i => all[i] ?? null
-    return all
+    return new Proxy(map, {
+      get(target, prop) {
+        if (prop === 'length') { syncStyle(el); return el[ATTRS].size }
+        if (typeof prop === 'symbol' || prop in target) return target[prop]
+        if (/^\d+$/.test(prop)) return target.item(Number(prop))
+        return el.getAttributeNode(prop) ?? undefined
+      },
+      has(target, prop) {
+        if (prop === 'length' || prop in target) return true
+        if (typeof prop === 'string' && /^\d+$/.test(prop)) { syncStyle(el); return Number(prop) < el[ATTRS].size }
+        return typeof prop === 'string' && el.hasAttribute(prop)
+      },
+      ownKeys() {
+        const list = entries()
+        const keys = list.map((_, i) => String(i))
+        for (const [k] of list) if (!(k in map)) keys.push(k)
+        return keys
+      },
+      getOwnPropertyDescriptor(target, prop) {
+        if (typeof prop === 'string' && /^\d+$/.test(prop)) {
+          const a = target.item(Number(prop))
+          return a ? {configurable: true, enumerable: true, value: a} : undefined
+        }
+        return undefined
+      },
+    })
   }
 
   get id() { return this[ATTRS].get('id') ?? '' }
@@ -1293,10 +1429,34 @@ class HTMLElement extends Element {
   get outerText() { return this.textContent }
   get offsetWidth() { return Math.round(this.getBoundingClientRect().width) }
   get offsetHeight() { return Math.round(this.getBoundingClientRect().height) }
-  // An element's place is always given from the <body>, and so from the corner of the page, as WebKit gives it for a <body> with no place of its own
-  get offsetParent() { return this === document.body || this[ID] === ROOT || !this.isConnected ? null : document.body }
-  get offsetLeft() { return Math.round(this.getBoundingClientRect().left) }
-  get offsetTop() { return Math.round(this.getBoundingClientRect().top + native.scroll()) }
+  get offsetParent() {
+    if (this === document.body || this[ID] === ROOT || !this.isConnected) return null
+    const selfPos = getComputedStyle(this).position
+    if (selfPos === 'fixed' || getComputedStyle(this).display === 'none') return null
+    const isStatic = selfPos === 'static'
+    for (let p = this.parentElement; p; p = p.parentElement) {
+      if (p === document.body) return p
+      if (getComputedStyle(p).position !== 'static') return p
+      if (isStatic && (p.localName === 'td' || p.localName === 'th' || p.localName === 'table')) return p
+    }
+    return document.body
+  }
+  get offsetLeft() {
+    const r = this.getBoundingClientRect()
+    const op = this.offsetParent
+    if (!op) return Math.round(r.left)
+    if (op === document.body && getComputedStyle(op).position === 'static') return Math.round(r.left)
+    const pr = op.getBoundingClientRect()
+    return Math.round(r.left - pr.left - (parseFloat(getComputedStyle(op).borderLeftWidth) || 0))
+  }
+  get offsetTop() {
+    const r = this.getBoundingClientRect()
+    const op = this.offsetParent
+    if (!op) return Math.round(r.top)
+    if (op === document.body && getComputedStyle(op).position === 'static') return Math.round(r.top + native.scroll())
+    const pr = op.getBoundingClientRect()
+    return Math.round(r.top - pr.top - (parseFloat(getComputedStyle(op).borderTopWidth) || 0))
+  }
   get isContentEditable() { return false }
   get tabIndex() { const v = this.getAttribute('tabindex'); return v == null ? (/^(a|button|input|select|textarea)$/.test(this.localName) ? 0 : -1) : Number(v) || 0 }
   set tabIndex(v) { this.setAttribute('tabindex', String(v)) }
@@ -1318,10 +1478,24 @@ class HTMLElement extends Element {
     dispatch(this, new FocusEvent('focusout', {bubbles: true}))
   }
   click() { click(this, 0, 0) }
-  // A shadow tree is kept, and the scripts can fill it and read it, but it isn't drawn: the element shows what's in its tag
   attachShadow(init = {}) {
     if (this[SHADOW]) throw wrong('NotSupportedError', 'The element already has a shadow tree.')
     const root = new ShadowRoot()
+    let shadowAdoptions = []
+    const syncShadowAdopted = changed => {
+      if (changed && !shadowAdoptions.includes(changed)) return
+      const text = shadowAdoptions.filter(s => s instanceof CSSStyleSheet && !s.disabled).map(s => {
+        const all = s[RULES].join('\n')
+        return s.media.mediaText ? `@media ${s.media.mediaText} {\n${all}\n}` : all
+      }).join('\n')
+      flush()
+      native.setShadowAdopted(root[ID], text)
+    }
+    shadowAdoptedSyncers.add(syncShadowAdopted)
+    const takeShadow = list => new Proxy(list, {
+      set(target, key, value) { target[key] = value; syncShadowAdopted(); return true },
+      deleteProperty(target, key) { delete target[key]; syncShadowAdopted(); return true },
+    })
     Object.defineProperties(root, {
       host: {value: this}, mode: {value: init.mode === 'closed' ? 'closed' : 'open'}, delegatesFocus: {value: !!init.delegatesFocus},
       innerHTML: {
@@ -1335,10 +1509,28 @@ class HTMLElement extends Element {
           })
         },
       },
-      adoptedStyleSheets: {value: [], writable: true},
+      adoptedStyleSheets: {
+        get: () => takeShadow(shadowAdoptions),
+        set(v) { shadowAdoptions = [...v]; syncShadowAdopted() },
+      },
+      styleSheets: {
+        get() {
+          const out = []
+          for (const el of root.querySelectorAll('style, link[rel~="stylesheet"]')) {
+            const sh = el.sheet
+            if (sh) out.push(sh)
+          }
+          return out
+        },
+      },
+      getElementById: {value(id) { return root.querySelector('#' + CSS.escape(String(id))) }},
       activeElement: {get: () => null},
     })
     this[SHADOW] = root
+    root[IN_SHADOW] = true
+    if (this[CONNECTED]) setConnected(root, true, true)
+    flush()
+    native.attachShadow(this[ID], root[ID])
     return root
   }
   get shadowRoot() { const root = this[SHADOW]; return root && root.mode === 'open' ? root : null }
@@ -1367,8 +1559,21 @@ function tags(name, names, base = HTMLElement, members = null) {
   return C
 }
 
-for (const tag of ['svg', 'g', 'path', 'circle', 'rect', 'ellipse', 'line', 'polyline', 'polygon', 'defs', 'use', 'symbol', 'lineargradient', 'radialgradient',
-                   'stop', 'clippath', 'mask', 'pattern', 'tspan', 'textpath', 'foreignobject', 'marker', 'filter']) classes[tag] = SVGElement
+for (const tag of ['symbol', 'lineargradient', 'radialgradient', 'stop', 'clippath', 'mask', 'pattern', 'tspan', 'textpath', 'foreignobject', 'marker', 'filter']) classes[tag] = SVGElement
+const SVGGraphicsElement = tags('SVGGraphicsElement', [], SVGElement)
+tags('SVGSVGElement', ['svg'], SVGGraphicsElement)
+tags('SVGGElement', ['g'], SVGGraphicsElement)
+tags('SVGPathElement', ['path'], SVGGraphicsElement)
+tags('SVGCircleElement', ['circle'], SVGGraphicsElement)
+tags('SVGEllipseElement', ['ellipse'], SVGGraphicsElement)
+tags('SVGRectElement', ['rect'], SVGGraphicsElement)
+tags('SVGLineElement', ['line'], SVGGraphicsElement)
+tags('SVGPolylineElement', ['polyline'], SVGGraphicsElement)
+tags('SVGPolygonElement', ['polygon'], SVGGraphicsElement)
+tags('SVGTextElement', ['text'], SVGGraphicsElement)
+tags('SVGUseElement', ['use'], SVGGraphicsElement)
+tags('SVGDefsElement', ['defs'], SVGGraphicsElement)
+tags('SVGImageElement', ['image'], SVGGraphicsElement)
 
 tags('HTMLHtmlElement', ['html'])
 tags('HTMLHeadElement', ['head'])
@@ -1392,12 +1597,52 @@ tags('HTMLTableElement', ['table'], HTMLElement, {
 tags('HTMLTableSectionElement', ['tbody', 'thead', 'tfoot'], HTMLElement, {get rows() { return this.children.filter(e => e.localName === 'tr') }})
 tags('HTMLTableRowElement', ['tr'], HTMLElement, {get cells() { return this.children.filter(e => e.localName === 'td' || e.localName === 'th') }})
 reflect(tags('HTMLTableCellElement', ['td', 'th']), ['colSpan', 'rowSpan'], 'number')
-tags('HTMLStyleElement', ['style'])
-// No page is shown in a frame, so a frame has no window of its own
-const HTMLIFrameElement = tags('HTMLIFrameElement', ['iframe'], HTMLElement, {get contentWindow() { return null }, get contentDocument() { return null }})
+const HTMLIFrameElement = tags('HTMLIFrameElement', ['iframe'], HTMLElement, {
+  get contentWindow() {
+    if (!this[CONNECTED]) return null
+    if (!this._contentWindow) {
+      const el = this
+      this._contentWindow = {
+        postMessage(data, targetOrigin = '*') {
+          flush()
+          let json
+          try { json = JSON.stringify(data === undefined ? null : data) } catch (_) { json = 'null' }
+          native.postFrame(el[ID], json, String(targetOrigin ?? '*'))
+        },
+        focus() {}, blur() {}, close() {},
+      }
+    }
+    return this._contentWindow
+  },
+  get contentDocument() { return null },
+  get sandbox() { return this._sandbox ??= new DOMTokenList(this, 'sandbox') },
+  set sandbox(v) { this.setAttribute('sandbox', String(v)) },
+})
 reflect(HTMLIFrameElement, ['name', 'width', 'height', 'allow', 'loading', 'srcdoc', ['referrerPolicy', 'referrerpolicy']])
 reflect(HTMLIFrameElement, ['src'], 'address')
 reflect(HTMLIFrameElement, [['allowFullscreen', 'allowfullscreen']], 'flag')
+const HTMLSlotElement = tags('HTMLSlotElement', ['slot'], HTMLElement, {
+  assignedNodes(options) {
+    const root = this.getRootNode()
+    const host = root && root.host
+    const out = []
+    if (host) {
+      const slotName = this.getAttribute('name') || ''
+      for (let c = host[FIRST]; c; c = c[NEXT]) {
+        const target = c.nodeType === 1 ? (c.getAttribute('slot') || '') : ''
+        if (target === slotName) out.push(c)
+      }
+    }
+    if (!out.length && options && options.flatten) {
+      for (let c = this[FIRST]; c; c = c[NEXT]) out.push(c)
+    }
+    return out
+  },
+  assignedElements(options) {
+    return this.assignedNodes(options).filter(n => n.nodeType === 1)
+  },
+})
+reflect(HTMLSlotElement, ['name'])
 tags('HTMLVideoElement', ['video'])
 tags('HTMLAudioElement', ['audio'])
 tags('HTMLUnknownElement', [])
@@ -1412,15 +1657,30 @@ for (const part of ['protocol', 'host', 'hostname', 'port', 'pathname', 'search'
   Object.defineProperty(HTMLAnchorElement.prototype, part, {configurable: true, get() { return new URL(this.href)[part] }})
 }
 
+function loadImage(el, src) {
+  src = String(src ?? '').trim()
+  el._imgSrc = src
+  if (!src) { el._imgComplete = true; el._imgReady = Promise.resolve(); return }
+  el._imgComplete = false
+  let resReady
+  el._imgReady = new Promise(r => { resReady = r })
+  askImage(src, ok => {
+    if (el._imgSrc !== src) return
+    el._imgComplete = true
+    if (resReady) resReady()
+    dispatch(el, new Event(ok ? 'load' : 'error'))
+  })
+}
+
 const HTMLImageElement = tags('HTMLImageElement', ['img'], HTMLElement, {
-  get complete() { return true },
+  get complete() { return this._imgComplete !== false },
   get naturalWidth() { return this.width },
   get naturalHeight() { return this.height },
   get width() { return Number(this.getAttribute('width')) || Math.round(this.getBoundingClientRect().width) },
   set width(v) { this.setAttribute('width', String(v)) },
   get height() { return Number(this.getAttribute('height')) || Math.round(this.getBoundingClientRect().height) },
   set height(v) { this.setAttribute('height', String(v)) },
-  decode() { return Promise.resolve() },
+  decode() { return this._imgReady || Promise.resolve() },
 })
 reflect(HTMLImageElement, ['alt', 'srcset', 'sizes', 'loading', 'decoding', ['crossOrigin', 'crossorigin']])
 reflect(HTMLImageElement, ['src'], 'address')
@@ -1430,9 +1690,35 @@ reflect(HTMLScriptElement, ['type', 'charset', ['crossOrigin', 'crossorigin'], '
 reflect(HTMLScriptElement, ['src'], 'address')
 reflect(HTMLScriptElement, ['async', 'defer', ['noModule', 'nomodule']], 'flag')
 
-const HTMLLinkElement = tags('HTMLLinkElement', ['link'])
+const HTMLLinkElement = tags('HTMLLinkElement', ['link'], HTMLElement, {
+  addEventListener(type, listener, options) {
+    EventTarget.prototype.addEventListener.call(this, type, listener, options)
+    if (type === 'load' && this[CONNECTED] && !this._linkLoaded) loadLink(this)
+  },
+  get sheet() {
+    if (!this[CONNECTED] || !/\bstylesheet\b/i.test(this.getAttribute('rel') || '')) return null
+    if (!this._linkLoaded || this._linkOk) {
+      if (!this._sheet) { this._sheet = new CSSStyleSheet(); this._sheet.ownerNode = this }
+      return this._sheet
+    }
+    return null
+  },
+})
 reflect(HTMLLinkElement, ['rel', 'media', 'type', 'as'])
 reflect(HTMLLinkElement, ['href'], 'address')
+
+const HTMLStyleElement = tags('HTMLStyleElement', ['style'], HTMLElement, {
+  get sheet() {
+    if (!this[CONNECTED] && !this[PARENT]) return null
+    if (!this._sheet) {
+      this._sheet = new CSSStyleSheet()
+      this._sheet.ownerNode = this
+    }
+    this._sheet._syncFromNode()
+    return this._sheet
+  },
+})
+reflect(HTMLStyleElement, ['media', 'type'])
 
 const HTMLFormElement = tags('HTMLFormElement', ['form'], HTMLElement, {
   get elements() { return this.querySelectorAll('input, select, textarea, button') },
@@ -1467,14 +1753,17 @@ Object.defineProperties(HTMLInputElement.prototype, Object.getOwnPropertyDescrip
   set value(v) { this.setAttribute('value', v == null ? '' : String(v)) },
   get valueAsNumber() { return this.value === '' ? NaN : Number(this.value) },
   set valueAsNumber(v) { this.value = String(v) },
-  get defaultValue() { return this.value },
-  set defaultValue(v) { this.value = v },
-  get defaultChecked() { return this.checked },
-  set defaultChecked(v) { this.checked = v },
+  get defaultValue() { return this.getAttribute('value') ?? '' },
+  set defaultValue(v) { this.setAttribute('value', v == null ? '' : String(v)) },
+  get defaultChecked() { return this.hasAttribute('checked') },
+  set defaultChecked(v) { v ? this.setAttribute('checked', '') : this.removeAttribute('checked') },
 }))
 reflect(HTMLInputElement, ['name', 'placeholder', 'min', 'max', 'step', 'pattern', 'accept', ['autocomplete', 'autocomplete']])
 reflect(HTMLInputElement, ['checked', 'disabled', 'required', 'multiple', ['readOnly', 'readonly'], 'autofocus'], 'flag')
 reflect(HTMLInputElement, [['maxLength', 'maxlength'], ['minLength', 'minlength'], 'size'], 'number')
+const nativeInputValueSet = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set
+const nativeCheckedGet = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'checked').get
+const nativeCheckedSet = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'checked').set
 
 const HTMLButtonElement = tags('HTMLButtonElement', ['button'], HTMLElement, field)
 Object.defineProperty(HTMLButtonElement.prototype, 'type', {configurable: true, get() { return (this.getAttribute('type') || 'submit').toLowerCase() }, set(v) { this.setAttribute('type', String(v)) }})
@@ -1487,8 +1776,9 @@ Object.defineProperties(HTMLTextAreaElement.prototype, Object.getOwnPropertyDesc
   get value() { return this.textContent },
   set value(v) { this.textContent = v == null ? '' : String(v) },
   get defaultValue() { return this.textContent },
-  set defaultValue(v) { this.value = v },
+  set defaultValue(v) { this.textContent = v == null ? '' : String(v) },
 }))
+const nativeTextAreaValueSet = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set
 reflect(HTMLTextAreaElement, ['name', 'placeholder'])
 reflect(HTMLTextAreaElement, ['disabled', 'required', ['readOnly', 'readonly']], 'flag')
 reflect(HTMLTextAreaElement, ['rows', 'cols'], 'number')
@@ -1601,17 +1891,17 @@ class Document extends Node {
   get textContent() { return null }
   set textContent(v) {}
   get ownerDocument() { return null }
-  get isConnected() { return true }
-  hasChildNodes() { return true }
-  contains(other) { return other === this || (other instanceof Node && other.isConnected) }
+  get isConnected() { return this === document }
+  hasChildNodes() { return !!this.documentElement }
+  contains(other) { return other === this || (this === document ? (other instanceof Node && other.isConnected) : !!(this.documentElement && this.documentElement.contains(other))) }
   cloneNode() { throw wrong('NotSupportedError', 'A document can not be copied here.') }
   removeChild() { throw wrong('NotSupportedError', 'The <html> element can not be taken out of the page.') }
 
-  get documentElement() { return rootEl }
-  get head() { for (let c = rootEl[FIRST]; c; c = c[NEXT]) if (c.nodeType === 1 && c[TAG] === 'head') return c; return null }
-  get body() { for (let c = rootEl[FIRST]; c; c = c[NEXT]) if (c.nodeType === 1 && (c[TAG] === 'body' || c[TAG] === 'frameset')) return c; return null }
+  get documentElement() { return this === document ? rootEl : this[FIRST] }
+  get head() { const r = this.documentElement; if (!r) return null; for (let c = r[FIRST]; c; c = c[NEXT]) if (c.nodeType === 1 && c[TAG] === 'head') return c; return null }
+  get body() { const r = this.documentElement; if (!r) return null; for (let c = r[FIRST]; c; c = c[NEXT]) if (c.nodeType === 1 && (c[TAG] === 'body' || c[TAG] === 'frameset')) return c; return null }
   set body(v) { const old = this.body; old ? this.documentElement.replaceChild(v, old) : this.documentElement.appendChild(v) }
-  get scrollingElement() { return rootEl }
+  get scrollingElement() { return this.documentElement }
   get title() { const t = this.querySelector('title'); return t ? t.textContent.trim().replace(/\s+/g, ' ') : '' }
   set title(v) {
     let t = this.querySelector('title')
@@ -1621,8 +1911,8 @@ class Document extends Node {
   get readyState() { return state }
   get currentScript() { return running }
   get activeElement() { return focused && focused.isConnected ? focused : this.body }
-  get defaultView() { return global }
-  get location() { return location }
+  get defaultView() { return this === document ? global : null }
+  get location() { return this === document ? location : null }
   set location(v) { location.href = v }
   get URL() { return location.href }
   get documentURI() { return location.href }
@@ -1642,7 +1932,14 @@ class Document extends Node {
   get pointerLockElement() { return holder() }
   get designMode() { return 'off' }
   get dir() { return rootEl.dir }
-  get styleSheets() { return [] }
+  get styleSheets() {
+    const out = []
+    for (const el of this.querySelectorAll('style, link[rel~="stylesheet"]')) {
+      const sh = el.sheet
+      if (sh) out.push(sh)
+    }
+    return out
+  }
   get adoptedStyleSheets() { return adoptions }
   set adoptedStyleSheets(v) { adoptions = taking([...v]); adopted() }
   get fonts() { return fonts }
@@ -1657,6 +1954,7 @@ class Document extends Node {
   getElementById(id) {
     id = String(id)
     if (!id) return null
+    if (this !== document) return this.documentElement ? this.documentElement.querySelector('#' + CSS.escape(id)) : null
     const cur = idMap.get(id)
     if (!cur) return null
     if (!(cur instanceof Set)) return cur
@@ -1664,10 +1962,10 @@ class Document extends Node {
     for (const el of cur) if (!first || treeOrder(el, first) < 0) first = el
     return first
   }
-  getElementsByTagName(tag) { return collectByTag(rootEl, String(tag).toLowerCase(), true, new NodeList()) }
+  getElementsByTagName(tag) { return this.documentElement ? collectByTag(this.documentElement, String(tag).toLowerCase(), true, new NodeList()) : new NodeList() }
   getElementsByClassName(names) {
     const words = String(names).split(/\s+/).filter(Boolean)
-    return words.length ? collectByClass(rootEl, words, new NodeList()) : new NodeList()
+    return words.length && this.documentElement ? collectByClass(this.documentElement, words, new NodeList()) : new NodeList()
   }
   getElementsByName(name) { return this.querySelectorAll(`[name="${CSS.escape(String(name))}"]`) }
   elementFromPoint(x, y) { flush(); return wrap(native.hit(Number(x), Number(y) + native.scroll())) }
@@ -1696,7 +1994,8 @@ class Document extends Node {
   close() {}
   exitFullscreen() { return Promise.resolve() }
   exitPointerLock() { unlock() }
-  getAnimations() { return [...animations].filter(a => a.effect.target && a.effect.target.isConnected) }
+  get timeline() { return documentTimeline }
+  getAnimations() { return [...animations].filter(a => a.effect && a.effect.target && a.effect.target.isConnected) }
 }
 parental(Document.prototype)
 handlers(Document.prototype)
@@ -1935,6 +2234,42 @@ function checkObservers() {
 // --- Web Animations API (Element.prototype.animate / getAnimations) -----------------------
 
 const animations = new Set()
+const animOwned = new WeakMap()
+const animSaved = new WeakMap()
+let animApplying = 0
+
+function animWrite(anim, target, prop, val) {
+  let owned = animOwned.get(target)
+  if (!owned) animOwned.set(target, owned = new Map())
+  let saved = animSaved.get(target)
+  if (!saved) animSaved.set(target, saved = new Map())
+  if (!owned.has(prop)) {
+    const cur = target.style.getPropertyValue(prop)
+    const prio = target.style.getPropertyPriority(prop)
+    saved.set(prop, cur !== '' ? [cur, prio === 'important'] : null)
+  }
+  owned.set(prop, anim)
+  animApplying++
+  try { target.style.setProperty(prop, val) } finally { animApplying-- }
+}
+
+function animRelease(anim, target, props) {
+  const owned = animOwned.get(target)
+  const saved = animSaved.get(target)
+  if (!owned) return
+  animApplying++
+  try {
+    for (const p of props) {
+      if (owned.get(p) !== anim) continue
+      owned.delete(p)
+      const prev = saved ? saved.get(p) : null
+      if (saved) saved.delete(p)
+      if (prev) target.style.setProperty(p, prev[0], prev[1] ? 'important' : '')
+      else target.style.removeProperty(p)
+    }
+    if (!owned.size) { animOwned.delete(target); animSaved.delete(target) }
+  } finally { animApplying-- }
+}
 
 function cubicBezier(x1, y1, x2, y2) {
   const cx = 3 * x1, bx = 3 * (x2 - x1) - cx, ax = 1 - cx - bx
@@ -2067,45 +2402,106 @@ function interpolateValue(a, b, p) {
   return p < 0.5 ? a : b
 }
 
-class Animation extends EventTarget {
-  #frames; #timing; #ease; #applied = new Set(); #finished = null; #resFin = null; #rejFin = null; #settled = false
-  #startTime = null; #currentTime = 0
+class DocumentTimeline {
+  constructor(opts = {}) { this._origin = Number(opts && opts.originTime != null ? opts.originTime : 0) || 0 }
+  get currentTime() { return native.now() - this._origin }
+}
+const documentTimeline = new DocumentTimeline()
+
+function normalizeTiming(options) {
+  const opts = typeof options === 'number' ? {duration: options} : (options || {})
+  return {
+    duration: opts.duration === 'auto' ? 0 : (Number(opts.duration ?? 0) || 0),
+    delay: Number(opts.delay ?? 0) || 0,
+    endDelay: Number(opts.endDelay ?? 0) || 0,
+    iterations: opts.iterations === undefined ? 1 : Number(opts.iterations),
+    direction: opts.direction || 'normal',
+    fill: opts.fill || 'none',
+    easing: opts.easing || 'linear',
+    iterationStart: Number(opts.iterationStart ?? 0) || 0,
+  }
+}
+
+class KeyframeEffect {
   constructor(target, keyframes, options = {}) {
-    super()
-    const opts = typeof options === 'number' ? {duration: options} : (options || {})
-    this.#timing = {
-      duration: Number(opts.duration ?? 0) || 0,
-      delay: Number(opts.delay ?? 0) || 0,
-      endDelay: Number(opts.endDelay ?? 0) || 0,
-      iterations: opts.iterations === undefined ? 1 : Number(opts.iterations),
-      direction: opts.direction || 'normal',
-      fill: opts.fill || 'none',
-      easing: opts.easing || 'linear',
-      iterationStart: Number(opts.iterationStart ?? 0) || 0,
+    if (target instanceof KeyframeEffect) {
+      this.target = target.target
+      this.pseudoElement = target.pseudoElement
+      this.composite = target.composite
+      this.iterationComposite = target.iterationComposite
+      this._timing = Object.assign({}, target._timing)
+      this._ease = target._ease
+      this._frames = target._frames.map(f => ({offset: f.offset, easing: f.easing, props: Object.assign({}, f.props)}))
+    } else {
+      const opts = typeof options === 'number' ? {duration: options} : (options || {})
+      this.target = target ?? null
+      this.pseudoElement = opts.pseudoElement ?? null
+      this.composite = opts.composite ?? 'replace'
+      this.iterationComposite = opts.iterationComposite ?? 'replace'
+      this._timing = normalizeTiming(opts)
+      this._ease = parseEasing(this._timing.easing)
+      this._frames = normalizeKeyframes(keyframes)
     }
-    this.#ease = parseEasing(this.#timing.easing)
-    this.#frames = normalizeKeyframes(keyframes)
-    this.id = opts.id ?? ''
+    this._anim = null
+  }
+  getKeyframes() {
+    return this._frames.map(f => Object.assign({offset: f.offset, computedOffset: f.offset, easing: f.easing || 'linear', composite: this.composite}, f.props))
+  }
+  setKeyframes(keyframes) {
+    this._frames = normalizeKeyframes(keyframes)
+  }
+  getTiming() { return Object.assign({}, this._timing) }
+  updateTiming(u = {}) {
+    if (!u) return
+    const t = this._timing
+    if (u.duration !== undefined) t.duration = u.duration === 'auto' ? 0 : (Number(u.duration) || 0)
+    if (u.delay !== undefined) t.delay = Number(u.delay) || 0
+    if (u.endDelay !== undefined) t.endDelay = Number(u.endDelay) || 0
+    if (u.iterations !== undefined) t.iterations = Number(u.iterations)
+    if (u.direction !== undefined) t.direction = u.direction || 'normal'
+    if (u.fill !== undefined) t.fill = u.fill || 'none'
+    if (u.easing !== undefined) { t.easing = u.easing || 'linear'; this._ease = parseEasing(t.easing) }
+    if (u.iterationStart !== undefined) t.iterationStart = Number(u.iterationStart) || 0
+  }
+  getComputedTiming() {
+    const t = this._timing
+    const active = t.iterations === Infinity ? Infinity : t.duration * t.iterations
+    const endTime = active === Infinity ? Infinity : t.delay + active + t.endDelay
+    const ct = this._anim ? this._anim.currentTime : null
+    let progress = null, currentIteration = null
+    if (ct !== null) {
+      if (ct < t.delay) {
+        progress = (t.fill === 'backwards' || t.fill === 'both') ? 0 : null
+        currentIteration = progress !== null ? 0 : null
+      } else if (t.duration <= 0 || (active !== Infinity && ct >= t.delay + active)) {
+        progress = (t.fill === 'forwards' || t.fill === 'both' || ct === t.delay + active) ? 1 : null
+        currentIteration = progress !== null ? Math.max(0, Math.ceil(t.iterations) - 1) : null
+      } else {
+        const elapsed = ct - t.delay
+        currentIteration = Math.floor(elapsed / t.duration)
+        let frac = (elapsed % t.duration) / t.duration
+        if (t.direction === 'reverse' || (t.direction === 'alternate' && currentIteration % 2 === 1) || (t.direction === 'alternate-reverse' && currentIteration % 2 === 0)) {
+          frac = 1 - frac
+        }
+        progress = this._ease(Math.max(0, Math.min(1, frac)))
+      }
+    }
+    return Object.assign({}, t, {activeDuration: active, endTime, localTime: ct, progress, currentIteration})
+  }
+}
+
+class Animation extends EventTarget {
+  #applied = new Set(); #finished = null; #resFin = null; #rejFin = null; #settled = false
+  #startTime = null; #currentTime = 0
+  constructor(effect = null, timeline = documentTimeline) {
+    super()
+    this.effect = effect ?? null
+    if (this.effect) this.effect._anim = this
+    this.timeline = timeline === undefined ? documentTimeline : timeline
+    this.id = ''
     this.playbackRate = 1
     this.playState = 'idle'
     this.pending = false
-    this.timeline = {get currentTime() { return native.now() }}
-    const self = this
-    this.effect = {
-      target,
-      pseudoElement: opts.pseudoElement ?? null,
-      composite: opts.composite ?? 'replace',
-      getKeyframes: () => self.#frames.map(f => Object.assign({offset: f.offset, computedOffset: f.offset, easing: f.easing || 'linear'}, f.props)),
-      getTiming: () => Object.assign({}, self.#timing),
-      getComputedTiming: () => {
-        const t = self.#timing, active = t.duration * t.iterations
-        const endTime = t.delay + active + t.endDelay
-        const ct = self.currentTime ?? 0
-        const progress = t.duration > 0 ? Math.max(0, Math.min(1, (ct - t.delay) / t.duration)) : (ct >= t.delay ? 1 : 0)
-        return Object.assign({}, t, {activeDuration: active, endTime, localTime: ct, progress, currentIteration: 0})
-      },
-      updateTiming(u = {}) { Object.assign(self.#timing, u); if (u.easing) self.#ease = parseEasing(u.easing) },
-    }
     this.ready = Promise.resolve(this)
   }
   get finished() {
@@ -2119,20 +2515,25 @@ class Animation extends EventTarget {
   set startTime(v) { this.#startTime = v == null ? null : Number(v) }
   get currentTime() {
     if (this.playState === 'running' && this.#startTime !== null) {
-      return (native.now() - this.#startTime) * this.playbackRate
+      const now = this.timeline && this.timeline.currentTime != null ? this.timeline.currentTime : native.now()
+      return (now - this.#startTime) * this.playbackRate
     }
     return this.#currentTime
   }
   set currentTime(v) {
-    this.#currentTime = Number(v) || 0
-    if (this.playState === 'running') this.#startTime = native.now() - this.#currentTime / (this.playbackRate || 1)
+    this.#currentTime = v == null ? 0 : (Number(v) || 0)
+    if (this.playState === 'running') {
+      const now = this.timeline && this.timeline.currentTime != null ? this.timeline.currentTime : native.now()
+      this.#startTime = now - this.#currentTime / (this.playbackRate || 1)
+    }
     this._apply(this.#currentTime)
   }
-  #activeDuration() { return this.#timing.iterations === Infinity ? Infinity : this.#timing.duration * this.#timing.iterations }
+  #timing() { return this.effect ? this.effect._timing : {duration: 0, delay: 0, endDelay: 0, iterations: 1, direction: 'normal', fill: 'none', easing: 'linear', iterationStart: 0} }
+  #activeDuration() { const t = this.#timing(); return t.iterations === Infinity ? Infinity : t.duration * t.iterations }
   _apply(localTime) {
-    const target = this.effect.target
-    if (!target || this.effect.pseudoElement || !this.#frames.length) return
-    const t = this.#timing, dur = t.duration, active = this.#activeDuration()
+    const eff = this.effect
+    if (!eff || !eff.target || eff.pseudoElement || !eff._frames.length) return
+    const target = eff.target, t = eff._timing, dur = t.duration, active = this.#activeDuration()
     let raw
     if (localTime < t.delay) {
       if (t.fill !== 'backwards' && t.fill !== 'both') return
@@ -2148,8 +2549,8 @@ class Animation extends EventTarget {
       }
       raw = frac
     }
-    const eased = this.#ease(Math.max(0, Math.min(1, raw)))
-    const frames = this.#frames
+    const eased = eff._ease(Math.max(0, Math.min(1, raw)))
+    const frames = eff._frames
     let a = frames[0], b = frames[frames.length - 1]
     for (let i = 0; i < frames.length - 1; i++) {
       if (eased >= frames[i].offset && eased <= frames[i + 1].offset) { a = frames[i]; b = frames[i + 1]; break }
@@ -2160,27 +2561,34 @@ class Animation extends EventTarget {
     for (const prop of keys) {
       const va = a.props[prop] ?? b.props[prop], vb = b.props[prop] ?? a.props[prop]
       const val = interpolateValue(va, vb, seg)
-      target.style.setProperty(prop, val)
+      animWrite(this, target, prop, val)
       this.#applied.add(prop)
     }
   }
   _step(now) {
     if (this.playState !== 'running') return
-    const ct = this.#startTime === null ? 0 : (now - this.#startTime) * this.playbackRate
+    const tnow = this.timeline && this.timeline.currentTime != null ? this.timeline.currentTime : now
+    const ct = this.#startTime === null ? 0 : (tnow - this.#startTime) * this.playbackRate
     this.#currentTime = ct
-    const end = this.#timing.delay + this.#activeDuration() + this.#timing.endDelay
+    const t = this.#timing()
+    const end = t.delay + this.#activeDuration() + t.endDelay
     this._apply(ct)
     if (end !== Infinity && ((this.playbackRate >= 0 && ct >= end) || (this.playbackRate < 0 && ct <= 0))) {
       this.finish()
     }
   }
   play() {
-    if (this.playState === 'finished') this.#currentTime = 0
+    if (this.playState === 'finished' || this.playState === 'idle') {
+      if (this.playState === 'finished') this.#currentTime = 0
+      if (this.#settled) { this.#finished = null; this.#resFin = null; this.#rejFin = null; this.#settled = false }
+    }
     this.playState = 'running'
-    this.#startTime = native.now() - this.#currentTime / (this.playbackRate || 1)
+    const now = this.timeline && this.timeline.currentTime != null ? this.timeline.currentTime : native.now()
+    this.#startTime = now - this.#currentTime / (this.playbackRate || 1)
     animations.add(this)
     this._apply(this.#currentTime)
-    if (this.#timing.duration <= 0 && this.#timing.delay <= 0 && this.#timing.iterations !== Infinity) {
+    const t = this.#timing()
+    if (t.duration <= 0 && t.delay <= 0 && t.iterations !== Infinity) {
       microtask(() => { if (this.playState === 'running') this.finish() })
     }
   }
@@ -2190,14 +2598,16 @@ class Animation extends EventTarget {
     this.#startTime = null
   }
   finish() {
-    const end = this.#timing.delay + (this.#activeDuration() === Infinity ? this.#timing.duration : this.#activeDuration())
+    const t = this.#timing()
+    const end = t.delay + (this.#activeDuration() === Infinity ? t.duration : this.#activeDuration())
     this.#currentTime = this.playbackRate < 0 ? 0 : end
     this.#startTime = null
     this.playState = 'finished'
     this._apply(this.#currentTime)
-    if (this.#timing.fill !== 'forwards' && this.#timing.fill !== 'both') {
-      const target = this.effect.target
-      if (target && !this.effect.pseudoElement) for (const p of this.#applied) target.style.removeProperty(p)
+    if (t.fill !== 'forwards' && t.fill !== 'both') {
+      const target = this.effect && this.effect.target
+      if (target && !this.effect.pseudoElement) animRelease(this, target, this.#applied)
+      this.#applied.clear()
       animations.delete(this)
     }
     if (!this.#settled) {
@@ -2212,8 +2622,8 @@ class Animation extends EventTarget {
     this.#startTime = null
     this.#currentTime = 0
     animations.delete(this)
-    const target = this.effect.target
-    if (target && !this.effect.pseudoElement) for (const p of this.#applied) target.style.removeProperty(p)
+    const target = this.effect && this.effect.target
+    if (target && !this.effect.pseudoElement) animRelease(this, target, this.#applied)
     this.#applied.clear()
     if (!this.#settled) {
       this.#settled = true
@@ -2224,26 +2634,54 @@ class Animation extends EventTarget {
   reverse() { this.playbackRate = -this.playbackRate; this.play() }
   commitStyles() {
     this._apply(this.currentTime)
-    this.#applied.clear()
+    const target = this.effect && this.effect.target
+    if (target && !this.effect.pseudoElement) {
+      const saved = animSaved.get(target)
+      if (saved) {
+        for (const p of this.#applied) {
+          const cur = target.style.getPropertyValue(p)
+          const prio = target.style.getPropertyPriority(p)
+          saved.set(p, cur !== '' ? [cur, prio === 'important'] : null)
+        }
+      }
+    }
   }
   persist() {}
   updatePlaybackRate(r) {
     if (this.playState === 'running') this.#currentTime = this.currentTime
     this.playbackRate = Number(r)
-    if (this.playState === 'running') this.#startTime = native.now() - this.#currentTime / (this.playbackRate || 1)
+    if (this.playState === 'running') {
+      const now = this.timeline && this.timeline.currentTime != null ? this.timeline.currentTime : native.now()
+      this.#startTime = now - this.#currentTime / (this.playbackRate || 1)
+    }
   }
 }
 handlers(Animation.prototype, ['finish', 'cancel', 'remove'])
 
+class CSSAnimation extends Animation {
+  constructor(effect = null, timeline = documentTimeline, animationName = '') {
+    super(effect, timeline)
+    this.animationName = animationName
+  }
+}
+class CSSTransition extends Animation {
+  constructor(effect = null, timeline = documentTimeline, transitionProperty = '') {
+    super(effect, timeline)
+    this.transitionProperty = transitionProperty
+  }
+}
+
 function animateElement(el, keyframes, options) {
-  const anim = new Animation(el, keyframes, options)
+  const opts = typeof options === 'number' ? {duration: options} : (options || {})
+  const anim = new Animation(new KeyframeEffect(el, keyframes, opts), documentTimeline)
+  if (opts.id != null) anim.id = String(opts.id)
   anim.play()
   return anim
 }
 function getElementAnimations(el, subtree = false) {
   const out = []
   for (const a of animations) {
-    const t = a.effect.target
+    const t = a.effect && a.effect.target
     if (t === el || (subtree && t && el.contains(t))) out.push(a)
   }
   return out
@@ -2273,13 +2711,23 @@ function setInterval(f, ms = 0, ...args) {
 function clearTimeout(id) { timers.delete(id); frames = frames.filter(fr => fr.id !== id) }
 function requestAnimationFrame(f) { frames.push({id: ++last, f}); return last }
 
-// A file that's on its way: `native.load` gives false for it. `ask` calls `then` with the file's text once it has come, or with
+// A file that's on its way: `native.load` / `native.fetch` gives false for it. `ask` calls `then` once it has come, or with
 // null when it can't be had. Each tick asks again for the files that were on their way.
 let asks = []
 function ask(address, then) {
   const got = native.load(address)
-  if (got === false) asks.push([address, then])
+  if (got === false) asks.push([address, null, then])
   else try { then(got) } catch (e) { report(e) }
+}
+function askFetch(address, headers, then, method = 'GET', body = null) {
+  const got = native.fetch(address, headers, method, body)
+  if (got === false) asks.push([address, headers, then, method, body])
+  else try { then(got) } catch (e) { report(e) }
+}
+function askImage(address, then) {
+  const got = native.loadImage(address)
+  if (got === false) asks.push([address, 'image', then])
+  else microtask(() => { try { then(!!got) } catch (e) { report(e) } })
 }
 
 // How many ms from `now` the next timer is due, 0 when a script waits for the next frame, or -1 when nothing waits
@@ -2295,7 +2743,11 @@ function waiting(now) {
 function tick(now) {
   const asked = asks
   asks = []
-  for (const [address, then] of asked) ask(address, then)
+  for (const [address, headers, then, method, body] of asked) {
+    if (headers === 'image') askImage(address, then)
+    else if (headers !== null) askFetch(address, headers, then, method || 'GET', body ?? null)
+    else ask(address, then)
+  }
   stepAnimations(now)
   const waited = frames
   frames = []
@@ -2352,7 +2804,7 @@ class URLSearchParams {
 const PARTS = /^([a-z][a-z0-9+.-]*:)?(?:\/\/([^\/?#]*))?([^?#]*)(\?[^#]*)?(#.*)?$/i
 
 class URL {
-  #params = null
+  #params = null; #pathname = ''; #search = ''; #hash = ''
   constructor(address, base) {
     address = String(address)
     const whole = /^[a-z][a-z0-9+.-]*:/i.test(address) ? address : base !== undefined ? native.join(String(base), address) : null
@@ -2365,28 +2817,42 @@ class URL {
     this.port = ported ? server.slice(colon + 1) : ''
     this.username = login.split(':')[0]
     this.password = login.split(':')[1] ?? ''
-    this.pathname = m[3] || (m[2] !== undefined ? '/' : '')
-    this.search = m[4] && m[4] !== '?' ? m[4] : ''
-    this.hash = m[5] && m[5] !== '#' ? m[5] : ''
+    this.#pathname = m[3] || (m[2] !== undefined ? '/' : '')
+    this.#search = m[4] && m[4] !== '?' ? m[4] : ''
+    this.#hash = m[5] && m[5] !== '#' ? m[5] : ''
   }
+  get pathname() { return this.#pathname }
+  set pathname(v) { const s = String(v); this.#pathname = !s ? (this.host ? '/' : '') : (this.host && s[0] !== '/' ? '/' + s : s) }
+  get search() { return this.#search }
+  set search(v) { const s = String(v); this.#search = !s || s === '?' ? '' : (s[0] === '?' ? s : '?' + s) }
+  get hash() { return this.#hash }
+  set hash(v) { const s = String(v); this.#hash = !s || s === '#' ? '' : (s[0] === '#' ? s : '#' + s) }
   get host() { return this.port ? `${this.hostname}:${this.port}` : this.hostname }
   set host(v) { const [name, port = ''] = String(v).split(':'); this.hostname = name; this.port = port }
   get origin() { return /^(https?|ftp|wss?):$/.test(this.protocol) ? `${this.protocol}//${this.host}` : 'null' }
   get href() {
     const login = this.username ? this.username + (this.password ? ':' + this.password : '') + '@' : ''
     const server = this.host || this.protocol === 'file:' || login ? '//' + login + this.host : ''
-    return this.protocol + server + this.pathname + this.search + this.hash
+    return this.protocol + server + this.#pathname + this.#search + this.#hash
   }
-  set href(v) { Object.assign(this, new URL(v)) }
-  get searchParams() { return this.#params || (this.#params = new URLSearchParams(this.search, this)) }
+  set href(v) {
+    const u = new URL(v)
+    this.protocol = u.protocol; this.hostname = u.hostname; this.port = u.port
+    this.username = u.username; this.password = u.password
+    this.#pathname = u.pathname; this.#search = u.search; this.#hash = u.hash
+    this.#params = null
+  }
+  get searchParams() { return this.#params || (this.#params = new URLSearchParams(this.#search, this)) }
   toString() { return this.href }
   toJSON() { return this.href }
   static canParse(address, base) { try { new URL(address, base); return true } catch (_) { return false } }
 }
 
 // Where the page is from. A script can read it. A script that sets it asks to go to another page: script.jl says where that leads.
+// `pushedHref` tracks same-origin URL changes made via history.pushState / replaceState.
+let pushedHref = null
 const location = {
-  get href() { return native.resolve('') || 'about:blank' },
+  get href() { return pushedHref || native.resolve('') || 'about:blank' },
   set href(v) { native.go(String(v)) },
   assign(v) { this.href = v },
   replace(v) { this.href = v },
@@ -2690,23 +3156,39 @@ class Request {
   clone() { return new Request(this) }
 }
 
-// The page's `load` gives a file's text. Nothing can be sent.
+// The page's `load` gives a file's text (and with Fetch.loader, supports request headers + response metadata).
 function fetch(input, init = {}) {
   return new Promise((resolve, reject) => {
     const address = typeof input === 'string' ? input : input && input.url !== undefined ? input.url : String(input)
     const method = String(init.method ?? (input && input.method) ?? 'GET').toUpperCase()
-    if (method !== 'GET' && method !== 'HEAD') return reject(new TypeError('Load failed'))
-    ask(address, text => text == null ? reject(new TypeError('Load failed')) : resolve(new Response(method === 'HEAD' ? '' : text, {url: native.resolve(address)})))
+    const rawHeaders = init.headers ?? (input && input.headers) ?? null
+    const hdrs = []
+    if (rawHeaders) {
+      for (const [k, v] of new Headers(rawHeaders).entries()) hdrs.push(`${k}: ${v}`)
+    }
+    const rawBody = init.body ?? (input && input._body) ?? null
+    const body = rawBody == null ? null : typeof rawBody === 'string' ? rawBody : (rawBody instanceof URLSearchParams ? rawBody.toString() : String(rawBody))
+    const resolved = native.resolve(address)
+    askFetch(address, hdrs, res => {
+      if (res == null) return reject(new TypeError('Load failed'))
+      const text = typeof res === 'string' ? res : (res.text ?? '')
+      const url = (res && res.url) || resolved
+      const status = (res && res.status) || 200
+      const headers = res && res.type ? {'content-type': res.type} : {}
+      const resp = new Response(method === 'HEAD' ? '' : text, {status, url, headers})
+      resp.redirected = !!(url && url !== resolved)
+      resolve(resp)
+    }, method, body)
   })
 }
 
 class XMLHttpRequest extends EventTarget {
-  #method = 'GET'; #address = ''; #async = true
+  #method = 'GET'; #address = ''; #async = true; #headers = []; #resType = ''
   constructor() { super(); this.readyState = 0; this.status = 0; this.statusText = ''; this.responseText = ''; this.responseType = ''; this.responseURL = ''; this.timeout = 0; this.withCredentials = false; this.upload = new EventTarget() }
-  open(method, address, async = true) { this.#method = String(method).toUpperCase(); this.#address = String(address); this.#async = async !== false; this.#state(1) }
-  setRequestHeader() {}
-  getResponseHeader() { return null }
-  getAllResponseHeaders() { return '' }
+  open(method, address, async = true) { this.#method = String(method).toUpperCase(); this.#address = String(address); this.#async = async !== false; this.#headers = []; this.#state(1) }
+  setRequestHeader(name, value) { this.#headers.push(`${name}: ${value}`) }
+  getResponseHeader(name) { return String(name).toLowerCase() === 'content-type' && this.#resType ? this.#resType : null }
+  getAllResponseHeaders() { return this.#resType ? `content-type: ${this.#resType}\r\n` : '' }
   overrideMimeType() {}
   abort() { this.#state(0) }
   get response() {
@@ -2714,25 +3196,26 @@ class XMLHttpRequest extends EventTarget {
     return this.responseText
   }
   #state(n) { this.readyState = n; dispatch(this, new Event('readystatechange')) }
-  send() {
-    const gets = this.#method === 'GET' || this.#method === 'HEAD'
-    const done = text => {
-      if (text == null) {
+  send(data = null) {
+    const body = data == null ? null : typeof data === 'string' ? data : (data instanceof URLSearchParams ? data.toString() : String(data))
+    const done = res => {
+      if (res == null) {
         this.#state(4)
         dispatch(this, new Event('error'))
       } else {
-        this.status = 200
+        this.status = res.status || 200
         this.statusText = 'OK'
-        this.responseURL = native.resolve(this.#address)
-        this.responseText = text
+        this.responseURL = res.url || native.resolve(this.#address)
+        this.#resType = res.type || ''
+        this.responseText = res.text ?? ''
         this.#state(4)
         dispatch(this, new Event('load'))
       }
       dispatch(this, new Event('loadend'))
     }
     // A script that doesn't wait can't have a file that's still on its way
-    if (!this.#async) { const got = gets ? native.load(this.#address) : null; return done(got === false ? null : got) }
-    setTimeout(() => gets ? ask(this.#address, done) : done(null), 0)
+    if (!this.#async) { const got = native.fetch(this.#address, this.#headers, this.#method, body); return done(got === false ? null : got) }
+    setTimeout(() => askFetch(this.#address, this.#headers, done, this.#method, body), 0)
   }
 }
 Object.assign(XMLHttpRequest, {UNSENT: 0, OPENED: 1, HEADERS_RECEIVED: 2, LOADING: 3, DONE: 4})
@@ -2846,6 +3329,7 @@ function rules_of(text) {
 class CSSStyleSheet {
   constructor(options = {}) {
     this[RULES] = []
+    this._lastText = null
     this.disabled = !!options.disabled
     this.href = null
     this.ownerNode = null
@@ -2856,32 +3340,52 @@ class CSSStyleSheet {
     const media = [].concat(options.media ?? []).join(', ')
     this.media = {mediaText: media, length: media ? 1 : 0, item: i => i === 0 && media ? media : null, toString: () => media}
   }
+  _syncFromNode() {
+    if (!this.ownerNode || this.ownerNode.tagName !== 'STYLE') return
+    const cur = this.ownerNode.textContent
+    if (cur !== this._lastText) {
+      this._lastText = cur
+      this[RULES] = cur ? rules_of(cur) : []
+    }
+  }
+  _syncToNode() {
+    if (this.ownerNode && this.ownerNode.tagName === 'STYLE') {
+      const text = this[RULES].join('\n')
+      this._lastText = text
+      this.ownerNode.textContent = text
+    }
+    adopted(this)
+  }
   get cssRules() {
+    this._syncFromNode()
     return this[RULES].map(text => ({cssText: text, selectorText: text.startsWith('@') ? undefined : text.slice(0, text.indexOf('{')).trim(), parentStyleSheet: this}))
   }
   get rules() { return this.cssRules }
   insertRule(rule, index = 0) {
+    this._syncFromNode()
     rule = String(rule).trim()
     const one = rules_of(rule)
     if (one.length !== 1) throw wrong('SyntaxError', `Failed to parse the rule '${rule}'.`)
     if (index < 0 || index > this[RULES].length) throw wrong('IndexSizeError', 'The index is out of range.')
     this[RULES].splice(index, 0, one[0])
-    adopted(this)
+    this._syncToNode()
     return index
   }
   deleteRule(index) {
+    this._syncFromNode()
     if (index < 0 || index >= this[RULES].length) throw wrong('IndexSizeError', 'The index is out of range.')
     this[RULES].splice(index, 1)
-    adopted(this)
+    this._syncToNode()
   }
   addRule(selector = 'undefined', style = 'undefined', index = this[RULES].length) { this.insertRule(`${selector}{${style}}`, index); return -1 }
   removeRule(index = 0) { this.deleteRule(index) }
-  replaceSync(text) { this[RULES] = rules_of(String(text)).filter(r => !/^@import\b/i.test(r)); adopted(this) }
+  replaceSync(text) { this[RULES] = rules_of(String(text)).filter(r => !/^@import\b/i.test(r)); this._syncToNode() }
   replace(text) { try { this.replaceSync(text); return Promise.resolve(this) } catch (e) { return Promise.reject(e) } }
 }
 
 let adoptions = []       // the document's adopted sheets
 let adoptedStyle = null  // the <style> that draws them
+const shadowAdoptedSyncers = new Set()
 
 // A list that draws the sheets again when a script changes what's in it: `document.adoptedStyleSheets.push(sheet)`
 function taking(list) {
@@ -2890,6 +3394,7 @@ function taking(list) {
 
 // Draw the adopted sheets as they are now, or only when `changed` is one of them
 function adopted(changed) {
+  if (changed) for (const fn of shadowAdoptedSyncers) fn(changed)
   if (changed && !adoptions.includes(changed)) return
   const text = adoptions.filter(s => s instanceof CSSStyleSheet && !s.disabled).map(s => {
     const all = s[RULES].join('\n')
@@ -3078,10 +3583,166 @@ const visualViewport = Object.defineProperties(new EventTarget(), Object.getOwnP
   onresize: null, onscroll: null,
 }))
 
-const performance = {timeOrigin: Date.now() - native.now(), now: () => native.now(), mark() {}, measure() {}, clearMarks() {}, clearMeasures() {},
-  getEntries: () => [], getEntriesByType: () => [], getEntriesByName: () => []}
+const _navStart = Math.round(Date.now() - native.now())
+const performance = {timeOrigin: _navStart, now: () => native.now(), mark() {}, measure() {}, clearMarks() {}, clearMeasures() {},
+  getEntries: () => [], getEntriesByType: () => [], getEntriesByName: () => [],
+  timing: {navigationStart: _navStart, fetchStart: _navStart, domainLookupStart: _navStart, domainLookupEnd: _navStart,
+    connectStart: _navStart, connectEnd: _navStart, requestStart: _navStart, responseStart: _navStart, responseEnd: _navStart,
+    domLoading: _navStart, domInteractive: _navStart, domContentLoadedEventStart: _navStart, domContentLoadedEventEnd: _navStart,
+    domComplete: _navStart, loadEventStart: _navStart, loadEventEnd: _navStart}}
 
-const history = {length: 1, state: null, scrollRestoration: 'auto', pushState(state) { this.state = state }, replaceState(state) { this.state = state }, back() {}, forward() {}, go() {}}
+class PerformanceObserver {
+  constructor(cb) { this._cb = cb }
+  observe() {}
+  disconnect() {}
+  takeRecords() { return [] }
+}
+PerformanceObserver.supportedEntryTypes = []
+
+class Blob {
+  constructor(parts = [], options = {}) {
+    this.type = String(options?.type ?? '').toLowerCase()
+    const chunks = []
+    for (const p of parts) {
+      if (p instanceof Blob) chunks.push(p._bytes)
+      else if (p instanceof ArrayBuffer) chunks.push(new Uint8Array(p))
+      else if (ArrayBuffer.isView(p)) chunks.push(new Uint8Array(p.buffer, p.byteOffset, p.byteLength))
+      else chunks.push(new TextEncoder().encode(String(p)))
+    }
+    let total = 0
+    for (const c of chunks) total += c.byteLength
+    this._bytes = new Uint8Array(total)
+    let off = 0
+    for (const c of chunks) { this._bytes.set(c, off); off += c.byteLength }
+  }
+  get size() { return this._bytes.byteLength }
+  arrayBuffer() { return Promise.resolve(this._bytes.slice().buffer) }
+  text() { return Promise.resolve(new TextDecoder().decode(this._bytes)) }
+  slice(start = 0, end = this.size, type = '') {
+    return new Blob([this._bytes.slice(start, end)], {type})
+  }
+}
+
+class File extends Blob {
+  constructor(parts, name, options = {}) {
+    super(parts, options)
+    this.name = String(name ?? '')
+    this.lastModified = options?.lastModified ?? Date.now()
+  }
+}
+
+class FileList extends Array {
+  item(i) { return this[i] ?? null }
+}
+
+class FormData {
+  constructor(form) {
+    this._entries = []
+    if (form instanceof Element) {
+      for (const el of form.querySelectorAll('input, textarea, select')) {
+        const name = el.getAttribute('name')
+        if (!name || el.hasAttribute('disabled')) continue
+        const t = (el.getAttribute('type') || '').toLowerCase()
+        if ((t === 'checkbox' || t === 'radio') && !el.checked) continue
+        this.append(name, el.value ?? '')
+      }
+    }
+  }
+  append(name, value, filename) {
+    const v = value instanceof Blob ? (filename !== undefined ? new File([value], filename, {type: value.type}) : value) : String(value)
+    this._entries.push([String(name), v])
+  }
+  set(name, value, filename) {
+    const k = String(name)
+    const v = value instanceof Blob ? (filename !== undefined ? new File([value], filename, {type: value.type}) : value) : String(value)
+    let kept = false
+    const next = []
+    for (const e of this._entries) {
+      if (e[0] === k) { if (!kept) { next.push([k, v]); kept = true } }
+      else next.push(e)
+    }
+    if (!kept) next.push([k, v])
+    this._entries = next
+  }
+  delete(name) { const k = String(name); this._entries = this._entries.filter(e => e[0] !== k) }
+  get(name) { const k = String(name); const e = this._entries.find(x => x[0] === k); return e ? e[1] : null }
+  getAll(name) { const k = String(name); return this._entries.filter(x => x[0] === k).map(x => x[1]) }
+  has(name) { const k = String(name); return this._entries.some(x => x[0] === k) }
+  entries() { return this._entries[Symbol.iterator]() }
+  keys() { return this._entries.map(x => x[0])[Symbol.iterator]() }
+  values() { return this._entries.map(x => x[1])[Symbol.iterator]() }
+  forEach(cb, thisArg) { for (const [k, v] of this._entries) cb.call(thisArg, v, k, this) }
+  [Symbol.iterator]() { return this.entries() }
+}
+
+class DOMParser {
+  parseFromString(str, type = 'text/html') {
+    const doc = Object.create(Document.prototype)
+    doc[PARENT] = null; doc[FIRST] = null; doc[LAST] = null; doc[PREV] = null; doc[NEXT] = null; doc[CONNECTED] = false
+    const html = document.createElement('html')
+    const head = document.createElement('head')
+    const body = document.createElement('body')
+    html.appendChild(head); html.appendChild(body)
+    link(doc, html, null)
+    const s = String(str ?? '')
+    if (s) body.innerHTML = s
+    return doc
+  }
+}
+
+function structuredClone(value, _seen = new WeakMap()) {
+  if (value === null || typeof value !== 'object') return value
+  if (_seen.has(value)) return _seen.get(value)
+  if (value instanceof Date) return new Date(value.getTime())
+  if (value instanceof RegExp) return new RegExp(value.source, value.flags)
+  if (value instanceof ArrayBuffer) return value.slice(0)
+  if (ArrayBuffer.isView(value)) {
+    const buf = value.buffer.slice(value.byteOffset, value.byteOffset + value.byteLength)
+    return value instanceof DataView ? new DataView(buf) : new value.constructor(buf)
+  }
+  if (value instanceof Map) {
+    const out = new Map()
+    _seen.set(value, out)
+    for (const [k, v] of value) out.set(structuredClone(k, _seen), structuredClone(v, _seen))
+    return out
+  }
+  if (value instanceof Set) {
+    const out = new Set()
+    _seen.set(value, out)
+    for (const v of value) out.add(structuredClone(v, _seen))
+    return out
+  }
+  if (value instanceof Error) {
+    const out = new value.constructor(value.message)
+    if (value.stack) out.stack = value.stack
+    return out
+  }
+  if (Array.isArray(value)) {
+    const out = new Array(value.length)
+    _seen.set(value, out)
+    for (let i = 0; i < value.length; i++) if (i in value) out[i] = structuredClone(value[i], _seen)
+    return out
+  }
+  const out = {}
+  _seen.set(value, out)
+  for (const k of Object.keys(value)) out[k] = structuredClone(value[k], _seen)
+  return out
+}
+
+function setHistoryUrl(url) {
+  if (url === undefined || url === null || url === '') return
+  try {
+    const cur = new URL(location.href)
+    const next = new URL(String(url), cur.href)
+    if (next.origin === cur.origin || cur.origin === 'null') pushedHref = next.href
+  } catch (_) {}
+}
+const history = {
+  length: 1, state: null, scrollRestoration: 'auto',
+  pushState(state, _unused, url) { this.state = state; this.length++; setHistoryUrl(url) },
+  replaceState(state, _unused, url) { this.state = state; setHistoryUrl(url) },
+  back() {}, forward() {}, go() {},
+}
 
 // --- elements that the page defines -------------------------------------------------------
 //
@@ -3176,11 +3837,11 @@ function click(target, x, y) {
   let field = target instanceof Element ? target.closest('input, label, button') : null
   if (field instanceof HTMLLabelElement) field = field.control
   if (field instanceof HTMLInputElement && !field.disabled && (field.type === 'checkbox' || field.type === 'radio')) {
-    if (field.type === 'checkbox') field.checked = !field.checked
+    if (field.type === 'checkbox') nativeCheckedSet.call(field, !nativeCheckedGet.call(field))
     else {
       const name = field.name
-      if (name) for (const other of document.querySelectorAll(`input[type="radio"][name="${CSS.escape(name)}"]`)) if (other !== field && other.form === field.form) other.checked = false
-      field.checked = true
+      if (name) for (const other of document.querySelectorAll(`input[type="radio"][name="${CSS.escape(name)}"]`)) if (other !== field && other.form === field.form) nativeCheckedSet.call(other, false)
+      nativeCheckedSet.call(field, true)
     }
     dispatch(field, new Event('input', {bubbles: true}))
     dispatch(field, new Event('change', {bubbles: true}))
@@ -3204,6 +3865,10 @@ function scrollBy(x, y) { native.scrollTo(native.scroll() + down(x, y)) }
 
 // --- the window ---------------------------------------------------------------------------
 
+class Window extends EventTarget {
+  static [Symbol.hasInstance](x) { return x === global || (this.prototype != null && Object.prototype.isPrototypeOf.call(this.prototype, x)) }
+}
+
 document = Object.create(Document.prototype)
 document[PARENT] = null
 document[FIRST] = null
@@ -3218,13 +3883,35 @@ const sized = i => ({configurable: true, enumerable: true, get: () => native.win
 const still = {configurable: true, enumerable: true, get: () => 0, set() {}}
 const scrolled = {configurable: true, enumerable: true, get: () => native.scroll(), set() {}}
 Object.defineProperties(global, {
+  constructor: {configurable: true, writable: true, enumerable: false, value: Window},
+  [Symbol.toStringTag]: {configurable: true, value: 'Window'},
   innerWidth: sized(0), innerHeight: sized(1), outerWidth: sized(0), outerHeight: sized(1),
   scrollX: still, scrollY: scrolled, pageXOffset: still, pageYOffset: scrolled, screenX: still, screenY: still, screenLeft: still, screenTop: still,
   location: {configurable: true, enumerable: true, get: () => location, set(v) { location.href = v }},
 })
 
+class XMLSerializer {
+  serializeToString(node) {
+    if (!node) return ''
+    if (node.nodeType === 1) return node.outerHTML
+    if (node.nodeType === 9) return node.documentElement ? node.documentElement.outerHTML : ''
+    if (node.nodeType === 11) { let s = ''; for (const c of node.childNodes) s += this.serializeToString(c); return s }
+    return String(node.textContent ?? '')
+  }
+}
+
+const parentProxy = native.hasParent() ? {
+  postMessage(data, targetOrigin = '*') {
+    flush()
+    let json
+    try { json = JSON.stringify(data === undefined ? null : data) } catch (_) { json = 'null' }
+    native.postParent(json, String(targetOrigin ?? '*'))
+  },
+  focus() {}, blur() {},
+} : global
+
 Object.assign(global, {
-  window: global, self: global, top: global, parent: global, frames: global, document, navigator, visualViewport, history, console, performance, crypto, customElements, CSS,
+  Window, window: global, self: global, top: parentProxy, parent: parentProxy, frames: global, document, navigator, visualViewport, history, console, performance, crypto, customElements, CSS,
   localStorage: new Storage(), sessionStorage: new Storage(), devicePixelRatio: 2, length: 0, closed: false, name: '', origin: location.origin, isSecureContext: true,
   screen: {get width() { return native.window()[0] }, get height() { return native.window()[1] }, get availWidth() { return native.window()[0] },
     get availHeight() { return native.window()[1] }, colorDepth: 24, pixelDepth: 24, orientation: {type: 'landscape-primary', angle: 0}},
@@ -3233,10 +3920,13 @@ Object.assign(global, {
   dispatchEvent: event => dispatch(global, event),
   setTimeout, setInterval, clearTimeout, clearInterval: clearTimeout, requestAnimationFrame, cancelAnimationFrame: clearTimeout,
   requestIdleCallback: f => setTimeout(() => f({didTimeout: false, timeRemaining: () => 50}), 1), cancelIdleCallback: clearTimeout,
-  queueMicrotask: microtask, fetch, atob, btoa, matchMedia,
+  queueMicrotask: microtask, fetch, atob, btoa, matchMedia, structuredClone,
   getComputedStyle: element => computed(element),
   getSelection: () => selection,
-  scrollTo, scroll: scrollTo, scrollBy, focus() {}, blur() {}, print() {}, stop() {}, close() {}, postMessage() {},
+  scrollTo, scroll: scrollTo, scrollBy, focus() {}, blur() {}, print() {}, stop() {}, close() {}, postMessage(data, targetOrigin = '*') {
+    const parsed = data === undefined ? null : structuredClone(data)
+    setTimeout(() => dispatch(global, new MessageEvent('message', {data: parsed, origin: location.origin, source: global})), 0)
+  },
   open() { return null },
   alert(text) { native.log('info', 'alert: ' + String(text ?? '')) },
   confirm(text) { native.log('info', 'confirm: ' + String(text ?? '')); return false },
@@ -3254,11 +3944,13 @@ Object.assign(global, {
     if (value !== undefined) o.value = value
     return o
   },
-  Event, CustomEvent, UIEvent, MouseEvent, PointerEvent, WheelEvent, KeyboardEvent, FocusEvent, InputEvent, ErrorEvent, MessageEvent, EventTarget, DOMException,
+  Event, CustomEvent, UIEvent, MouseEvent, PointerEvent, WheelEvent, KeyboardEvent, FocusEvent, InputEvent, ErrorEvent, MessageEvent,
+  PopStateEvent, HashChangeEvent, PageTransitionEvent, StorageEvent, PromiseRejectionEvent, TransitionEvent, AnimationEvent, ClipboardEvent, DragEvent, SubmitEvent,
+  EventTarget, DOMException,
   Node, CharacterData, Text, Comment, DocumentFragment, ShadowRoot, Element, HTMLElement, SVGElement, Document, HTMLDocument: Document, NodeList, HTMLCollection,
-  DOMTokenList, DOMRect, DOMRectReadOnly, NodeFilter, TreeWalker, Range, MutationObserver, IntersectionObserver, ResizeObserver, URL, URLSearchParams, Headers, Request, Response,
-  ReadableStream, WritableStream, TransformStream, MessageChannel, MessagePort, BroadcastChannel, Animation,
-  XMLHttpRequest, AbortController, AbortSignal, Storage, TextEncoder, TextDecoder, CSSStyleSheet,
+  DOMTokenList, DOMRect, DOMRectReadOnly, NodeFilter, TreeWalker, Range, MutationObserver, IntersectionObserver, ResizeObserver, PerformanceObserver, URL, URLSearchParams, Headers, Request, Response,
+  ReadableStream, WritableStream, TransformStream, MessageChannel, MessagePort, BroadcastChannel, Animation, KeyframeEffect, CSSAnimation, CSSTransition, DocumentTimeline,
+  XMLHttpRequest, AbortController, AbortSignal, Storage, TextEncoder, TextDecoder, CSSStyleSheet, Blob, File, FileList, FormData, DOMParser, XMLSerializer,
 })
 handlers(global)
 
@@ -3266,6 +3958,15 @@ handlers(global)
 
 return {
   flush,
+  deliverMessage(dataJson, origin, sourceId) {
+    try {
+      let data = null
+      try { data = JSON.parse(String(dataJson ?? 'null')) } catch (_) { data = dataJson }
+      const srcEl = sourceId ? wrap(sourceId) : null
+      const source = srcEl ? srcEl.contentWindow : parentProxy
+      dispatch(global, new MessageEvent('message', {data, origin: String(origin ?? ''), source}))
+    } finally { flush() }
+  },
   tick(now) { try { return tick(now) } finally { flush() } },
   waiting: () => waiting(native.now()),
   // A click at a point of the page, on the element with the number `id`, or on the element that has the mouse to itself
@@ -3348,8 +4049,12 @@ return {
   input(id, value) {
     try {
       const field = wrap(id)
-      field.value = value
-      dispatch(field, new InputEvent('input', {bubbles: true}))
+      // Update via the native prototype setter so framework value trackers (e.g. React's inputValueTracking)
+      // still observe the change when the `input` event fires.
+      if (field instanceof HTMLInputElement) nativeInputValueSet.call(field, value)
+      else if (field instanceof HTMLTextAreaElement) nativeTextAreaValueSet.call(field, value)
+      else field.value = value
+      dispatch(field, new InputEvent('input', {bubbles: true, inputType: 'insertText'}))
     } finally { flush() }
   },
   // The form with the number `id` is sent, by the button with the number `by`, or by the Return key with 0
