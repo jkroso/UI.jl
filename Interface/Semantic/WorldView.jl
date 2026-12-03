@@ -129,9 +129,9 @@ end
   locked::Any = nothing           # while the mouse turns your head: where the hidden pointer is kept, and its window
   solid::Any = nothing            # the world that's sorted last, and what you can't go through in it
   sorting::Any = nothing          # the world that's being sorted, and the task that sorts it
-  made::Dict{Int,Task} = Dict{Int,Task}()   # for each tile with its detail, the task that makes it and what stops you in it
+  made::Dict{Int,Task} = Dict{Int,Task}()    # for each tile with its detail, the task that makes it
+  walls::Dict{Int,Task} = Dict{Int,Task}()   # and the task that sorts what stops you in that detail
   made_for::Any = nothing         # the world whose tiles those are
-  heights::Vector{NTuple{2,Float32}} = NTuple{2,Float32}[]   # how low and high each tile's parts go
   playing::Bool = true            # the parts of the world that move, move
   went::Dict{Char,Int} = Dict{Char,Int}()   # how many times each key of a place has taken you there
   clock::Float64 = 0.0            # how many seconds the world has played
@@ -237,8 +237,8 @@ solid(v::WorldView) = begin
     v.solid = (world, fetch(task))
   end
   v.solid === nothing && return nothing
-  isempty(v.made) && return v.solid[2]
-  Solids([v.solid[2]; [fetch(t)[2] for t in values(v.made) if ready(t)]])
+  isempty(v.walls) && return v.solid[2]
+  Solids([v.solid[2]; [fetch(t) for t in values(v.walls) if ready(t)]])
 end
 
 # --- tiles ---------------------------------------------------------------------
@@ -265,51 +265,55 @@ end
 apart(t::Tile, p) = hypot(max(t.box[1] - p[1], 0f0, p[1] - t.box[3]), max(t.box[2] - p[2], 0f0, p[2] - t.box[4]))
 
 """
-Make the detail of each tile that wants it, two at a time and nearest first,
+Make the detail of each tile that wants it, six at a time and nearest first,
 and let go of the detail of tiles that you've gone far from. A tile wants its
 detail while you look at a point within its reach, or you're within 0.6 of its
 reach, less as you go up. It lets it go only once you're half as far again.
+The detail shows as soon as it's made. What stops you in it is sorted once all
+the detail that's wanted shows, or at once for the tile that you're over.
 """
 tiles!(v::WorldView, world::World) = begin
   isempty(world.tiles) && return
   if v.made_for !== world
     empty!(v.made)
+    empty!(v.walls)
     v.made_for = world
-    v.heights = map(world.tiles) do t
-      zs = Float32[p[3] for part in t.far if isempty(part.at) for p in part.shape.points]
-      for part in t.far, a in part.at, p in part.shape.points; push!(zs, moved(a, p)[3]) end
-      isempty(zs) ? (0f0, 0f0) : extrema(zs)
-    end
   end
   ground = v.box[1][3]
   up = max(0f0, v.eye[3] - ground - 40f0)
   wants = Tuple{Float32,Int}[]
+  focus = Dict{Float32,Any}()   # the point looked at for each reach, as most tiles share one
   for (k, t) in enumerate(world.tiles)
-    focus = looked_at(v, t.reach)
-    df = focus === nothing ? Inf32 : apart(t, focus)
+    f = get!(() -> looked_at(v, t.reach), focus, t.reach)
+    df = f === nothing ? Inf32 : apart(t, f)
     dc = hypot(apart(t, v.eye), up)
     if haskey(v.made, k)
-      df > 1.5f0 * t.reach && dc > 1.1f0 * t.reach && delete!(v.made, k)
+      df > 1.5f0 * t.reach && dc > 1.1f0 * t.reach && (delete!(v.made, k); delete!(v.walls, k))
     elseif df < t.reach || dc < 0.58f0 * t.reach
       push!(wants, (min(df, dc), k))
     end
   end
   busy = count(t -> !istaskdone(t), values(v.made))
   for (_, k) in sort!(wants)
-    busy >= 2 && break
+    busy >= 6 && break
     t = world.tiles[k]
-    v.made[k] = errormonitor(Threads.@spawn begin
-      d = t.near()::Detail
-      (d, Solid(d.parts, d.fences))
-    end)
+    v.made[k] = errormonitor(Threads.@spawn t.near()::Detail)
     busy += 1
   end
-  # Look again soon while detail is being made
-  busy > 0 && redraw_in!(v, 0.1)
+  for (k, made) in v.made
+    haskey(v.walls, k) && continue
+    (busy == 0 || over(v.eye, world.tiles[k])) || continue
+    v.walls[k] = errormonitor(Threads.@spawn (d = fetch(made); Solid(d.parts, d.fences)))
+  end
+  # Look again soon while detail is being made, or what stops you in it sorted
+  (busy > 0 || any(!istaskdone, values(v.walls))) && redraw_in!(v, 0.05)
 end
 
+"Is the point `p` over the tile `t`?"
+over(p, t::Tile) = t.box[1] <= p[1] <= t.box[3] && t.box[2] <= p[2] <= t.box[4]
+
 "The detail of the tiles that have it ready"
-details(v::WorldView) = (fetch(t)[1] for t in values(v.made) if ready(t))
+details(v::WorldView) = (fetch(t) for t in values(v.made) if ready(t))
 
 """
 The parts to draw: the world's own, and each tile's in view, in detail where
@@ -321,9 +325,9 @@ shown(v::WorldView, world::World, seen) = begin
   out = copy(world.parts)
   for (k, t) in enumerate(world.tiles)
     task = get(v.made, k, nothing)
-    z0, z1 = v.heights[k]
+    z0, z1 = t.heights
     in_view(seen, t.box, z0 - 1f0, z1 + 25f0) || continue
-    append!(out, task !== nothing && ready(task) ? fetch(task)[1].parts : t.far)
+    append!(out, task !== nothing && ready(task) ? fetch(task).parts : t.far)
   end
   out
 end
@@ -445,14 +449,13 @@ walk!(v::WorldView, ahead, across, fast, dt) = begin
   v
 end
 
-"True while the tile that you're over is having its detail made, so you don't fall through what it's yet to have"
+"True while the tile that you're over is having its detail made or sorted, so you don't fall through what it's yet to have"
 waiting(v::WorldView) = begin
   world = v.world
   world isa World || return false
-  x, y = v.eye[1], v.eye[2]
   any(enumerate(world.tiles)) do (k, t)
-    t.box[1] <= x <= t.box[3] && t.box[2] <= y <= t.box[4] || return false
-    task = get(v.made, k, nothing)
+    over(v.eye, t) || return false
+    task = get(v.walls, k, nothing)
     task === nothing || !ready(task)
   end
 end

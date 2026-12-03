@@ -5,8 +5,8 @@
 @use "../draw" frame rect MouseScroll
 @use "../testing"...
 @use GeometryBasics: Vec2
-@use "./World" World Shape Part Coat Place Vec place bounds triangles Camera Spot
-@use "./WorldView" WorldView show! gaze target carry! play! has_life
+@use "./World" World Shape Part Coat Place Vec place bounds triangles Camera Spot Tile Detail
+@use "./WorldView" WorldView show! gaze target carry! play! has_life waiting solid
 @use "./WorldView" => view
 @use "./Solid" Solid floor_under roof_over out_of clearance
 @use "./WorldGL" dot3
@@ -390,4 +390,29 @@ end
 let v = WorldView(joinpath(out, "missing.glb"))
   frame(Window(Box(width(300px), v), size=(340px, 440px)))
   @test v.world isa String
+end
+
+# A world in two tiles. A tile's detail shows as soon as it's made. What stops you in it is sorted once all the
+# detail that's wanted shows, but at once for the tile that you're over, so you can stand on it sooner
+let go = Base.Event(),
+    ground(x0, x1) = Part(Shape(square((x0, -100f0), (x1, 100f0), 0f0)), Coat(colour=(0.3, 0.45, 0.2), rough=0.9)),
+    shed = Part(Shape(block((-30, -5, 0), (-20, 5, 4))), Coat(colour=(0.8, 0.2, 0.2), rough=0.6)),
+    here = Tile((-100, -100, 0, 100), [ground(-100f0, 0f0)], () -> Detail(parts=[ground(-100f0, 0f0), shed]); reach=150),
+    there = Tile((0, -100, 100, 100), [ground(0f0, 100f0)], () -> (wait(go); Detail(parts=[ground(0f0, 100f0)])); reach=150),
+    tiled = World(Part[]; tiles=[here, there], camera=Camera(Vec((-50f0, 0f0, 1.7f0)), Vec((1f0, 0f0, 0f0)), 0.6f0)),
+    v = WorldView(tiled, fill=true), w = Window(Box(width(grow=GrowType.Grow), height(grow=GrowType.Grow), v), size=(320px, 200px))
+  @test here.heights == (0f0, 0f0)
+  @test Tile((0, 0, 1, 1), [shed], () -> Detail()).heights == (0f0, 4f0)
+  until(f) = for _ in 1:500; frame(w); f() && return true; sleep(0.01) end
+  @test until(() -> haskey(v.made, 1) && istaskdone(v.made[1]) && haskey(v.walls, 1) && istaskdone(v.walls[1]))
+  # the tile that you're over has its detail and what stops you in it, while the other is still being made
+  @test !istaskdone(v.made[2]) && !haskey(v.walls, 2)
+  @test !waiting(v)
+  @test floor_under(solid(v), (-25f0, 0f0, 10f0)) ≈ 4f0
+  notify(go)
+  @test until(() -> istaskdone(v.made[2]) && haskey(v.walls, 2) && istaskdone(v.walls[2]))
+  # a new world lets go of the detail of the last one
+  show!(v, World(Part[]; tiles=[Tile((-100, -100, 0, 100), [ground(-100f0, 0f0)], () -> Detail(parts=[ground(-100f0, 0f0)]); reach=150)]))
+  frame(w)
+  @test !haskey(v.made, 2) && !haskey(v.walls, 2)
 end

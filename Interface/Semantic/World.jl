@@ -198,15 +198,31 @@ thread of its own, which gives the tile's `Detail`, and draws that in place of
 The detail shows while the point that you look at is within `reach` of the
 tile, or you are within 0.6 of `reach` (less as you go up). The far parts are
 there from the start, so a tile is never empty while its detail is made.
+`heights` is how low and high its far parts go, worked out when it's made, so
+a new world costs the window no time.
 """
 struct Tile
   box::NTuple{4,Float32}
   far::Vector{Part}
   near::Any
   reach::Float32
+  heights::NTuple{2,Float32}
 end
 
-Tile(box, far::Vector{Part}, near; reach=450) = Tile(Float32.(box), far, near, Float32(reach))
+Tile(box, far::Vector{Part}, near; reach=450) = Tile(Float32.(box), far, near, Float32(reach), heights(far))
+
+"How low and high the parts `ps` go, or (0, 0) for none"
+heights(ps::Vector{Part}) = begin
+  lo, hi = Inf32, -Inf32
+  for part in ps, p in part.shape.points
+    if isempty(part.at)
+      lo, hi = min(lo, Float32(p[3])), max(hi, Float32(p[3]))
+    else
+      for a in part.at; z = Float32(moved(a, p)[3]); lo, hi = min(lo, z), max(hi, z) end
+    end
+  end
+  lo > hi ? (0f0, 0f0) : (lo, hi)
+end
 
 """
 Everything in a world. `sun` is the way to the sun, and `sunlight` how much red,

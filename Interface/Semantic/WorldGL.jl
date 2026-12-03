@@ -1468,8 +1468,12 @@ end
 
 smoothstep(a, b, x) = (t = clamp((x - a) / (b - a), 0f0, 1f0); t * t * (3 - 2t))
 
-"Let go of the shapes, places and pictures that this frame's world didn't have"
-forget!(d::Drawer) = begin
+"""
+Let go of the shapes and places that this frame's world didn't have, and the
+pictures that no frame has used for a while. A picture is decoded again only
+when it comes back after that, as detail that you come near again does.
+"""
+forget!(d::Drawer; keep=600) = begin
   for (s, c) in collect(d.shapes)
     c.used == d.frame && continue
     for b in c.buffers; b == 0 || glDeleteBuffers(1, Ref(b)) end
@@ -1481,7 +1485,7 @@ forget!(d::Drawer) = begin
     delete!(d.places, a)
   end
   for (bytes, (id, used)) in collect(d.pictures)
-    used == d.frame && continue
+    d.frame - used < keep && continue
     id == 0 || glDeleteTextures(1, Ref(id))
     delete!(d.pictures, bytes)
   end
@@ -1512,7 +1516,7 @@ end
 "Let go of all that the drawer has on the graphics card"
 free!(d::Drawer) = begin
   d.frame += 1
-  forget!(d)
+  forget!(d, keep=0)
   d.sky_texture == 0 || glDeleteTextures(1, Ref(d.sky_texture))
   drop_frames!(d)
   glDeleteTextures(1, Ref(d.sun_depth)); glDeleteFramebuffers(1, Ref(d.sun_map)); glDeleteTextures(1, Ref(d.white))
