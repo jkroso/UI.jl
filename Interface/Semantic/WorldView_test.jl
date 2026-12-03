@@ -8,7 +8,7 @@
 @use "./World" World Shape Part Coat Place Vec place bounds triangles Camera Spot
 @use "./WorldView" WorldView show! gaze target carry! play! has_life
 @use "./WorldView" => view
-@use "./Solid" Solid floor_under roof_over out_of
+@use "./Solid" Solid floor_under roof_over out_of clearance
 @use "./WorldGL" dot3
 @use "./GLTF" => GLTF
 
@@ -97,6 +97,23 @@ let s = Solid(world)
   @test near(out_of(s, (50, 50, 0.1), 0.3), (50, 50, 0.3), atol=0.01)
   # A tree drawn at many places stops you at each of them
   @test floor_under(s, (40, 0, 20)) == 8 && floor_under(s, (0, -50, 20)) == 8
+  # How far a point is from the nearest surface, up to a limit
+  @test clearance(s, (10.5, 0, 15), 2) ≈ 0.5 && clearance(s, (50, 50, 1.62), 2) ≈ 1.62 && clearance(s, (50, 50, 1.62), 1) == 1
+end
+
+# Nothing by you is cut open: 0.4 m from a red wall, 20 m up and facing it, in a field 2 km across, you see the wall,
+# not the field beyond it, though nothing nearer than a fifth of your height over the ground would be drawn
+let wall = Vec[(10, y, z) for (y, z) in ((-20, 0), (20, 0), (20, 40), (-20, 0), (20, 40), (-20, 40))],
+    big = Shape(square((-1000f0, -1000f0), (1000f0, 1000f0), 0f0))
+  v = WorldView(World([Part(big, Coat(colour=(0.3, 0.45, 0.2), rough=0.9)), Part(Shape(wall), Coat(colour=(0.9, 0.03, 0.03)))]), fill=true)
+  w = Window(Box(width(grow=GrowType.Grow), height(grow=GrowType.Grow), v), size=(480px, 320px))
+  sorted!(w, v)
+  v.eye, v.yaw, v.pitch = (10.4f0, 0f0, 20f0), 270.0, 0.0
+  frame(w)
+  save_png(joinpath(out, "wall.png"), w)
+  p = pixels(joinpath(out, "wall.png"))
+  c = p[size(p, 1) ÷ 2, size(p, 2) ÷ 2]
+  @test Int(c >> 16 & 0xff) > Int(c >> 8 & 0xff) + 50
 end
 
 # A triangle too big for the squares, like a meadow's, is looked at everywhere. A fence stops you but isn't drawn.

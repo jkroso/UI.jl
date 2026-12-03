@@ -10,7 +10,7 @@
 @use "../draw" draw cursor rect redraw_in! MouseScroll Pinch onpinch
 @use "./STLViewer" show! load! density smooth
 @use "./World" World Shape Part Coat Camera Place Vec Tile Detail place bounds triangles moved
-@use "./Solid" Solid Solids floor_under roof_over out_of
+@use "./Solid" Solid Solids floor_under roof_over out_of clearance
 @use "../fonts" skia_font
 @use "./WorldGL" Drawer render! readback depth free! dot3 cross3 unit3 look perspective
 
@@ -513,8 +513,12 @@ camera(v::WorldView, w, h) = begin
   g = gaze(v)
   corners = ((x, y, z) for x in (lo[1], hi[1]), y in (lo[2], hi[2]), z in (lo[3], hi[3]))
   far = maximum(c -> sqrt(dot3(c .- v.eye, c .- v.eye)), corners) * 1.02f0 + 1f0
-  # Near things are cut off only when they're very near, and far ones don't flicker: the depth's numbers have room
-  near = clamp(0.2f0 * (v.eye[3] - lo[3]), max(0.05f0, far * 1f-5), max(0.05f0, far * 2f-3))
+  # Nothing nearer than `near` is drawn. The further out it is, the less far things flicker, as the depth's numbers
+  # have room for them: a fifth of your height over what's under you, and less than half as far as the nearest
+  # surface to you, so a step or a wall by you isn't cut open
+  near = clamp(0.2f0 * over_ground(v), 0.04f0, max(0.04f0, far * 2f-3))
+  s = solid(v)
+  s === nothing || (near = max(0.04f0, min(near, 0.45f0 * clearance(s, v.eye, 2 * near))))
   seen = perspective(deg2rad(v.fov), w / h, near, far) * look(v.eye, v.eye .+ g)
   # The sun's map covers the ground round the point you look at, as far across as you see there
   t = g[3] < -0.02f0 ? min((lo[3] - v.eye[3]) / g[3], far / 2) : min(far / 2, 300f0)

@@ -234,6 +234,16 @@ out_of(s::Solid, centre, radius; level=false) = begin
   c
 end
 
+"How far `p` is from the nearest of the triangles, or `r` when none is nearer than that"
+clearance(s::Solid, p, r) = begin
+  p, best = Vec(Float32.(p)), Ref(Float32(r))
+  near(s, p[1] - r, p[2] - r, p[1] + r, p[2] + r, p[3] - r) do a, b, c
+    o = p .- nearest(p, a, b, c)
+    best[] = min(best[], sqrt(dot(o, o)))
+  end
+  best[]
+end
+
 "Several solids that stop you as one does, like a world's and its tiles' in detail"
 struct Solids
   list::Vector{Solid}
@@ -241,6 +251,7 @@ end
 
 floor_under(s::Solids, p) = maximum(x -> floor_under(x, p), s.list, init=-Inf32)
 roof_over(s::Solids, p) = minimum(x -> roof_over(x, p), s.list, init=Inf32)
+clearance(s::Solids, p, r) = minimum(x -> clearance(x, p, r), s.list, init=Float32(r))
 out_of(s::Solids, centre, radius; level=false) = begin
   c = Vec(Float32.(centre))
   for _ in 1:2, x in s.list
