@@ -5,7 +5,7 @@
 @use "../draw" frame rect MouseScroll
 @use "../testing"...
 @use GeometryBasics: Vec2
-@use "./World" World Shape Part Coat Place Vec place bounds triangles
+@use "./World" World Shape Part Coat Place Vec place bounds triangles Camera Spot
 @use "./WorldView" WorldView show! gaze target carry! play! has_life
 @use "./WorldView" => view
 @use "./Solid" Solid floor_under roof_over out_of
@@ -235,6 +235,32 @@ let steps = [Part(Shape(block((x, -5, 0), (x + 1, 5, h)))) for (x, h) in ((-25, 
   v.yaw = 90.0
   pass!(w, v, 4, Keys.w)
   @test v.eye[1] ≈ -15 - view.BALL atol=0.02
+end
+
+# Keys take you to a world's places. 1 flies you to a place over the tower, and 1 again to the next one of its kind.
+# G walks you on the tower's roof, with a narrow lens. A key with ⌘ held, or that's no place's key, does nothing.
+let asked = Int[], digit(c) = getproperty(Keys, Symbol(c))
+  over(n, _) = (push!(asked, n); (Camera(Vec((0, -60 - 10n, 40)), Vec((0, 0.6, -0.8)), 0f0), false))
+  roof(n, _) = (Camera(Vec((0, 0, 35)), Vec((1, 0, 0)), 0.3f0), true)
+  v = WorldView(World(world.parts, spots=[Spot('1', "Over the tower", over), Spot('g', "On the roof", roof)]), fill=true)
+  w = Window(Box(width(grow=GrowType.Grow), height(grow=GrowType.Grow), v), size=(480px, 320px))
+  sorted!(w, v)
+  click!(w, (240, 160))
+  fov = v.fov
+  press!(w, digit('1'))
+  @test v.eye == Vec((0, -60, 40)) && !v.walking && all(gaze(v) .≈ Vec((0, 0.6, -0.8)))
+  @test v.note == "Over the tower. Press 1 again for the next."
+  press!(w, digit('1'))
+  @test v.eye == Vec((0, -70, 40)) && asked == [0, 1] && v.note == "Over the tower"
+  press!(w, Keys.g)
+  @test v.walking && v.fov ≈ rad2deg(0.3)
+  pass!(w, v, 1.5)
+  @test v.standing && v.feet ≈ 30 && v.eye[1:2] == (0, 0)
+  press!(w, digit('1'))
+  @test v.fov == fov && !v.walking
+  press!(w, digit('2'))
+  press!(w, digit('1'), Keys.cmd)
+  @test asked == [0, 1, 2] && v.eye == Vec((0, -80, 40))
 end
 
 # A world with life: a red box that goes east 10 m each second. It moves while the world plays, and stops while it's paused.

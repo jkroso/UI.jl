@@ -167,6 +167,21 @@ struct Camera
   fov::Float32
 end
 
+"""
+A place in a world that a key takes you to, as 2 takes you to a street. `key`
+is the key: a digit or a letter. `name` is what the line that shows there
+calls it. `go(n, clock)` says where to go the time that the key is pressed
+after `n` other times (so 0 the first time), when the world's clock says
+`clock` seconds. It gives a Camera and whether you walk there. A camera of no
+`fov` keeps the view's own. A key pressed again takes you to the next place of
+the same kind: the next street, the next crane.
+"""
+struct Spot
+  key::Char
+  name::String
+  go::Any
+end
+
 "What a tile has close to: its parts, the fences that you can't go through, and its life, as a World has them"
 Base.@kwdef struct Detail
   parts::Vector{Part} = Part[]
@@ -213,6 +228,8 @@ of its parts are sent each frame. You can't walk or fly through its parts.
 `tiles` are for a world too big to have all of its detail at once, like a
 town of 6,000 buildings: squares of it, each drawn plainly from afar, and in
 full once you come near it (see `Tile`).
+
+`spots` are places that keys take you to (see `Spot`).
 """
 struct World
   parts::Vector{Part}
@@ -223,12 +240,13 @@ struct World
   fences::Vector{Shape}
   life::Any
   tiles::Vector{Tile}
+  spots::Vector{Spot}
 end
 
 const NOON = (0.3f0, -0.45f0, 0.84f0)
 
-World(parts::Vector{Part}; sun=NOON, sunlight=(3f0, 2.9f0, 2.7f0), sky=UInt8[], camera=nothing, fences=Shape[], life=nothing, tiles=Tile[]) =
-  World(parts, Vec(sun ./ sqrt(sum(abs2, sun))), Vec(sunlight), sky, camera, fences, life, collect(Tile, tiles))
+World(parts::Vector{Part}; sun=NOON, sunlight=(3f0, 2.9f0, 2.7f0), sky=UInt8[], camera=nothing, fences=Shape[], life=nothing, tiles=Tile[], spots=Spot[]) =
+  World(parts, Vec(sun ./ sqrt(sum(abs2, sun))), Vec(sunlight), sky, camera, fences, life, collect(Tile, tiles), collect(Spot, spots))
 
 "The lowest and highest corner of the box that holds all of `w`"
 bounds(w::World) = begin
@@ -276,5 +294,5 @@ World(g::GLTF.Model) = begin
   camera = g.gaze == (0f0, 0f0, 0f0) ? nothing : Camera(g.eye, g.gaze, g.fov)
   sun = g.sunlight == (0f0, 0f0, 0f0) ? NOON : g.sun
   sunlight = g.sunlight == (0f0, 0f0, 0f0) ? (3f0, 2.9f0, 2.7f0) : g.sunlight
-  World(parts, Vec(sun), Vec(sunlight), picture(g.sky), camera, Shape[], nothing, Tile[])
+  World(parts, Vec(sun), Vec(sunlight), picture(g.sky), camera, Shape[], nothing, Tile[], Spot[])
 end

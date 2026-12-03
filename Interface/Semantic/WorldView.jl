@@ -41,6 +41,10 @@
 # it. Hold ⇧ and drag, or drag with the middle button, to move across the view.
 # Click it twice to go back to where you started. Each of these flies you.
 #
+# A world can have places that keys take you to (see `Spot` in World.jl), as 2
+# takes you to a street of a town. The same key again takes you to the next
+# place of that kind. You walk or fly there, as the place says.
+#
 # What stops you is the world's triangles and its fences (see World.jl), which
 # another thread sorts by where they are (see Solid.jl) each time the world
 # changes. Until that's done, you fly through everything, and as you walk you
@@ -129,6 +133,7 @@ end
   made_for::Any = nothing         # the world whose tiles those are
   heights::Vector{NTuple{2,Float32}} = NTuple{2,Float32}[]   # how low and high each tile's parts go
   playing::Bool = true            # the parts of the world that move, move
+  went::Dict{Char,Int} = Dict{Char,Int}()   # how many times each key of a place has taken you there
   clock::Float64 = 0.0            # how many seconds the world has played
   ticked::Float64 = 0.0           # when the clock last went on, or 0 before the first frame
   note::String = ""               # a line that shows over the world for a few seconds
@@ -404,7 +409,7 @@ climb onto what's under you
 """
 walk!(v::WorldView, ahead, across, fast, dt) = begin
   s = solid(v)
-  s === nothing && return v
+  (s === nothing || waiting(v)) && return v
   x, y = v.eye[1], v.eye[2]
   way = Vec((sind(v.yaw), cosd(v.yaw), 0)) .* ahead .+ right(v) .* across
   len = hypot(way[1], way[2])
@@ -438,6 +443,18 @@ walk!(v::WorldView, ahead, across, fast, dt) = begin
   end
   v.eye = Vec((x, y, v.feet + EYE))
   v
+end
+
+"True while the tile that you're over is having its detail made, so you don't fall through what it's yet to have"
+waiting(v::WorldView) = begin
+  world = v.world
+  world isa World || return false
+  x, y = v.eye[1], v.eye[2]
+  any(enumerate(world.tiles)) do (k, t)
+    t.box[1] <= x <= t.box[3] && t.box[2] <= y <= t.box[4] || return false
+    task = get(v.made, k, nothing)
+    task === nothing || !ready(task)
+  end
 end
 
 "Walk on what's under you, which you fall onto. From high up, the fall takes a second."
@@ -857,7 +874,42 @@ end
 # V changes between walking and flying
 onkey(v::WorldView, e::KeyPress{Keys.v}) = (v.home === nothing || held(e.window) != Keys(0)) ? nothing : (v.walking ? take_off!(v) : land!(v); handled)
 
-# The keys that move you aren't typed into the page that the view is on
-ontype(v::WorldView, e::Typed) = lowercase(e.char) in "wasdqev " ? handled : nothing
+"""
+Go to the place in the world that key `k` takes you to, if there's one: the
+next of its kind each time. You walk there or fly, as the place says. Until
+the detail round a place you walk to is ready, you stand where you are.
+"""
+go_to!(v::WorldView, k::Char) = begin
+  world = v.world
+  (world isa World && v.home !== nothing) || return nothing
+  i = findfirst(s -> s.key == k, world.spots)
+  i === nothing && return nothing
+  spot = world.spots[i]
+  n = v.went[k] = get(v.went, k, -1) + 1
+  c, walk = spot.go(n, v.clock)
+  v.eye, v.grab = c.eye, nothing
+  face!(v, c.gaze)
+  v.fov = c.fov > 0 ? Float64(rad2deg(c.fov)) : v.home[4]
+  v.walking, v.feet, v.rise, v.standing, v.pull = walk, c.eye[3] - EYE, 0f0, false, GRAVITY
+  note!(v, n == 0 ? "$(spot.name). Press $k again for the next." : spot.name)
+  walk && start!(v)
+  handled
+end
+
+"The letter or digit that a key types, or nothing for a key like ⇧"
+key_char(K) = (s = string(K)[6:end]; length(s) == 1 ? s[1] : nothing)
+
+# A digit or letter with no ⌘, ⌥ or ⌃ held takes you to the place that it's the key of
+onkey(v::WorldView, e::KeyPress{K}) where K = begin
+  c = key_char(K)
+  (c === nothing || held(e.window) != Keys(0)) && return nothing
+  go_to!(v, c)
+end
+
+"True when `c` is the key of one of the places in the world of `v`"
+is_spot_key(v::WorldView, c) = v.world isa World && any(s -> s.key == c, v.world.spots)
+
+# The keys that move you, and the keys of places, aren't typed into the page that the view is on
+ontype(v::WorldView, e::Typed) = lowercase(e.char) in "wasdqev " || is_spot_key(v, lowercase(e.char)) ? handled : nothing
 
 export WorldView, World, show!, play!, has_life
