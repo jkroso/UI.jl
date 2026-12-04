@@ -262,16 +262,9 @@ present!(s::Surface) = begin
     end
     bindfb(DRAW_FRAMEBUFFER, actual(s, s.draw))
     bindfb(READ_FRAMEBUFFER, actual(s, s.read))
-    # OpenGL's rows start at the bottom
+    # OpenGL's rows start at the bottom; mark `b.flipped` so Skia flips vertically on draw without a CPU row copy
     px = b.pixels
-    row = 4w
-    spare = Vector{UInt8}(undef, row)
-    for y in 0:h÷2-1
-      top, bottom = y * row, (h - 1 - y) * row
-      copyto!(spare, 1, px, top + 1, row)
-      copyto!(px, top + 1, px, bottom + 1, row)
-      copyto!(px, bottom + 1, spare, 1, row)
-    end
+    b.flipped = true
     # The surface's colours are made fainter by how solid each pixel is. A drawing buffer whose alpha the page didn't
     # premultiply is made so.
     if !s.premultiplied && s.alpha

@@ -333,6 +333,7 @@ font(families, size::Real, weight::Integer=400, italic::Bool=false, width::Real=
       hit = get(inner, (sz, wt, italic, wd), nothing)
       hit !== nothing && return hit
     end
+    length(fonts) >= 512 && empty!(fonts)
     f = get!(fonts, (join(families, ','), sz, wt, italic, wd)) do
       name = family(families)
       at(face(name, wt, italic, wd), sz, name)
@@ -341,6 +342,7 @@ font(families, size::Real, weight::Integer=400, italic::Bool=false, width::Real=
     get!(() -> Dict{Tuple{Float64,Int,Bool,Float64},Font}(), FAST_FONTS, families)[(sz, wt, italic, wd)] = f
     return f
   end
+  length(fonts) >= 512 && empty!(fonts)
   get!(fonts, (join(families, ','), sz, wt, italic, wd)) do
     name = family(families)
     at(face(name, wt, italic, wd), sz, name)
@@ -375,6 +377,7 @@ end
 function ascii_glyphs(f::Font)
   hit = get(ASCII_GLYPHS, f.raw, nothing)
   hit !== nothing && return hit
+  length(ASCII_GLYPHS) >= 256 && empty!(ASCII_GLYPHS)
   tbl = Vector{Tuple{Font,UInt16,Float64}}(undef, 128)
   @inbounds for i in 0:127
     tbl[i + 1] = _drawn_slow(f, Char(i))
@@ -391,9 +394,10 @@ is 0 for a letter that draws nothing.
 @inline drawn(f::Font, c::Char) = begin
   u = UInt32(c)
   u < 0x80 && return @inbounds ascii_glyphs(f)[u + 1]
-  get!(glyphs, (f.raw, c)) do
-    _drawn_slow(f, c)
-  end
+  hit = get(glyphs, (f.raw, c), nothing)
+  hit !== nothing && return hit
+  length(glyphs) >= 32_768 && empty!(glyphs)
+  glyphs[(f.raw, c)] = _drawn_slow(f, c)
 end
 
 "A font of the size of `f` that has the letter `c`, which the system picks, or nothing"
@@ -483,7 +487,12 @@ core_font(name::AbstractString, weight::Integer, italic::Bool, size::Real) = beg
 end
 
 "How wide a space is in text of the font `f`"
-space(f::Font) = get!(() -> advances(f, [' '])[1], spaces, f.raw)
+space(f::Font) = begin
+  hit = get(spaces, f.raw, -1.0)
+  hit >= 0.0 && return hit
+  length(spaces) >= 512 && empty!(spaces)
+  spaces[f.raw] = advances(f, [' '])[1]
+end
 
 const ADVANCES_CACHE = Dict{Tuple{Ptr{Skia.sk_font_t},String},Vector{Float64}}()
 

@@ -2156,6 +2156,7 @@ class IntersectionObserver {
     const entries = []
     for (const [target, prev] of this.#targets) {
       if (onlyNew && prev !== null) continue
+      if (!target.isConnected && prev && !prev.isIntersecting) continue
       const entry = measureIntersection(this, target)
       const bucket = this.#bucket(entry.isIntersecting, entry.intersectionRatio)
       if (!prev || prev.isIntersecting !== entry.isIntersecting || prev.bucket !== bucket) {

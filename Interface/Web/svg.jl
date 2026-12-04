@@ -75,9 +75,9 @@ side(e::Element, name, default, of=0.0) = something(measure(attr(e, name), of), 
 share(v, default) = (x = measure(v, 1.0); x === nothing ? default : x)
 
 "What's known while a drawing is drawn"
-mutable struct Drawn
-  canvas::Any
-  look::Any
+mutable struct Drawn{L}
+  canvas::Ptr{Skia.sk_canvas_t}
+  look::L
   ids::Dict{String,Element}        # the elements of the drawing that have a name
   wide::Float64                    # how big the drawing's own space is: a percent is of this
   high::Float64
@@ -510,15 +510,91 @@ names(e::Element) = begin
   out
 end
 
-# The names of each drawing that's been drawn, so that they're found once
-const NAMED = IdDict{Element,Dict{String,Element}}()
-__init__() = empty!(NAMED)
+# The names of each drawing that's been drawn, so that they're found once (weak keys so detached roots are GC'd)
+const NAMED = WeakKeyDict{Element,Dict{String,Element}}()
+
+# Bounded LRU cache of 2x rasterized inline <svg> SkImages keyed by (element_id, look_id, pw, ph)
+const SVG_CACHE = Dict{Tuple{UInt,UInt,Int,Int},Tuple{Int,Ptr{Cvoid}}}()
+const SVG_CACHE_TICK = Ref(0)
+const SVG_CACHE_MAX = 128
+const SVG_SAMPLING = Skia.sk_sampling_options_t(0, false, Skia.sk_cubic_resampler_t(0f0, 0f0), Skia.SK_FILTER_MODE_LINEAR, Skia.sk_mipmap_mode_t(0))
+
+"Release all cached inline SVG SkImages (call before sysimage serialization)."
+clear_cache!() = begin
+  for (_, ptr) in values(SVG_CACHE)
+    ptr == C_NULL || Skia.sk_image_unref(ptr)
+  end
+  empty!(SVG_CACHE)
+  SVG_CACHE_TICK[] = 0
+  nothing
+end
+
+__init__() = (empty!(NAMED); empty!(SVG_CACHE); SVG_CACHE_TICK[] = 0; nothing)
 
 """
 Draw the <svg> element `e` in the rectangle `(x, y, w, h)` of the canvas.
 `look` gives the style of each element of the page.
 """
 draw(canvas, e::Element, look, x, y, w, h) = begin
+  (w > 0 && h > 0) || return nothing
+  # Cache small-to-medium inline SVGs at 2x resolution to avoid re-parsing paths/regexes at 60 Hz
+  if w <= 512 && h <= 512
+    pw, ph = max(1, round(Int, w * 2)), max(1, round(Int, h * 2))
+    key = (objectid(e), objectid(look), pw, ph)
+    hit = get(SVG_CACHE, key, nothing)
+    img = if hit !== nothing
+      SVG_CACHE_TICK[] += 1
+      SVG_CACHE[key] = (SVG_CACHE_TICK[], hit[2])
+      hit[2]
+    else
+      top = e
+      while top.parent !== nothing
+        top = top.parent
+      end
+      length(NAMED) > 8 && empty!(NAMED)
+      ids = get!(() -> names(top), NAMED, top)
+      info = Ref(Skia.sk_image_info_t(C_NULL, Skia.SK_COLOR_TYPE_RGBA_8888, Skia.SK_ALPHA_TYPE_PREMUL, Int32(pw), Int32(ph)))
+      made = GC.@preserve info begin
+        surf = Skia.sk_surface_make_raster_n32_premul(pointer_from_objref(info), C_NULL)
+        if surf == C_NULL
+          C_NULL
+        else
+          sc = Skia.sk_surface_get_canvas(surf)
+          Skia.sk_canvas_clear(sc, 0x00000000)
+          Skia.sk_canvas_scale(sc, Float32(pw / w), Float32(ph / h))
+          inner!(Drawn(sc, look, ids, Float64(w), Float64(h), nothing, 0), e, 0.0, 0.0, Float64(w), Float64(h))
+          im = Skia.sk_surface_make_image_snapshot(surf)
+          Skia.sk_surface_unref(surf)
+          im
+        end
+      end
+      if made != C_NULL
+        SVG_CACHE_TICK[] += 1
+        SVG_CACHE[key] = (SVG_CACHE_TICK[], made)
+        if length(SVG_CACHE) > SVG_CACHE_MAX
+          oldest_k = key
+          oldest_t = typemax(Int)
+          for (k, (t, _)) in SVG_CACHE
+            k == key && continue
+            t < oldest_t && (oldest_t = t; oldest_k = k)
+          end
+          if oldest_k != key
+            _, old_ptr = pop!(SVG_CACHE, oldest_k)
+            old_ptr == C_NULL || Skia.sk_image_unref(old_ptr)
+          end
+        end
+      end
+      made
+    end
+    if img != C_NULL
+      paint = Skia.sk_paint_new()
+      Skia.sk_paint_set_color(paint, 0xffffffff)
+      Skia.sk_paint_set_antialias(paint, true)
+      Skia.sk_canvas_draw_image_rect(canvas, img, rect(0, 0, pw, ph), rect(x, y, w, h), Ref(SVG_SAMPLING), paint, Skia.SRC_RECT_CONSTRAINT_FAST)
+      Skia.sk_paint_delete(paint)
+      return nothing
+    end
+  end
   # A shape can be named anywhere in the page
   top = e
   while top.parent !== nothing
@@ -526,8 +602,8 @@ draw(canvas, e::Element, look, x, y, w, h) = begin
   end
   length(NAMED) > 8 && empty!(NAMED)
   ids = get!(() -> names(top), NAMED, top)
-  d = Drawn(canvas, look, ids, w, h, nothing, 0)
-  inner!(d, e, x, y, w, h)
+  d = Drawn(canvas, look, ids, Float64(w), Float64(h), nothing, 0)
+  inner!(d, e, Float64(x), Float64(y), Float64(w), Float64(h))
 end
 
 "How big the tag of the <svg> `e` says its drawing is: a width or a height that it doesn't give is from the shape of its space, or 300 by 150"

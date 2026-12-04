@@ -261,9 +261,21 @@ origin(address::AbstractString) = (m = match(r"^https?://[^/?#]+"i, address); m 
 
 "Note that the file at `address` has come, or with nothing that it couldn't be had"
 land!(f::Files, address, got) = begin
+  prev = get(f.known, address, nothing)
+  prev isa Got && (f.held = max(0, f.held - length(prev.bytes)))
   f.known[address] = got
   f.landed += 1
   got === nothing || (f.held += length(got.bytes))
+  # Enforce the in-memory byte budget during active browsing so infinite-scroll pages don't grow unboundedly
+  if f.held > MOST
+    target = MOST ÷ 2
+    for (k, v) in collect(f.known)
+      f.held <= target && break
+      (k == address || !(v isa Got)) && continue
+      delete!(f.known, k)
+      f.held = max(0, f.held - length(v.bytes))
+    end
+  end
   got
 end
 

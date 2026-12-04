@@ -33,7 +33,7 @@
 @use "./jsc" => JS
 @use "./dom" Element attr
 @use "./canvas" Board Shape Gradient Pattern board clear! add! paint! clip! inside rect! write! measure lettering stamp! pixels pixels! address ink written replay_commands!
-@use "./canvas" save! restore! matrix! turn! image! times BLENDS SAME
+@use "./canvas" save! restore! matrix! turn! image! unflip! times BLENDS SAME
 @use "./video" frame play spot play! pause! seek!
 @use "./main" Pictures film
 @use "./gl" => Webgl
@@ -731,6 +731,7 @@ start!(js::Context; node, load=address -> nothing, now=() -> 0.0, changed=() -> 
   picture(e::Element) = begin
     if e.tag == "canvas"
       b = at(e)
+      unflip!(b)
       image = image!(b)
       image == C_NULL ? nothing : (image, Float64(b.wide), Float64(b.high))
     elseif e.tag == "video"

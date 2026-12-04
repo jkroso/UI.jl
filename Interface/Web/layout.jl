@@ -1557,9 +1557,41 @@ across_place(b::Box, k::Box) = begin
 end
 
 "True when what's in `k` needs to be laid out again when `k` is made taller: something in it takes its height from `k`'s"
-deep(k::Box) = flexes(k) || grids(k) || columned(k) || k.kind == :table ||
-               (k.element !== nothing && k.element.tag in ("input", "select", "button")) ||
-               any(c -> ispercent(c.style.height) || ispercent(c.style.minheight) || (c.element === nothing && deep(c)), k.children)
+deep(k::Box) = begin
+  isempty(k.over) || return true
+  (columned(k) || k.kind == :table) && return true
+  k.element !== nothing && k.element.tag in ("input", "select", "button") && return true
+  if flexes(k)
+    s = k.style
+    if s.flexdir in (:column, :column_reverse)
+      (s.justify in (:normal, :flex_start, :start) && s.flexwrap == :nowrap && s.flexdir == :column) || return true
+      for c in k.children
+        cs = c.style
+        (cs.grow > 0 || isauto(cs.margin[1]) || isauto(cs.margin[3]) || ispercent(cs.height) || ispercent(cs.minheight) || ispercent(cs.basis)) && return true
+      end
+      return false
+    else
+      (s.alignitems in (:flex_start, :start) && s.aligncontent in (:normal, :flex_start, :start) && s.flexwrap != :wrap_reverse) || return true
+      for c in k.children
+        cs = c.style
+        (cs.alignself ∉ (:auto, :flex_start, :start) || isauto(cs.margin[1]) || isauto(cs.margin[3]) || ispercent(cs.height) || ispercent(cs.minheight)) && return true
+      end
+      return false
+    end
+  end
+  if grids(k)
+    s = k.style
+    gr = s.gridrows
+    (s.aligncontent in (:normal, :start, :flex_start) && s.alignitems in (:start, :flex_start) &&
+     isempty(gr.tracks) && isempty(gr.again) && isempty(gr.after)) || return true
+    for c in k.children
+      cs = c.style
+      (cs.alignself ∉ (:auto, :start, :flex_start) || isauto(cs.margin[1]) || isauto(cs.margin[3]) || ispercent(cs.height) || ispercent(cs.minheight)) && return true
+    end
+    return false
+  end
+  any(c -> ispercent(c.style.height) || ispercent(c.style.minheight) || (c.element === nothing && deep(c)), k.children)
+end
 
 "Make `k` as tall as `tall` px, with its border: lay it out again only when what's in it needs that"
 stretch!(k::Box, p::Pass, tall, cw) = begin

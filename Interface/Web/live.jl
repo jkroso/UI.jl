@@ -698,10 +698,16 @@ page!(l::Live; need_places::Bool=false, place_target::Union{Element,Nothing}=not
   tick_due = l.page !== nothing && tick && due(l.page, now) && time() >= l.rest && !all_animations_offscreen(l)
   (l.page === nothing || s.changed || l.dirty || stale_hit || tick_due) || return l.page
   # Style-only no-op fast path: when only hover/active/focus or non-visual attributes changed, check incremental styles first and skip boxes/layout/paint if no style changed
+  doc_rebuilt = nothing
   if l.page !== nothing && !get(JS.VISUAL_DIRTY, s, true) && !stale_hit && !moving(l.page) && isempty(l.options.clock.began)
-    root0 = l.doc.root
-    i0 = findfirst(c -> c isa Element && c.tag == "body", root0.children)
-    doc0 = Document(root0, i0 === nothing ? l.doc.body : root0.children[i0], l.doc.mode)
+    doc0 = if s.changed || s.full_changed
+      root0 = l.doc.root
+      i0 = findfirst(c -> c isa Element && c.tag == "body", root0.children)
+      Document(root0, i0 === nothing ? l.doc.body : root0.children[i0], l.doc.mode)
+    else
+      l.doc
+    end
+    doc_rebuilt = doc0
     z0 = l.options.zoom
     inner0 = Float64(l.options.wide / z0)
     seen0 = l.options.high === nothing ? 800.0 : Float64(l.options.high / z0)
@@ -722,7 +728,8 @@ page!(l::Live; need_places::Bool=false, place_target::Union{Element,Nothing}=not
     end
   end
   began = time()
-  (s.changed || s.full_changed) && delete!(NO_IFRAMES, l)
+  dom_changed = s.changed || s.full_changed
+  dom_changed && delete!(NO_IFRAMES, l)
   s.changed = false
   s.full_changed = false
   empty!(s.composited)
@@ -732,10 +739,14 @@ page!(l::Live; need_places::Bool=false, place_target::Union{Element,Nothing}=not
   st_el = get(STALE_EL, l, nothing)
   st_el === nothing || empty!(st_el)
   JS.VISUAL_DIRTY[s] = false
-  # A script can add a <style> or a <base>, and can put another <body> in the page
-  root = l.doc.root
-  i = findfirst(c -> c isa Element && c.tag == "body", root.children)
-  l.doc = s.doc = Document(root, i === nothing ? l.doc.body : root.children[i], l.doc.mode)
+  # A script can add a <style> or a <base>, and can put another <body> in the page; skip DOM walk when nothing in the DOM changed
+  if doc_rebuilt !== nothing
+    l.doc = s.doc = doc_rebuilt
+  elseif dom_changed || l.page === nothing
+    root = l.doc.root
+    i = findfirst(c -> c isa Element && c.tag == "body", root.children)
+    l.doc = s.doc = Document(root, i === nothing ? l.doc.body : root.children[i], l.doc.mode)
+  end
   # The page's time is the scripts' time: what `performance.now()` gives a script
   p = l.page = with(HOVERED => l.over, ACTIVED => l.pressed, FOCUSED => l.focused, FOCUSED_VISIBLE => l.focus_visible, REDUCED_MOTION => false, StyleMod.PIN_TRANSITIONS => !tick) do
     page(l.doc; l.options..., pictures=l.pictures, at=now)

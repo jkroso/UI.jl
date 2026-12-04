@@ -931,7 +931,7 @@ Base.@kwdef mutable struct Style
   padding::Sides{Len} = sides(ZERO)
   border::Sides{Len} = sides(Len(3))            # how thick each line is. It's nothing while its style is :none.
   borderstyle::Sides{Symbol} = sides(:none)
-  bordercolor::Sides{Any} = sides(:current)
+  bordercolor::Sides{UInt32} = sides(CURRENT)
   borderimage::String = ""
   radius::Sides{Len} = sides(ZERO)              # of the top left corner, the top right, the bottom right and the bottom left: how far across
   radiusv::Sides{Len} = sides(ZERO)             # and how far down
@@ -1225,7 +1225,7 @@ for (i, side) in enumerate(SIDE_NAMES)
   prop!((v, _, c, _) -> size_len(v, c), "padding-$side", :padding, i)
   prop!((v, _, c, _) -> thick(v, c), "border-$side-width", :border, i)
   prop!((v, _, _, _) -> get(LINES, v, nothing), "border-$side-style", :borderstyle, i)
-  prop!((v, _, _, _) -> colour(v), "border-$side-color", :bordercolor, i)
+  prop!((v, _, _, _) -> paint(v), "border-$side-color", :bordercolor, i)
   prop!((v, _, c, _) -> len(v, c), side, :inset, i)
 end
 for (i, corner) in enumerate(("top-left", "top-right", "bottom-right", "bottom-left"))
@@ -2258,7 +2258,7 @@ set!(s::Style, name::AbstractString, value::AbstractString, c::Context, parent::
   elseif name == "padding" && value == "0"
     s.padding = sides(ZERO); return nothing
   elseif name == "border" && value == "0 solid"
-    s.border = sides(ZERO); s.borderstyle = sides(:solid); s.bordercolor = sides(:current); return nothing
+    s.border = sides(ZERO); s.borderstyle = sides(:solid); s.bordercolor = sides(CURRENT); return nothing
   elseif name == "list-style-type" && occursin(r"^\s*[\"']", value)
     # The words that stand for the bullet
     s.listtype, s.listtext = :text, String(strip(strip(value), ['"', '\'']))
@@ -2394,7 +2394,7 @@ settle!(s::Style, parent::Style, tag="") = begin
   s.autocols = ft(s.autocols)
   s.autorows = ft(s.autorows)
   # The colours that are the text's own
-  s.bordercolor = map(c -> c === :current ? s.color : c, s.bordercolor)
+  s.bordercolor = map(c -> c == CURRENT ? s.color : c, s.bordercolor)
   s.background == CURRENT && (s.background = s.color)
   s.outlinecolor == CURRENT && (s.outlinecolor = s.color)
   s.colrulecolor == CURRENT && (s.colrulecolor = s.color)
@@ -3867,7 +3867,9 @@ function imports_valid(imports::Vector{Tuple{String,Union{Nothing,WeakRef},UInt6
 end
 
 function parsed_single_sheet(words::String, m::String, from::String, wide::Float64, high::Float64, load)
-  skey = (words, m, from, wide, high, DARK[], REDUCED_MOTION[])
+  # Only `@import` rules consult `(wide, high, DARK, REDUCED_MOTION)` during parsing; separate parsing from viewport size so window resize never re-parses CSS
+  has_import = occursin("@import", words) || occursin("@IMPORT", words)
+  skey = has_import ? (words, m, from, wide, high, DARK[], REDUCED_MOTION[]) : (words, m, from, -1.0, -1.0, false, false)
   hit = get(SINGLE_SHEET_CACHE, skey, nothing)
   if hit !== nothing && imports_valid(hit[2], load)
     return hit

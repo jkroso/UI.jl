@@ -253,7 +253,7 @@ mutable struct Reel
 end
 
 # The pictures of one file are kept up to this many bytes. Past that, a picture is read again each time it shows.
-const KEPT = 48_000_000
+const KEPT = 12_000_000
 
 """
 True when `bytes` may be a picture file that moves: a GIF, a PNG with the
@@ -343,6 +343,8 @@ Base.close(r::Reel) = begin
   r.source == C_NULL && return
   ccall((:CFRelease, FOUNDATION), Cvoid, (Object,), r.source)
   r.source = C_NULL
+  fill!(r.frames, nothing)
+  r.room = 0
   nothing
 end
 

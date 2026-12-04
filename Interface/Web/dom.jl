@@ -386,24 +386,42 @@ changes it, gets its document again with this.
 Document(root::Element, body::Element, mode::Symbol) = begin
   sheets = Tuple{String,String}[]
   base = ""
+  # Single DOM walk collecting candidate stylesheet elements and <base>, instead of walking the whole tree twice.
+  candidates = Tuple{Element,String,Bool}[]   # (element, stripped title, is_style)
+  walk(root) do e
+    if e.tag == "style"
+      push!(candidates, (e, String(strip(attr(e, "title"))), true))
+    elseif e.tag == "link" && occursin(r"\bstylesheet\b"i, attr(e, "rel")) && !isempty(strip(attr(e, "href")))
+      push!(candidates, (e, String(strip(attr(e, "title"))), false))
+    elseif e.tag == "base" && isempty(base)
+      base = String(strip(attr(e, "href")))
+    end
+  end
   # Sheets with a title are a set that the reader can choose. The page's own choice is the set of its first <style> that has a
   # title, as in WebKit, where a <style> is read before any sheet that's fetched. With none, it's the set of its first <link>.
-  sheet(e) = e.tag == "link" && occursin(r"\bstylesheet\b"i, attr(e, "rel")) && !isempty(strip(attr(e, "href")))
-  titled = Element[]
-  walk(e -> (e.tag == "style" || sheet(e)) && !isempty(strip(attr(e, "title"))) && push!(titled, e), root)
-  first = findfirst(e -> e.tag == "style", titled)
-  first === nothing && (first = findfirst(e -> !occursin(r"\balternate\b"i, attr(e, "rel")), titled))
-  chosen = first === nothing ? "" : strip(attr(titled[first], "title"))
-  walk(root) do e
-    title = strip(attr(e, "title"))
-    if e.tag == "style"
+  chosen = ""
+  for (e, title, is_style) in candidates
+    if is_style && !isempty(title)
+      chosen = title
+      break
+    end
+  end
+  if isempty(chosen)
+    for (e, title, is_style) in candidates
+      if !is_style && !isempty(title) && !occursin(r"\balternate\b"i, attr(e, "rel"))
+        chosen = title
+        break
+      end
+    end
+  end
+  for (e, title, is_style) in candidates
+    if is_style
       (isempty(title) || title == chosen) && push!(sheets, (text(e), attr(e, "media")))
-    elseif sheet(e)
+    else
       # A sheet that the page names is read as the sheet says to read another
       (isempty(title) ? !occursin(r"\balternate\b"i, attr(e, "rel")) : title == chosen) &&
         push!(sheets, ("@import url(\"" * replace(strip(attr(e, "href")), '"' => "%22") * "\");", attr(e, "media")))
     end
-    e.tag == "base" && isempty(base) && (base = String(strip(attr(e, "href"))))
   end
   Document(root, body, mode, sheets, base)
 end

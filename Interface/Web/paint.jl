@@ -495,7 +495,7 @@ decorate!(l::List, s::Style, x, y, w, h, widths=(border(s, 1), border(s, 2), bor
     if g !== nothing
       push!(l.items, Ring(x, y, w, h, radii, bw, g, s.size))
     else
-      colors = map(c -> c isa UInt32 ? c : s.color, s.bordercolor)
+      colors = map(c -> c == CURRENT ? s.color : c, s.bordercolor)
       ((w1 > 0 && alpha(colors[1]) > 0) || (w2 > 0 && alpha(colors[2]) > 0) || (w3 > 0 && alpha(colors[3]) > 0) || (w4 > 0 && alpha(colors[4]) > 0)) &&
         push!(l.items, Edge(x, y, w, h, radii, bw, colors, bs))
     end
@@ -566,8 +566,15 @@ backdrop!(l::List, s::Style, i, from, cut, radii) = begin
 end
 
 "Add the letters of `chars`, each as wide as `widths` says, with the first at `x` on the line at `y`"
-glyphs!(l::List, f::Font, chars, widths, x, y, color; blur=0.0, stroke=0.0) = begin
+glyphs!(l::List, f::Font, chars, widths, x, y, color; blur=0.0, stroke=0.0, coalesce_floor::Int=typemax(Int)) = begin
   run = nothing
+  if length(l.items) > coalesce_floor
+    prev = l.items[end]
+    if prev isa Glyphs && prev.blob == C_NULL && prev.y == y && prev.color == color &&
+       prev.blur == blur && prev.stroke == stroke && x >= prev.x
+      run = prev
+    end
+  end
   at = 0.0
   tbl = ascii_glyphs(f)
   n = length(chars)
@@ -585,7 +592,8 @@ glyphs!(l::List, f::Font, chars, widths, x, y, color; blur=0.0, stroke=0.0) = be
       end
       push!(run.ids, id)
       push!(run.xs, Float32(x + at - run.x))
-      run.w = x + at + w - run.x
+      nw = x + at + w - run.x
+      nw > run.w && (run.w = nw)
     end
     at += w
   end
@@ -865,7 +873,9 @@ emit!(l::List, b::Box, ox, oy; cuts=nothing) = begin
       bumped_sk && (PAINT_IN_SKIPPED[] += 1)
       draw!(l, b, ox, oy)
       bumped_sk && (PAINT_IN_SKIPPED[] -= 1)
-      if length(l.floats[end]) == fl0 && (length(l.items) - i0 >= 2 || length(l.orders[end].pieces) > ord0)
+      n_it = length(l.items) - i0
+      n_w = length(l.words) - w0
+      if length(l.floats[end]) == fl0 && n_it <= 400 && n_w <= 400 && (n_it >= 8 || length(l.orders[end].pieces) > ord0)
         pcs = if length(l.orders[end].pieces) > ord0
           v = l.orders[end].pieces[ord0+1:end]
           length(v) > 1 && sort!(v; by=x -> (x[1], x[2], x[3]), alg=MergeSort)
@@ -942,7 +952,7 @@ emit!(l::List, b::Box, ox, oy; cuts=nothing) = begin
   made, made_places, made_links = l.items, l.places, l.links
   l.items, l.places, l.links = saved, saved_places, saved_links
   if whole && can_cache && isempty(open)
-    if length(made) >= 2
+    if 2 <= length(made) <= 2000 && (length(l.words) - w0) <= 2000
       cb_top = isempty(CB_STACK) ? NaN : CB_STACK[end][1]
       cb_bot = isempty(CB_STACK) ? NaN : CB_STACK[end][2]
       b.paint_memo = PaintMemo(true, ox, oy, b.width, b.height, l.matrix, l.pinned, isempty(l.clips),
@@ -1494,7 +1504,7 @@ inline_apart!(f, l::List, z::Int) = begin
   nothing
 end
 
-function emit_text_piece!(l::List, t::Style, f::Font, q, px0::Float64, base::Float64, ink::UInt32)
+function emit_text_piece!(l::List, t::Style, f::Font, q, px0::Float64, base::Float64, ink::UInt32, coalesce_floor::Int=typemax(Int))
   if !q.space
     if !isempty(t.textshadow)
       for sh in Iterators.reverse(t.textshadow)
@@ -1502,7 +1512,7 @@ function emit_text_piece!(l::List, t::Style, f::Font, q, px0::Float64, base::Flo
         alpha(c) > 0 && glyphs!(l, f, q.chars, q.widths, px0 + sh.dx, base + sh.dy, c; blur=sh.blur)
       end
     end
-    alpha(ink) > 0 && glyphs!(l, f, q.chars, q.widths, px0, base, ink)
+    alpha(ink) > 0 && glyphs!(l, f, q.chars, q.widths, px0, base, ink; coalesce_floor)
     if t.stroke.px > 0
       line_ = t.strokecolor == CURRENT ? t.color : t.strokecolor
       alpha(line_) > 0 && glyphs!(l, f, q.chars, q.widths, px0, base, line_; stroke=t.stroke.px)
@@ -1535,6 +1545,7 @@ inside!(l::List, b::Box, x, y, cx, cy) = begin
         k.element !== nothing && k.element.tag == "a" && link!(l, k.link, cx + sp.left, cy + sp.top, sp.right - sp.left, sp.bottom - sp.top)
       end
     end
+    line_glyph_floor = length(l.items)
     for q in line.pieces
       if q.kind == :open
         ks = q.box.style
@@ -1573,7 +1584,7 @@ inside!(l::List, b::Box, x, y, cx, cy) = begin
         (t.visible && t.size > 0) || continue
         ink = t.textfill == CURRENT ? t.color : t.textfill
         if !has_pos
-          emit_text_piece!(l, t, f, q, px0, base, ink)
+          emit_text_piece!(l, t, f, q, px0, base, ink, line_glyph_floor)
         else
           inline_apart!(() -> emit_text_piece!(l, t, f, q, px0, base, ink), l, pos_stack[end][2])
         end
@@ -2061,9 +2072,15 @@ paint!(canvas, i::Sketch) = begin
   image = image!(i.board)
   image == C_NULL && return
   cut = i.radii != SQUARE || i.dx < i.x - 0.01 || i.dy < i.y - 0.01 || i.dx + i.dw > i.x + i.w + 0.01 || i.dy + i.dh > i.y + i.h + 0.01
-  cut && (Skia.sk_canvas_save(canvas); clip_shape(canvas, i.x, i.y, i.w, i.h, i.radii))
+  flipped = i.board.flipped
+  (cut || flipped) && Skia.sk_canvas_save(canvas)
+  cut && clip_shape(canvas, i.x, i.y, i.w, i.h, i.radii)
+  if flipped
+    Skia.sk_canvas_translate(canvas, 0f0, Float32(2i.dy + i.dh))
+    Skia.sk_canvas_scale(canvas, 1f0, -1f0)
+  end
   draw_image(canvas, image, i.dx, i.dy, i.dw, i.dh; sharp=i.sharp)
-  cut && Skia.sk_canvas_restore(canvas)
+  (cut || flipped) && Skia.sk_canvas_restore(canvas)
 end
 
 paint!(canvas, i::Picture) = begin
@@ -2774,10 +2791,24 @@ draw(canvas, l::List; top=-Inf, bottom=Inf, scroll=0.0, at=l.now[]) = begin
       (!isempty(move_nonid) && pop!(move_nonid)) && (moved -= 1)
     end
     if !(i isa Bracket)
-      a, z = reach(i)
       shift_y = pinned > 0 ? Float64(scroll) : stick_total
       lo, hi = (top - shift_y, bottom - shift_y)
-      if (moved == 0 && (z < lo || a > hi)) || hidden(canvas, i)
+      # Inline fast path for Fill, Glyphs, Edge, Stroke to avoid 2 dynamic dispatches per item
+      culled = if i isa Fill
+        (moved == 0 && (i.y + i.h < lo || i.y > hi)) || Skia.sk_canvas_quick_reject_rect(canvas, rect(i.x, i.y, i.w, i.h))
+      elseif i isa Glyphs
+        pad_y = 2i.font.size + 2i.blur
+        (moved == 0 && (i.y + i.font.size + 2i.blur < lo || i.y - pad_y > hi)) ||
+          Skia.sk_canvas_quick_reject_rect(canvas, rect(i.x - i.font.size - 2i.blur, i.y - pad_y, i.w + 2i.font.size + 4i.blur, 3i.font.size + 4i.blur))
+      elseif i isa Edge
+        (moved == 0 && (i.y + i.h < lo || i.y > hi)) || Skia.sk_canvas_quick_reject_rect(canvas, rect(i.x, i.y, i.w, i.h))
+      elseif i isa Stroke
+        (moved == 0 && (i.y + 5i.h < lo || i.y - 4i.h > hi)) || Skia.sk_canvas_quick_reject_rect(canvas, rect(i.x, i.y - 4i.h, i.w, 9i.h))
+      else
+        a, z = reach(i)
+        (moved == 0 && (z < lo || a > hi)) || hidden(canvas, i)
+      end
+      if culled
         idx += 1
         continue
       end

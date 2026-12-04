@@ -1208,6 +1208,9 @@ sweep!(s::Scripts) = begin
     delete!(s.nodes, id)
     delete!(s.numbers, n)
   end
+  # Also drop dead <script> and <template> element keys so detached DOM subtrees can be GC'd
+  filter!(kv -> haskey(s.numbers, kv.first), s.ran)
+  filter!(kv -> haskey(s.numbers, kv.first), s.contents)
   s.kept = length(s.nodes)
   nothing
 end

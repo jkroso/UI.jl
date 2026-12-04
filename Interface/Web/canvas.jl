@@ -107,6 +107,7 @@ mutable struct Board
   image::Ptr{Cvoid}            # Skia's picture of the surface as it was after `shown` changes, or C_NULL
   shown::Int
   ready::Any                   # called with the surface before its picture is made, or nothing: WebGL puts what it drew there
+  flipped::Bool                # true when `pixels` are stored bottom-up (WebGL glReadPixels) so Skia flips on draw
 end
 
 # No surface has more pixels than this, across or down
@@ -124,7 +125,7 @@ extent(e::Element) = begin
 end
 
 Board(wide::Integer, high::Integer; picture=source -> nothing) = begin
-  b = Board(wide, high, UInt8[], C_NULL, C_NULL, State(), State[], Shape(), picture, 0, C_NULL, -1, nothing)
+  b = Board(wide, high, UInt8[], C_NULL, C_NULL, State(), State[], Shape(), picture, 0, C_NULL, -1, nothing, false)
   finalizer(release, b)
   clear!(b, wide, high)
 end
@@ -149,6 +150,7 @@ clear!(b::Board, wide::Integer=b.wide, high::Integer=b.high) = begin
   b.state = State()
   empty!(b.saved)
   b.shape = Shape()
+  b.flipped = false
   b.changes += 1
   b
 end
@@ -184,16 +186,41 @@ end
 
 touch!(b::Board) = (b.changes += 1; nothing)
 
+"Flip bottom-up WebGL rows into top-down order on demand (only needed for CPU readback or 2D drawImage)."
+unflip!(b::Board) = begin
+  b.ready === nothing || b.ready(b)
+  b.flipped || return b
+  w, h = b.wide, b.high
+  px = b.pixels
+  row = 4w
+  if row > 0 && h > 1 && length(px) >= row * h
+    spare = Vector{UInt8}(undef, row)
+    for y in 0:h÷2-1
+      top, bottom = y * row, (h - 1 - y) * row
+      copyto!(spare, 1, px, top + 1, row)
+      copyto!(px, top + 1, px, bottom + 1, row)
+      copyto!(px, bottom + 1, spare, 1, row)
+    end
+  end
+  b.flipped = false
+  b.changes += 1
+  b
+end
+
 "Skia's picture of the surface as it is now, or C_NULL for a surface with no pixels. It's good until the surface is drawn on again."
 image!(b::Board) = begin
   (b.wide == 0 || b.high == 0) && return C_NULL
   b.ready === nothing || b.ready(b)
   b.image != C_NULL && b.shown == b.changes && return b.image
   b.image == C_NULL || Skia.sk_image_unref(b.image)
-  info = Ref(Skia.sk_image_info_t(C_NULL, Skia.SK_COLOR_TYPE_RGBA_8888, Skia.SK_ALPHA_TYPE_PREMUL, b.wide, b.high))
-  data = Skia.sk_data_new_with_copy(b.pixels, Csize_t(length(b.pixels)))
-  b.image = Ptr{Cvoid}(GC.@preserve info Skia.sk_image_new_raster_data(pointer_from_objref(info), data, Csize_t(4 * b.wide)))
-  Skia.sk_data_unref(data)
+  if b.ready === nothing && b.surface != C_NULL
+    b.image = Ptr{Cvoid}(Skia.sk_surface_make_image_snapshot(b.surface))
+  else
+    info = Ref(Skia.sk_image_info_t(C_NULL, Skia.SK_COLOR_TYPE_RGBA_8888, Skia.SK_ALPHA_TYPE_PREMUL, b.wide, b.high))
+    data = Skia.sk_data_new_with_copy(b.pixels, Csize_t(length(b.pixels)))
+    b.image = Ptr{Cvoid}(GC.@preserve info Skia.sk_image_new_raster_data(pointer_from_objref(info), data, Csize_t(4 * b.wide)))
+    Skia.sk_data_unref(data)
+  end
   b.shown = b.changes
   b.image
 end
@@ -601,6 +628,7 @@ onboard(b::Board, x, y, w, h) = (clamp(x, 0, b.wide), clamp(y, 0, b.high), clamp
 "Read the pixels of a rectangle of the surface into `out` (4*w*h bytes), zeroing pixels outside the surface"
 pixels!(out::AbstractVector{UInt8}, b::Board, x::Integer, y::Integer, w::Integer, h::Integer) = begin
   length(out) >= 4 * w * h || error("There are too few bytes for a rectangle $w by $h")
+  unflip!(b)
   fill!(out, 0x00)
   x0, y0, x1, y1 = onboard(b, x, y, w, h)
   px = b.pixels
@@ -636,6 +664,7 @@ pixels(b::Board, x::Integer, y::Integer, w::Integer, h::Integer) =
 "Put the pixels `data`, which `pixels` gives for a rectangle `w` by `h`, on the surface with their corner at `(x, y)`, in place of what's there"
 pixels!(b::Board, data::AbstractVector{UInt8}, x::Integer, y::Integer, w::Integer, h::Integer) = begin
   length(data) >= 4 * w * h || error("There are too few pixels for a rectangle $w by $h")
+  unflip!(b)
   x0, y0, x1, y1 = onboard(b, x, y, w, h)
   px = b.pixels
   bw = b.wide
@@ -663,6 +692,7 @@ end
 
 "The bytes of a picture file of the surface: `kind` is `image/png`, `image/jpeg` or `image/webp`, and `quality` is from 0 to 1"
 encoded(b::Board, kind::AbstractString="image/png", quality=0.92) = begin
+  unflip!(b)
   image = image!(b)
   image == C_NULL && return UInt8[]
   q = quality isa Real && 0 <= quality <= 1 ? Float64(quality) : 0.92

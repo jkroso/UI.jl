@@ -111,7 +111,7 @@ Base.@kwdef mutable struct Box
   natural::Tuple{Float64,Float64} = (0.0, 0.0)   # of a picture: how big the picture itself is, or zeros when it isn't known
   shape::Float64 = NaN                 # of a picture that isn't there: its width over its height, as its tag's `width` and `height` say
   picture::Any = nothing               # of a picture: what the page's pictures have for it
-  keeps::Any = nothing                 # of a picture of an SVG file: how it keeps its shape in a box of another shape, as `kept` of svg.jl gives it. Nothing for a picture that's stretched to its box.
+  keeps::Union{Nothing,Tuple{Float64,Float64,Bool}} = nothing   # of a picture of an SVG file: how it keeps its shape in a box of another shape, as `kept` of svg.jl gives it. Nothing for a picture that's stretched to its box.
   fills::Bool = false                  # of a drawing with a shape and no size: it's as wide as the box that it's in
   widget::Symbol = :none               # of an :image that's no picture: :svg, :checkbox, :radio, :range, :color, :progress, :meter, :video, :audio, :frame, :canvas, :poster for a frame that shows a video of another site, or :select for the arrows of a <select>. A video's `picture` is the `Frame` that it shows, and the `picture` of a picture file that moves is its `Reel`. A poster's `picture` is its picture's width, its height and Skia's picture, and its `text` is the video's name.
   value::Float64 = NaN                 # of a tick box: 1 when it's ticked. Of a slider or a bar: how much of it is full, from 0 to 1.
@@ -120,9 +120,9 @@ Base.@kwdef mutable struct Box
   sure::Float64 = NaN                  # how tall its own content is, when that's known before its content is laid out
   forced::Float64 = NaN                # how tall its border has to be, when the box that it's in says: a thing that's stretched in a flex box
   still::Tuple{Bool,Bool} = (false, false)   # of a box with a place of its own: it stays across, and down, where it would be in the text
-  anchor::Any = nothing                # of a box with a place of its own: the box that it's placed from
-  lone::Any = nothing                  # of a box with a place of its own right in a flex box or a grid: that box, and how far across and down the room in its content the box's place in the text is, from 0 at the start to 1 at the end
-  cols::Any = nothing                  # of a block in columns: where each column of it is cut from
+  anchor::Union{Nothing,Box} = nothing                # of a box with a place of its own: the box that it's placed from
+  lone::Union{Nothing,Tuple{Box,Float64,Float64}} = nothing   # of a box with a place of its own right in a flex box or a grid: that box, and how far across and down the room in its content the box's place in the text is, from 0 at the start to 1 at the end
+  cols::Union{Nothing,NamedTuple{(:wide,:gap,:starts,:ends,:high),Tuple{Float64,Float64,Vector{Float64},Vector{Float64},Float64}}} = nothing   # of a block in columns: where each column of it is cut from
   notch::NTuple{3,Float64} = (0.0, 0.0, 0.0)   # of a <fieldset> with a <legend>: how far down its border starts, and where the legend cuts the border, from and to
   layout_memo::Any = nothing           # cached LayoutMemo from the last layout pass (lives on the Box so dead boxes are GC'd immediately)
   paint_memo::Any = nothing            # cached PaintMemo from the last paint pass
