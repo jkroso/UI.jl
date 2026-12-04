@@ -50,7 +50,7 @@ export image_source, image_aspect, ImageSource, register_image, has_image, forge
 @use "./Interface/Semantic/Menu" onselect
 @use "./Interface/Semantic/Icon" load_icon icon_cache
 @use "./Interface/Semantic/SVG" parse_svg_file render_svg
-@use "./Interface/Semantic/STLViewer" Mesh read_stl read_3mf read_gltf read_model show! load!
+@use "./Interface/Semantic/STLViewer" Mesh read_stl read_3mf read_gltf read_model show! load! fit_model!
 @use "./Interface/Semantic/Player" toggle! pause! speed! card_bottom controls_show has_picture
 @use "./Interface/Semantic/Recorder" record! stop!
 
@@ -59,6 +59,6 @@ export Button, ButtonGroup, TextInput, Checkbox, Toggle, Slider, ElasticSlider, 
        Icon, load_icon, icon_cache, AbstractSatellite, Tooltip, KeyCombo,
        Table, TableHeader, TableRow, TableCell, ListTree, ItemGroup,
        ColorPicker, Inspector, inspect, Link,
-       STLViewer, Mesh, read_stl, read_3mf, read_gltf, read_model, show!, load!, WorldView, World, play!, has_life,
+       STLViewer, Mesh, read_stl, read_3mf, read_gltf, read_model, show!, load!, fit_model!, WorldView, World, play!, has_life,
        AudioPlayer, VideoPlayer, toggle!, pause!, speed!, card_bottom, controls_show, has_picture,
        AudioRecorder, record!, stop!, Mermaid

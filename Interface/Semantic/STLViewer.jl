@@ -1069,6 +1069,42 @@ place(v::STLViewer, area, p::Vec) = begin
 end
 
 """
+Make the model, as it's turned now, as big as it can be in a view `w` by `h`
+px, and put it in the middle. `insets` are how many px of the view's top,
+right, bottom and left something else covers. The model fits in the rest,
+with `margin` px round it. A model that isn't read yet fits its ball.
+
+A zoom of 1 fits the ball round the model, which is far bigger than a flat
+model. So this goes by the corners themselves: where each shows is a fixed
+amount times the zoom, plus the shift, so the zoom and shift that fit them
+come out exactly.
+"""
+fit_model!(v::STLViewer, w, h; insets=(0.0, 0.0, 0.0, 0.0), margin=16.0) = begin
+  top, right, bottom, left = Float64.(insets)
+  room = (w - left - right - 2margin, h - top - bottom - 2margin)
+  middle = ((left - right) / 2, (top - bottom) / 2)
+  model = v.model
+  if !(model isa Mesh) || isempty(model.corners) || min(room...) <= 0 || min(w, h) <= 0
+    v.zoom = clamp(max(min(room...), 1.0) / (2FIT * max(min(w, h), 1.0)), SMALLEST, BIGGEST)
+    v.shift = middle
+    return moved!(v)
+  end
+  across, up, near = sight(v.turn, v.tilt)
+  f = FIT * min(w, h) * sqrt(EYE^2 - 1)   # the focal length at a zoom of 1
+  x0 = y0 = Inf
+  x1 = y1 = -Inf
+  for p in model.corners
+    k = f / (EYE - dot(near, p))
+    x, y = k * dot(across, p), -k * dot(up, p)
+    x0, x1, y0, y1 = min(x0, x), max(x1, x), min(y0, y), max(y1, y)
+  end
+  zoom = clamp(min(room[1] / max(x1 - x0, 1e-6), room[2] / max(y1 - y0, 1e-6)), SMALLEST, BIGGEST)
+  v.zoom = zoom
+  v.shift = (middle[1] - zoom * (x0 + x1) / 2, middle[2] - zoom * (y0 + y1) / 2)
+  moved!(v)
+end
+
+"""
 The point of the model that shows `at` px from the middle of the view. It's on
 the model's surface if the last picture has a surface there. If not, it's as
 far from the eye as the middle of the model.
@@ -1193,4 +1229,4 @@ onkey(v::STLViewer, ::KeyPress{Keys.right}) = (turn!(v, 10, 0); handled)
 onkey(v::STLViewer, ::KeyPress{Keys.up}) = (turn!(v, 0, 10); handled)
 onkey(v::STLViewer, ::KeyPress{Keys.down}) = (turn!(v, 0, -10); handled)
 
-export STLViewer, Mesh, read_stl, read_3mf, read_gltf, read_model, show!
+export STLViewer, Mesh, read_stl, read_3mf, read_gltf, read_model, show!, fit_model!

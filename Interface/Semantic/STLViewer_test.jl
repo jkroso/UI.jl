@@ -680,3 +680,31 @@ let strips = 24, wide = 70f0 / 24
     @test count(>(0f0), depth) > w * h ÷ 4 && depth == alone
   end
 end
+
+# Fit: a flat model, like a floor plan, fills the room that the view leaves, and not just its ball. It's 10 wide,
+# 5 deep and 0.2 tall. The view is 600 by 400 px, and 50 px of its top and 60 px of its bottom are covered.
+let c = [(x, y, z) for z in (0f0, 0.2f0), y in (0f0, 5f0), x in (0f0, 10f0)],
+    slab = Vec[c[i] for (a, b, c_, d) in sides for i in (a, b, c_, a, c_, d)],
+    v = STLViewer(model=Mesh(slab), given=true), area = (width=600px, height=400px)
+  insets, margin = (50.0, 0.0, 60.0, 0.0), 16.0
+  room = (-300 + margin, 300 - margin, -200 + 50 + margin, 200 - 60 - margin)   # left, right, top and bottom, from the middle
+  for (turn, tilt) in ((0.0, 90.0), (35.0, 22.0), (0.0, 0.0), (90.0, 0.0))
+    v.turn, v.tilt = turn, tilt
+    stl.fit_model!(v, 600, 400; insets, margin)
+    xs = [stl.place(v, area, p)[1] for p in v.model.corners]
+    ys = [stl.place(v, area, p)[2] for p in v.model.corners]
+    # All of it is in the room, and it reaches both sides of the room one way or the other
+    @test minimum(xs) >= room[1] - 0.01 && maximum(xs) <= room[2] + 0.01
+    @test minimum(ys) >= room[3] - 0.01 && maximum(ys) <= room[4] + 0.01
+    @test isapprox(minimum(xs), room[1], atol=0.01) && isapprox(maximum(xs), room[2], atol=0.01) ||
+          isapprox(minimum(ys), room[3], atol=0.01) && isapprox(maximum(ys), room[4], atol=0.01)
+  end
+  # Seen from above, it's twice as wide as it's deep, so it fills the room's width. Its ball would leave it half as wide.
+  v.turn, v.tilt = 0.0, 90.0
+  stl.fit_model!(v, 600, 400; insets, margin)
+  @test v.zoom > 1.5
+  # A model that isn't read yet fits its ball, in the middle of the room
+  w = STLViewer(model="Not read yet")
+  stl.fit_model!(w, 600, 400; insets, margin)
+  @test w.shift == (0.0, -5.0) && stl.SMALLEST <= w.zoom <= 1
+end
