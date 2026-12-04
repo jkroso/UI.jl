@@ -573,6 +573,8 @@ end
     <rect width="20" height="10" fill="url(#g)"/><path d="M2 2 L8 8" stroke="#000"/><g transform="translate(5 5) rotate(45)"><circle r="2"/></g><text x="10" y="8" font-size="4" text-anchor="middle">Hi</text><use href="#g"/></svg>"""))
   @test found !== nothing && (found[1], found[2]) == (40, 20) && found[3] != C_NULL
   @test Svg.transform("translate(10 20) scale(2)") == (2.0, 0.0, 0.0, 2.0, 10.0, 20.0) && Svg.image(Vector{UInt8}("not a drawing")) === nothing
+  parsed = Svg.parse_svg("""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 10" width="40" height="20"><rect width="20" height="10" fill="transparent"/><text x="10" y="5" dominant-baseline="central" text-anchor="middle" font-size="8">R1</text></svg>""")
+  @test parsed !== nothing && (parsed.wide, parsed.high) == (40.0, 20.0) && Svg.parse_svg("not an svg") === nothing
   # A drawing from a file keeps its shape in a box of another shape, where a photo is stretched: it's as big as fits, in the middle, unless its tag says otherwise
   shown(tag) = begin
     q = Web.page("""<!DOCTYPE html><body style="margin:0"><img style="width:100px;height:20px" src="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' $tag><rect width='20' height='10' fill='red'/></svg>"></body>"""; wide=300)

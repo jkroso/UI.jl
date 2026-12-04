@@ -540,6 +540,40 @@ natural(e::Element) = begin
   w !== nothing ? (w, w * view[4] / view[3]) : h !== nothing ? (h * view[3] / view[4], h) : (view[3], view[4])
 end
 
+"A parsed SVG ready to draw directly onto a Skia canvas at any size or zoom."
+struct Parsed
+  element::Element
+  look::Any
+  ids::Dict{String,Element}
+  wide::Float64
+  high::Float64
+end
+
+"Parse the SVG text or bytes once so it can be drawn directly onto any Skia canvas."
+parse_svg(svg::AbstractString) = begin
+  doc = try document(String(svg)) catch; return nothing end
+  top = Ref{Any}(nothing)
+  walk(k -> top[] === nothing && k.tag == "svg" && (top[] = k), doc.root)
+  e = top[]
+  e === nothing && return nothing
+  w, h = natural(e)
+  (w > 0 && h > 0) || return nothing
+  Parsed(e, styles(doc, w; high=h), names(doc.root), w, h)
+end
+parse_svg(bytes::AbstractVector{UInt8}) = parse_svg(String(copy(bytes)))
+
+"Draw a parsed SVG directly onto `canvas` inside `(x, y, w, h)`, with optional `alpha` in 0..1."
+draw_svg(canvas, p::Parsed, x, y, w, h; alpha::Real=1.0) = begin
+  (w > 0 && h > 0) || return nothing
+  a = clamp(Float64(alpha), 0.0, 1.0)
+  a <= 0.0 && return nothing
+  faded = a < 1.0
+  faded && Skia.sk_canvas_save_layer_alpha(canvas, C_NULL, round(UInt8, a * 255))
+  inner!(Drawn(canvas, p.look, p.ids, p.wide, p.high, nothing, 0), p.element, Float64(x), Float64(y), Float64(w), Float64(h))
+  faded && Skia.sk_canvas_restore(canvas)
+  nothing
+end
+
 """
 A picture of the SVG file with the bytes `bytes`: its width and its height in
 px, Skia's picture of it with `scale` pixels to the px, and how it keeps its
@@ -547,14 +581,9 @@ shape in a box of another shape (see `kept`). Nothing when the bytes are no
 SVG.
 """
 image(bytes; scale=2.0, most=2048) = begin
-  doc = try document(String(copy(bytes))) catch; return nothing end
-  top = Ref{Any}(nothing)
-  walk(k -> top[] === nothing && k.tag == "svg" && (top[] = k), doc.root)
-  e = top[]
-  e === nothing && return nothing
-  w, h = natural(e)
-  (w > 0 && h > 0) || return nothing
-  look = styles(doc, w; high=h)
+  p = parse_svg(bytes)
+  p === nothing && return nothing
+  w, h = p.wide, p.high
   k = min(scale, most / max(w, h))
   pw, ph = max(1, ceil(Int, w * k)), max(1, ceil(Int, h * k))
   info = Ref(Skia.sk_image_info_t(C_NULL, Skia.SK_COLOR_TYPE_RGBA_8888, Skia.SK_ALPHA_TYPE_PREMUL, pw, ph))
@@ -564,10 +593,10 @@ image(bytes; scale=2.0, most=2048) = begin
     canvas = Skia.sk_surface_get_canvas(surface)
     Skia.sk_canvas_clear(canvas, 0x00000000)
     Skia.sk_canvas_scale(canvas, Float32(pw / w), Float32(ph / h))
-    inner!(Drawn(canvas, look, names(doc.root), w, h, nothing, 0), e, 0.0, 0.0, w, h)
+    draw_svg(canvas, p, 0.0, 0.0, w, h)
     out = Skia.sk_surface_make_image_snapshot(surface)
     Skia.sk_surface_unref(surface)
     out
   end
-  made == C_NULL ? nothing : (w, h, Ptr{Cvoid}(made), kept(e, w, h))
+  made == C_NULL ? nothing : (w, h, Ptr{Cvoid}(made), kept(p.element, w, h))
 end
