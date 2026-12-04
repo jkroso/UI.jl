@@ -43,6 +43,13 @@
 # `STLViewer("bracket.stl", fill=true)` takes all the room that it's given and
 # has no frame. That's for a window that shows nothing but the model. Nothing
 # under it scrolls, so there a scroll makes the model bigger or smaller.
+#
+# A glTF file is a tree of nodes, and a node can have a name and extras. Set
+# `lit` to a function of a node, as the file's JSON gives it, and the parts of
+# each node that it's true for show in the accent colour, with a line round
+# them. An app can light the part that the mouse is over in a list:
+#
+#     viewer.lit = node -> get(node, "name", "") == "door:front"
 
 const Vec = NTuple{3,Float32}
 const UV = NTuple{2,Float32}
@@ -215,6 +222,8 @@ struct Look
   textures::Vector{Texture}          # the file's pictures
   pictures::Vector{Vector{UInt8}}    # the bytes that each of `textures` was read from, to tell when a newer model has the same picture
   sky::Union{Nothing,Sky}            # what's round the model, when the file says. If not, the model stands in a studio.
+  from::Vector{Int32}                # which of `nodes` has the mesh that each triangle is part of. Empty when that isn't known.
+  nodes::Vector{Any}                 # the file's nodes, as its JSON gives them
 end
 
 "`paint`, or no picture if `textures` doesn't have the one that it names"
@@ -228,7 +237,8 @@ end
 "`look` for only the triangles `kept` of its model"
 chosen(l::Look, kept::Vector{Int}) = begin
   corners(list) = isempty(list) ? list : [list[3t+k] for t in kept for k in -2:0]
-  Look(corners(l.normals), corners(l.places), corners(l.tints), l.made_of[kept], l.materials, l.textures, l.pictures, l.sky)
+  Look(corners(l.normals), corners(l.places), corners(l.tints), l.made_of[kept], l.materials, l.textures, l.pictures, l.sky,
+       isempty(l.from) ? l.from : l.from[kept], l.nodes)
 end
 
 """
@@ -325,7 +335,8 @@ Mesh(g::GLTF.Model, before=nothing) = begin
   else
     Sky(textures[g.sky], g.sun, g.sunlight)
   end
-  look = Look(g.normals, g.places, g.tints, g.made_of, [readable(m, textures) for m in g.materials], textures, g.pictures, sky)
+  look = Look(g.normals, g.places, g.tints, g.made_of, [readable(m, textures) for m in g.materials], textures, g.pictures, sky,
+              length(g.from) == length(g.made_of) ? g.from : Int32[], g.nodes)
   Mesh(corners, normals, size, length(kept) == length(g.made_of) ? look : chosen(look, kept), seen)
 end
 
@@ -459,10 +470,13 @@ mutable struct Picture
   pixels::Vector{UInt32}     # 0xAARRGGBB each, a row at a time from the top
   depth::Vector{Float32}     # 1 ÷ the distance from the eye to the surface at each pixel, or 0 where there's none
   which::Vector{Int32}       # for a model with materials: the triangle that shows at each pixel, or 0 where there's none
-  Picture() = finalizer(release!, new(C_NULL, nothing, UInt32[], Float32[], Int32[]))
+  glow::Ptr{Skia.sk_image_t} # the accent colour over the parts that are lit, to draw over `image`
+  glow_of::Any               # what `glow` shows: the picture it's for, the nodes that are lit, and the colour
+  Picture() = finalizer(p -> (release!(p); unlit!(p)), new(C_NULL, nothing, UInt32[], Float32[], Int32[], C_NULL, nothing))
 end
 
 release!(p::Picture) = (p.image == C_NULL || Skia.sk_image_unref(p.image); p.image = C_NULL; nothing)
+unlit!(p::Picture) = (p.glow == C_NULL || Skia.sk_image_unref(p.glow); p.glow = C_NULL; p.glow_of = nothing; nothing)
 
 """
 The three axes of the eye, in the model's space: right, up and towards the eye.
@@ -891,6 +905,81 @@ end
 const smooth = Skia.sk_sampling_options_t(0, false, Skia.sk_cubic_resampler_t(0f0, 0f0),
                                           Skia.SK_FILTER_MODE_LINEAR, Skia.SK_MIPMAP_MODE_NONE)
 
+# --- the parts that are lit ----------------------------------------------------
+
+const GLOW_FILL, GLOW_EDGE = 0.3f0, 0.9f0       # how much of the accent colour shows over a lit part, and along its edge
+const HIDDEN_FILL, HIDDEN_EDGE = 0.14f0, 0.5f0   # the same, where something is in front of the lit part
+const GLOW_LINE = 1.5                           # how many px wide the line along a lit part's edge is
+
+"A pixel of `colour` that lets 1 - `alpha` of what's under it show, as Skia takes it: 0xAARRGGBB, each colour times the alpha"
+premultiplied(colour::RGB{Float32}, alpha::Float32) =
+  round(UInt32, 255alpha) << 24 | round(UInt32, 255alpha * colour.r) << 16 |
+  round(UInt32, 255alpha * colour.g) << 8 | round(UInt32, 255alpha * colour.b)
+
+"""
+Which of the nodes of `look` are lit: those that the function `lights` is
+true for. Nothing when none are. A model can be lit only when its file says which
+node each triangle is part of.
+"""
+lit_nodes(lights, look) = begin
+  (lights === nothing || look === nothing || isempty(look.from)) && return nothing
+  on = BitVector(lights(n)::Bool for n in look.nodes)
+  any(on) ? on : nothing
+end
+
+"The triangles of `mesh` that are parts of the `lit` nodes, as a mesh of their own"
+lit_part(mesh::Mesh, lit::BitVector) = begin
+  from = mesh.look.from
+  kept = [t for t in eachindex(mesh.normals) if lit[from[t]]]
+  Mesh([mesh.corners[3t+k] for t in kept for k in -2:0], mesh.normals[kept], mesh.size)
+end
+
+"Where `mesh` would show in a picture `w` pixels wide and `h` tall, if nothing were in front of it: true at each such pixel"
+alone(mesh::Mesh, w::Int, h::Int, sight, focal::Float32, cx::Float32, cy::Float32) =
+  see!(Vector{Int32}(undef, w * h), Vector{Float32}(undef, w * h), w, h, mesh, sight, focal, cx, cy) .!= 0
+
+"""
+The pixels to draw over a picture `w` pixels wide and `h` tall: `colour` over
+each pixel where a part of a `lit` node is, and nothing over the rest. The
+model shows through it. `which` gives the triangle that the picture shows at
+each pixel, and `behind` is true where a lit part would show if nothing were
+in front of it. So a part that's behind another one shows too, but fainter,
+and you can find it however the model is turned. Along the edge of the lit
+parts, `edge` pixels wide, the colour is stronger, so that a small part
+stands out too.
+"""
+glow(which::Vector{Int32}, behind::BitVector, w::Int, h::Int, lit::BitVector, from::Vector{Int32}, colour::RGB{Float32}, edge::Int) = begin
+  seen, inside = BitVector(undef, w * h), copy(behind)
+  @inbounds for i in 1:w*h
+    t = which[i]
+    seen[i] = t > 0 && lit[from[t]]
+    inside[i] |= seen[i]
+  end
+  fills = (premultiplied(colour, GLOW_FILL), premultiplied(colour, HIDDEN_FILL))
+  lines = (premultiplied(colour, GLOW_EDGE), premultiplied(colour, HIDDEN_EDGE))
+  pixels = zeros(UInt32, w * h)
+  @inbounds for row in 0:h-1, col in 0:w-1
+    i = row * w + col + 1
+    inside[i] || continue
+    # A pixel of the edge has one that isn't part of the lit parts `edge` pixels away. The edge of the view isn't the part's edge.
+    out = (col >= edge && !inside[i-edge]) || (col < w - edge && !inside[i+edge]) ||
+          (row >= edge && !inside[i-edge*w]) || (row < h - edge && !inside[i+edge*w])
+    pixels[i] = (out ? lines : fills)[seen[i] ? 1 : 2]
+  end
+  pixels
+end
+
+"Make `p.glow` from `pixels`, which are as many as the picture's and in its form"
+glow!(p::Picture, w::Int, h::Int, pixels::Vector{UInt32}) = begin
+  info = Ref(Skia.sk_image_info_t(C_NULL, Skia.SK_COLOR_TYPE_BGRA_8888, Skia.SK_ALPHA_TYPE_PREMUL, w, h))
+  GC.@preserve info pixels begin
+    data = Skia.sk_data_new_with_copy(pointer(pixels), UInt64(4w * h))
+    p.glow = Skia.sk_image_new_raster_data(info, data, Csize_t(4w))
+    Skia.sk_data_unref(data)
+  end
+  p
+end
+
 # --- the component -------------------------------------------------------------
 
 const SMALLEST, BIGGEST = 0.4, 60.0
@@ -906,6 +995,7 @@ const SMALLEST, BIGGEST = 0.4, 60.0
   fill::Bool = false                  # it takes all the room that it's given and has no frame, for when it's all that a window shows
   given::Bool = false                 # its model was given with `show!`, and isn't read from the file at `path`
   foot::Bool = true                   # the line under the model shows, with the file's name, the count of triangles and the size
+  lit::Any = nothing                  # a function of a glTF file's node, as its JSON gives it: true for each node whose parts show in the accent colour
   # What it remembers between frames
   model::Any = nothing                # the Mesh of the file, or a sentence that says why there isn't one
   rough::Any = nothing                # a Mesh with fewer triangles to draw while a big model turns, or nothing for a small one
@@ -995,6 +1085,7 @@ end
 
 draw(ctx, size, ui::ConcreteRect, v::STLViewer) = begin
   v.model isa Mesh || return
+  t = theme(v)
   mesh = turning(v) ? v.rough : v.model
   area = ui.children[1]
   # Four samples across each px on a screen with 2 pixels to the px, so that
@@ -1008,10 +1099,10 @@ draw(ctx, size, ui::ConcreteRect, v::STLViewer) = begin
   # A model with materials has its own colours
   colour = look === nothing ? convert(RGB{Float32}, v.color) : RGB{Float32}(0, 0, 0)
   of = (mesh, v.turn, v.tilt, v.zoom, v.shift, colour, w, h)
+  focal = Float32(FIT * min(w, h) * v.zoom) * sqrt(EYE^2 - 1)
+  cx, cy = Float32(w / 2 + v.shift[1] * detail), Float32(h / 2 + v.shift[2] * detail)
   if p.of != of
     length(p.pixels) == w * h || (p.pixels = Vector{UInt32}(undef, w * h); p.depth = Vector{Float32}(undef, w * h))
-      focal = Float32(FIT * min(w, h) * v.zoom) * sqrt(EYE^2 - 1)
-    cx, cy = Float32(w / 2 + v.shift[1] * detail), Float32(h / 2 + v.shift[2] * detail)
     if look === nothing
       render!(p.pixels, p.depth, w, h, mesh, sight(v.turn, v.tilt), focal, cx, cy, (colour.r, colour.g, colour.b))
     else
@@ -1028,6 +1119,20 @@ draw(ctx, size, ui::ConcreteRect, v::STLViewer) = begin
     p.of = of
   end
   p.image == C_NULL && return
+  # The parts that are lit. Their colour is made again only when they change, or the picture does.
+  lit = lit_nodes(v.lit, look)
+  if lit === nothing || length(p.which) != w * h
+    p.glow == C_NULL || unlit!(p)
+  else
+    accent = convert(RGB{Float32}, t.accent)
+    glow_of = (p.of, findall(lit), accent)
+    if p.glow_of != glow_of
+      unlit!(p)
+      behind = alone(lit_part(mesh, lit), w, h, sight(v.turn, v.tilt), focal, cx, cy)
+      glow!(p, w, h, glow(p.which, behind, w, h, lit, look.from, accent, max(1, round(Int, GLOW_LINE * detail))))
+      p.glow_of = glow_of
+    end
+  end
   from = Ref(Skia.sk_rect_t(0f0, 0f0, Float32(w), Float32(h)))
   to = Ref(Skia.sk_rect_t(flt(area.left), flt(area.top), flt(area.left + area.width), flt(area.top + area.height)))
   # A model that's bigger than the view stops inside the viewer's border and its round corners
@@ -1040,6 +1145,7 @@ draw(ctx, size, ui::ConcreteRect, v::STLViewer) = begin
   Skia.sk_canvas_save(ctx)
   Skia.sk_canvas_clip_path_with_operation(ctx, clip, Skia.SK_CLIP_OP_INTERSECT, true)
   Skia.sk_canvas_draw_image_rect(ctx, p.image, from, to, Ref(smooth), paint, Skia.SRC_RECT_CONSTRAINT_FAST)
+  p.glow == C_NULL || Skia.sk_canvas_draw_image_rect(ctx, p.glow, from, to, Ref(smooth), paint, Skia.SRC_RECT_CONSTRAINT_FAST)
   Skia.sk_canvas_restore(ctx)
   Skia.sk_paint_delete(paint)
   Skia.sk_path_delete(clip)

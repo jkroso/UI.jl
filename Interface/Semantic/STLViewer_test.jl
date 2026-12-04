@@ -323,6 +323,65 @@ let v = STLViewer(joinpath(dir, "box.glb")), w = Window(Box(width(400px), v), si
   @test 60 < red(p[1, 1]) < red(p[end, end]) < 200
 end
 
+# Each triangle of a glTF file knows which node's mesh it's part of. A viewer
+# lights the parts of the nodes that its `lit` is true for: the accent colour
+# is over them, stronger along their edge, and over nothing else.
+glb(joinpath(dir, "named.glb"), replace(box_text(), "{\"mesh\": 0}, {\"mesh\": 0," => "{\"mesh\": 0, \"name\": \"low\"}, {\"mesh\": 0, \"name\": \"high\","), box_bytes)
+let m = read_gltf(joinpath(dir, "named.glb"))
+  @test m.look.from == [fill(Int32(1), 12); fill(Int32(2), 12)]
+  @test [n["name"] for n in m.look.nodes] == ["low", "high"]
+  # A rougher copy keeps which node each triangle is part of
+  @test rough(m, 12).look.from == m.look.from[stl.snapped(m, 16f0)[3]]
+end
+"The pixels of the colour over the lit parts of the viewer `v`, as 0xAARRGGBB, in the order of `v.picture.which`"
+glowing(v) = begin
+  p = v.picture
+  w, h = p.of[end-1], p.of[end]
+  buffer = zeros(UInt32, w * h)
+  info = Ref(Skia.sk_image_info_t(C_NULL, Skia.SK_COLOR_TYPE_BGRA_8888, Skia.SK_ALPHA_TYPE_PREMUL, w, h))
+  GC.@preserve info buffer Skia.sk_image_read_pixels(p.glow, pointer_from_objref(info), pointer(buffer), Csize_t(4w),
+                                                     Cint(0), Cint(0), Skia.sk_image_caching_hint_t(0))
+  buffer
+end
+alpha(x) = x >> 24
+strength(a) = round(UInt32, 255a)
+
+let v = STLViewer(joinpath(dir, "named.glb")), w = Window(Box(width(400px), v), size=(440px, 440px))
+  frame(w)
+  @test v.picture.glow == C_NULL
+  v.lit = n -> get(n, "name", "") == "high"
+  frame(w)
+  p, from = v.picture, v.model.look.from
+  @test p.glow != C_NULL
+  # Both boxes show, and the colour is over the high one only
+  high = [t > 0 && from[t] == 2 for t in p.which]
+  @test count(high) > 1000 && count(t -> t > 0 && from[t] == 1, p.which) > 1000
+  over = glowing(v)
+  @test (over .!= 0) == high
+  # Most of it lets the model show through, and its edge is stronger
+  @test Set(alpha.(over[high])) == Set(strength.((stl.GLOW_FILL, stl.GLOW_EDGE)))
+  @test count(==(strength(stl.GLOW_FILL)), alpha.(over)) > count(==(strength(stl.GLOW_EDGE)), alpha.(over))
+  # It's made again only when what's lit changes
+  was = p.glow_of
+  frame(w)
+  @test p.glow_of === was
+  # From straight above, the high box hides the low one. A lit part that's hidden shows through, fainter.
+  v.tilt = 90.0
+  v.lit = n -> get(n, "name", "") == "low"
+  frame(w)
+  @test p.glow_of !== was && p.glow != C_NULL
+  @test !any(t -> t > 0 && from[t] == 1, p.which)
+  over = glowing(v)
+  @test count(!=(0), over) > 1000
+  @test Set(alpha.(filter(!=(0), over))) == Set(strength.((stl.HIDDEN_FILL, stl.HIDDEN_EDGE)))
+  v.lit = n -> false
+  frame(w)
+  @test p.glow == C_NULL
+  v.lit = nothing
+  frame(w)
+  @test p.glow == C_NULL
+end
+
 # A model with no materials has nothing behind it but the page
 let v = STLViewer(joinpath(dir, "box.stl")), w = Window(Box(width(400px), v), size=(440px, 440px))
   frame(w)

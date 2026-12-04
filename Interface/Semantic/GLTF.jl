@@ -382,10 +382,12 @@ mutable struct Model
   eye::Vec                        # where the file's camera is
   gaze::Vec                       # the way the camera looks, or (0, 0, 0) when the file has none
   fov::Float32                    # how much the camera sees from the bottom of its view to the top, in radians, or 0 when it doesn't say
+  from::Vector{Int32}             # for each triangle, which of `nodes` has the mesh that it's part of. Empty for a model that code made.
+  nodes::Vector{Any}              # the file's nodes, as its JSON gives them, with their names and extras
 end
 
 Model(points, normals, places, tints, made_of, materials, pictures) =
-  Model(points, normals, places, tints, made_of, materials, pictures, 0, (0f0, 0f0, 0f0), (0f0, 0f0, 0f0), (0f0, 0f0, 0f0), (0f0, 0f0, 0f0), 0f0)
+  Model(points, normals, places, tints, made_of, materials, pictures, 0, (0f0, 0f0, 0f0), (0f0, 0f0, 0f0), (0f0, 0f0, 0f0), (0f0, 0f0, 0f0), 0f0, Int32[], Any[])
 Model() = Model(Vec[], Vec[], UV[], Vec[], Int32[], Material[PLAIN], Vector{UInt8}[])
 
 "Make `list` as long as `points`, with `blank` for the corners it has nothing for"
@@ -416,8 +418,8 @@ turned(m::Matrix{Float64}, p, i) = begin
   len > 0 ? Float32.(n ./ len) : (0f0, 0f0, 0f0)
 end
 
-"Add one part of a mesh to `out`, placed by the matrix `m`"
-add!(out::Model, f::File, part, m::Matrix{Float64}) = begin
+"Add one part of a mesh to `out`, placed by the matrix `m`. Node `n` of the file has the mesh."
+add!(out::Model, f::File, part, m::Matrix{Float64}, n) = begin
   haskey(under(part, "extensions"), "KHR_draco_mesh_compression") && throw(Unreadable("The model is packed with Draco, which this viewer doesn't unpack"))
   mode, given = Int(get(part, "mode", 4)), under(part, "attributes")
   # Only triangles show. A part can be points or lines too.
@@ -448,6 +450,7 @@ add!(out::Model, f::File, part, m::Matrix{Float64}) = begin
     tints === nothing || push!(out.tints, (tints[1, i], tints[2, i], tints[3, i]))
   end
   append!(out.made_of, fill(Int32(material), length(corners) ÷ 3))
+  append!(out.from, fill(Int32(n + 1), length(corners) ÷ 3))
   out
 end
 
@@ -487,7 +490,7 @@ walk!(out::Model, f::File, n, above::Matrix{Float64}, deep=1) = begin
   node = f.json["nodes"][Int(n)+1]
   m = times(above, matrix(node))
   if haskey(node, "mesh")
-    for part in get(f.json["meshes"][Int(node["mesh"])+1], "primitives", []); add!(out, f, part, m) end
+    for part in get(f.json["meshes"][Int(node["mesh"])+1], "primitives", []); add!(out, f, part, m, Int(n)) end
   end
   light = get(under(under(node, "extensions"), "KHR_lights_punctual"), "light", nothing)
   light isa Real && shine!(out, f, Int(light), m)
@@ -508,6 +511,7 @@ model(f::File) = begin
   out = Model()
   append!(out.materials, [Material(f, m) for m in get(g, "materials", [])])
   nodes = get(g, "nodes", [])
+  append!(out.nodes, nodes)
   # A file can hold several scenes and says which one to show. One with no scene shows every node that isn't under another.
   scenes = get(g, "scenes", [])
   scene = isempty(scenes) ? NONE : scenes[clamp(Int(get(g, "scene", 0)) + 1, 1, length(scenes))]
