@@ -385,6 +385,11 @@ let picked = Int[], w = Window(Page(Dropdown(options=["a", "b"])), size=(300px, 
   press(Keys.escape)                                 # closes the menu, and not the list
   @test !dropdown.open && only(popups(w)).key == :found
   close_popup!(w, :found); frame(w)
+  # One that's put below the right end of its anchor ends where the anchor ends
+  popup!(w, Box(width(90px), height(20px)), anchor=(100px, 100px, 40px, 20px), placement=:below_end, gap=2px, key=:end, modal=false); frame(w)
+  ends = only(popups(w)).scene
+  @test ends.left + ends.width == 140px && ends.top == 122px
+  close_popup!(w, :end); frame(w)
 
   # A tooltip beside something at the edge of the window moves in to stay whole, on the left and on the right
   words = Box(padding(8px, 5px), Text("Count things on the plan"))

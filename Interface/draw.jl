@@ -506,6 +506,8 @@ it does when the page it's on scrolls. It closes, and calls `onclose()`, when
 the node goes out of sight. `placement` says where:
 
 - `:below`: under the anchor, with their left edges in line. A menu goes here.
+- `:below_end`: under the anchor, with their right edges in line, for a menu
+  from something at the right of a window.
 - `:bottom`, `:top`, `:left`, `:right`: on that side of the anchor, centred on it.
 
 `width` lays it out that wide. Without it, it's as wide as its content.
@@ -585,7 +587,7 @@ const other_side = Dict(:bottom => :top, :top => :bottom, :left => :right, :righ
 
 """
 Tell a popup's content which side of its anchor it's on: `:bottom`, `:top`,
-`:left`, `:right` or `:below`. A tooltip points its arrow from there. Your own
+`:left`, `:right`, `:below` or `:below_end`. A tooltip points its arrow from there. Your own
 popup can do the same with a method for its node: `placed!(list::Suggestions, side) = (list.side = side)`.
 """
 placed!(content, side) = nothing
@@ -608,19 +610,20 @@ place!(popup::Popup, size) = begin
     room(side) < need <= room(other_side[side]) && (side = other_side[side])
   end
   x, y = side == :below  ? (left, top + h + gap) :
+         side == :below_end ? (left + w - ui.width, top + h + gap) :
          side == :bottom ? (left + w/2 - ui.width/2, top + h + gap) :
          side == :top    ? (left + w/2 - ui.width/2, top - ui.height - gap) :
          side == :right  ? (left + w + gap, top + h/2 - ui.height/2) :
          side == :left   ? (left - ui.width - gap, top + h/2 - ui.height/2) :
                            error("unknown placement: $(popup.placement)")
   # One that's above or below its anchor moves in from the sides of the window. One that's too wide starts at the left.
-  if side in (:below, :bottom, :top)
+  if side in (:below, :below_end, :bottom, :top)
     x = clamp(x, 4px, max(4px, size[1] - ui.width - 4px))
   else
     y = clamp(y, 4px, max(4px, size[2] - ui.height - 4px))
   end
   # A menu that would run off the bottom of the window moves up
-  side == :below && (y = clamp(y, min(y, 4px), max(4px, size[2] - ui.height - 4px)))
+  side in (:below, :below_end) && (y = clamp(y, min(y, 4px), max(4px, size[2] - ui.height - 4px)))
   placed!(popup.content, side)
   offset!(ui, x, y)
   popup.scene = ui
