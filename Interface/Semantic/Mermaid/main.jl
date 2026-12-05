@@ -61,6 +61,13 @@
 #
 # Only the first five kinds can be changed. A mind map, an entity relationship
 # diagram, a Gantt chart and a timeline take no click and no key.
+#
+# Code in a language whose first line doesn't name its kind, like D2's, says
+# its language in `language`. An app that adds a kind puts the function that
+# makes its picture in `KINDS`, and its four ways to change it in `EDITORS`:
+#
+#     Mermaid.KINDS["d2"] = d2_picture
+#     Mermaid(code, language="d2")
 
 # The kinds of diagram, by the word that the text of one starts with, and what makes the picture of each
 const KINDS = Dict{String,Function}("flowchart" => flowchart, "graph" => flowchart, "sequenceDiagram" => sequence,
@@ -78,10 +85,11 @@ end
 """
 The picture of the diagram that `code` describes, with its text in the font
 `family` and `size` px tall. It's a `Problem` if the code can't be read, or if
-it's a kind of diagram that isn't drawn here.
+it's a kind of diagram that isn't drawn here. `language` names the kind of
+code whose first line doesn't say it.
 """
-diagram(code::AbstractString; family="Helvetica", size=13.0) = begin
-  word = kind(code)
+diagram(code::AbstractString; family="Helvetica", size=13.0, language="") = begin
+  word = isempty(language) ? kind(code) : language
   make = get(KINDS, word, nothing)
   make === nothing && return Problem(0, isempty(word) ? "A diagram starts with its kind, like `flowchart`" : "A `$word` diagram can't be drawn yet")
   try
@@ -94,11 +102,11 @@ end
 # What `problem` found for each piece of code, so that an app can ask in every frame
 const problems = Dict{String,Union{Nothing,String}}()
 
-"What's wrong with the code of a diagram, as a sentence, or nothing if it can be drawn"
-problem(code::AbstractString) = begin
+"What's wrong with the code of a diagram, as a sentence, or nothing if it can be drawn. `language` is as `diagram` has it."
+problem(code::AbstractString; language="") = begin
   length(problems) > 500 && empty!(problems)
-  get!(problems, code) do
-    made = diagram(code)
+  get!(problems, isempty(language) ? code : language * "\0" * code) do
+    made = diagram(code; language)
     made isa Problem ? sprint(showerror, made) : nothing
   end
 end
@@ -130,7 +138,11 @@ const EDITORS = Dict{String,Any}("flowchart" => flowchart_edits, "graph" => flow
   hovered::Any = nothing     # the Part under the mouse that a line can be drawn from, which shows its point
   on_point::Bool = false     # the mouse is on the point of the part that's hovered
   joining::Any = nothing     # while a line is dragged from a part's point: the part's kind and key, the tool that draws it, and where the mouse is in the picture
+  language::String = ""      # the kind of diagram, for code that doesn't start with it, like "d2". Empty reads it from the code.
 end
+
+"The word that says which kind of diagram `m` is: its language, or the first word of its code"
+kind(m::Mermaid) = isempty(m.language) ? kind(m.code) : m.language
 
 "`Mermaid(code)` draws the diagram that `code` describes"
 Mermaid(code::AbstractString; kwargs...) = Mermaid(; code=String(code), kwargs...)
@@ -138,7 +150,7 @@ Mermaid(code::AbstractString; kwargs...) = Mermaid(; code=String(code), kwargs..
 "The picture of the diagram, or the Problem with its code. It's made again when the theme's font changes."
 picture!(m::Mermaid, t::Theme) = begin
   key = (m.code, t.family, Float64(convert(px, sized(12pt, t)).value))
-  (m.made === nothing || m.made[1] != key) && (m.made = (key, diagram(m.code, family=key[2], size=key[3])))
+  (m.made === nothing || m.made[1] != key) && (m.made = (key, diagram(m.code, family=key[2], size=key[3], language=m.language)))
   m.made[2]
 end
 
@@ -246,6 +258,60 @@ outline!(path, s::Shape, u) = begin
     Skia.sk_path_line_to(path, flt(x + w), flt(y + h - r))
     Skia.sk_path_cubic_to(path, flt(x + w), flt(y + h - r + bulge), flt(x), flt(y + h - r + bulge), flt(x), flt(y + h - r))
     Skia.sk_path_close(path)
+  elseif k == :queue
+    # A drum on its side: an oval at each end
+    Skia.sk_path_add_rounded_rect(path, bounds(x, y, w, h), flt(0.5u), flt(h / 2), cw)
+  elseif k == :page
+    # A sheet with its top right corner folded down
+    f = min(0.8u, w / 3, h / 3)
+    polygon!(path, [(x, y), (x + w - f, y), (x + w, y + f), (x + w, y + h), (x, y + h)])
+  elseif k == :document
+    # A sheet whose bottom edge is a wave
+    a = min(0.35u, h / 6)
+    Skia.sk_path_move_to(path, flt(x), flt(y))
+    Skia.sk_path_line_to(path, flt(x + w), flt(y))
+    Skia.sk_path_line_to(path, flt(x + w), flt(y + h - a))
+    Skia.sk_path_cubic_to(path, flt(x + 0.75w), flt(y + h - 3a), flt(x + 0.25w), flt(y + h + a), flt(x), flt(y + h - a))
+    Skia.sk_path_close(path)
+  elseif k == :package
+    # A box with a tab on its top left
+    t, tw = min(0.6u, h / 4), min(0.4w, 4u)
+    polygon!(path, [(x, y), (x + tw, y), (x + tw, y + t), (x + w, y + t), (x + w, y + h), (x, y + h)])
+  elseif k == :step
+    # A chevron: one step of a process
+    m = min(0.35h, w / 4)
+    polygon!(path, [(x, y), (x + w - m, y), (x + w, y + h / 2), (x + w - m, y + h), (x, y + h), (x + m, y + h / 2)])
+  elseif k == :callout
+    # A box that something says, with a tail under it
+    t = min(0.7u, h / 3)
+    polygon!(path, [(x, y), (x + w, y), (x + w, y + h - t), (x + 0.45w, y + h - t), (x + 0.3w, y + h), (x + 0.3w, y + h - t), (x, y + h - t)])
+  elseif k == :stored_data
+    # Data that's kept: a round left side, and a right side that's round the other way
+    r = min(0.6u, w / 4)
+    Skia.sk_path_move_to(path, flt(x + r), flt(y))
+    Skia.sk_path_line_to(path, flt(x + w), flt(y))
+    Skia.sk_path_cubic_to(path, flt(x + w - 1.3r), flt(y + h / 3), flt(x + w - 1.3r), flt(y + 2h / 3), flt(x + w), flt(y + h))
+    Skia.sk_path_line_to(path, flt(x + r), flt(y + h))
+    Skia.sk_path_cubic_to(path, flt(x - 0.3r), flt(y + h), flt(x - 0.3r), flt(y), flt(x + r), flt(y))
+    Skia.sk_path_close(path)
+  elseif k == :person
+    # A head over shoulders, filling the box
+    rh = min(w, h) * 0.24
+    Skia.sk_path_add_oval(path, bounds(x + w / 2 - rh, y, 2rh, 2rh), cw)
+    top = y + 2rh + 0.05h
+    Skia.sk_path_add_rounded_rect(path, bounds(x, top, w, y + h - top), flt(0.45w), flt(0.45(y + h - top)), cw)
+  elseif k == :cloud
+    # Bumps round an oval
+    cx, cy, rx, ry = x + w / 2, y + h / 2, w / 2, h / 2
+    rim(a, s=1.0) = (cx + s * 0.86rx * cos(a), cy + s * 0.8ry * sin(a))
+    n = 7
+    Skia.sk_path_move_to(path, flt.(rim(0.0))...)
+    for i in 0:n-1
+      a0, a1 = 2pi * i / n, 2pi * (i + 1) / n
+      c1, c2, p = rim(a0 + 0.1, 1.38), rim(a1 - 0.1, 1.38), rim(a1)
+      Skia.sk_path_cubic_to(path, flt(c1[1]), flt(c1[2]), flt(c2[1]), flt(c2[2]), flt(p[1]), flt(p[2]))
+    end
+    Skia.sk_path_close(path)
   elseif k == :plain
     Skia.sk_path_add_rect(path, bounds(x, y, w, h), cw)
   else
@@ -267,6 +333,16 @@ details!(path, s::Shape, u) = begin
     Skia.sk_path_cubic_to(path, flt(x), flt(y + r + 4r / 3), flt(x + w), flt(y + r + 4r / 3), flt(x + w), flt(y + r))
   elseif s.kind == :double_circle
     Skia.sk_path_add_oval(path, bounds(x + 0.3u, y + 0.3u, w - 0.6u, h - 0.6u), Skia.SK_PATH_DIRECTION_CW)
+  elseif s.kind == :queue
+    # The near half of the oval at its right end
+    r = 0.5u
+    Skia.sk_path_move_to(path, flt(x + w - r), flt(y))
+    Skia.sk_path_cubic_to(path, flt(x + w - r - 4r / 3), flt(y), flt(x + w - r - 4r / 3), flt(y + h), flt(x + w - r), flt(y + h))
+  elseif s.kind == :page
+    f = min(0.8u, w / 3, h / 3)
+    Skia.sk_path_move_to(path, flt(x + w - f), flt(y))
+    Skia.sk_path_line_to(path, flt(x + w - f), flt(y + f))
+    Skia.sk_path_line_to(path, flt(x + w), flt(y + f))
   end
 end
 
@@ -498,12 +574,12 @@ end
 pictured(m::Mermaid) = begin
   m.made === nothing && return nothing
   (code, family, size), made = m.made
-  code == m.code || (m.made = ((m.code, family, size), diagram(m.code; family, size)))
+  code == m.code || (m.made = ((m.code, family, size), diagram(m.code; family, size, m.language)))
   m.made[2]
 end
 
 "How the kind of diagram that `m` shows is changed, or nothing for a kind that isn't"
-editor(m::Mermaid) = get(EDITORS, kind(m.code), nothing)
+editor(m::Mermaid) = get(EDITORS, kind(m), nothing)
 
 "True while the parts of `m` can be selected and changed"
 changes(m::Mermaid) = m.editing && editor(m) !== nothing && pictured(m) isa Picture
@@ -578,7 +654,7 @@ code that can be drawn. Returns true when the code changed.
 change!(m::Mermaid, code::AbstractString, picked=m.picked) = begin
   if code != m.code
     family, size = m.made === nothing ? ("Helvetica", 13.0) : m.made[1][2:3]
-    made = diagram(code; family, size)
+    made = diagram(code; family, size, m.language)
     made isa Problem && return false
     m.code = String(code)
     m.made === nothing || (m.made = ((m.code, family, size), made))
@@ -820,10 +896,13 @@ flow(code::AbstractString) = begin
   way == "LR" ? :right : way == "RL" ? :left : way == "BT" ? :up : :down
 end
 
+"The way that the lines of the diagram `m` go. A kind that an app adds can say it with a `flow` among its ways to change it."
+flow(m::Mermaid) = (ed = editor(m); ed !== nothing && hasproperty(ed, :flow) ? ed.flow(m.code)::Symbol : flow(m.code))
+
 "Where the point that a line is dragged from is on the part `p`: the middle of the side that the diagram's lines go out of"
 point_of(m::Mermaid, p::Part) = begin
   x, y, w, h = p.box
-  way = flow(m.code)
+  way = flow(m)
   way == :right ? (x + w, y + h / 2) : way == :left ? (x, y + h / 2) : way == :up ? (x + w / 2, y) : (x + w / 2, y + h)
 end
 
