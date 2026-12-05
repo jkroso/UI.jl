@@ -115,6 +115,29 @@ let w = Window(Page(), size=(300px, 100px))
   @test shape((50px, 50px)) == :arrow
 end
 
+# A node is told of a press that a node under it took, and not of one that came up to it
+@use "./draw" ontaken frame
+@use "github.com/jkroso/MiniFB.jl" KeyRelease
+const taken = Any[]
+@def mutable struct Pad <: SemanticUI
+  clicks::Int = 0
+  stops::Bool = false
+end
+describe(p::Pad) = Row(width(grow=GrowType.Grow), height(grow=GrowType.Grow), p.children...)
+onkey(p::Pad, ::KeyPress{Keys.mouse_left}) = (p.clicks += 1; p.stops ? handled : nothing)
+@def mutable struct Top <: SemanticUI end
+describe(t::Top) = Row(width(grow=GrowType.Grow), height(grow=GrowType.Grow), t.children...)
+ontaken(::Top, target, ::KeyPress{Keys.mouse_left}) = push!(taken, target)
+let inner = Pad(), mid = Pad(inner), w = Window(Top(mid), size=(100px, 100px))
+  frame(w)
+  press() = (w.mouse = typeof(w.mouse)(50px, 50px); onkey(w, KeyPress{Keys.mouse_left}(0, w)); onkey(w, KeyRelease{Keys.mouse_left}(0, w)))
+  press()
+  @test (inner.clicks, mid.clicks) == (1, 1) && isempty(taken)
+  mid.stops = true
+  press()
+  @test (inner.clicks, mid.clicks) == (2, 2) && taken == Any[inner]
+end
+
 # An event goes up through the semantic nodes until a handler returns `handled`
 @def mutable struct Clickable <: SemanticUI
   clicks::Int = 0

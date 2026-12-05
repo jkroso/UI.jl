@@ -1276,6 +1276,31 @@ emit(target::SemanticUI, event) = begin
   nothing
 end
 
+"""
+A node under `node` took the press `e` of a mouse button, so `node` never got
+the press. `target` is the node under the mouse. Each node above the one that
+took the press is told this way. A node that must know of each press on a part
+of it defines a method: an editor does, to hide its caret when a button in its
+page is pressed.
+"""
+ontaken(node, target, e) = nothing
+
+"Give the press `e` of a mouse button to `target` and the nodes above it, as `emit` does, and tell the nodes above the one that takes it"
+press(target::SemanticUI, e) = begin
+  node = target
+  while node !== nothing
+    took = on(node, e) === handled
+    node = semantic_parent(node)
+    took || continue
+    while node !== nothing
+      ontaken(node, target, e)
+      node = semantic_parent(node)
+    end
+    return handled
+  end
+  nothing
+end
+
 on(target::SemanticUI, e::KeyEvent) = onkey(target, e)
 on(target::SemanticUI, e::MouseMove) = onmouse(target, e)
 on(target::SemanticUI, e::Typed) = ontype(target, e)
@@ -1610,7 +1635,7 @@ route_key(w::Window, e) = begin
     target = hittest(w)
     if target !== nothing
       _captured[id] = target
-      emit(target, e)
+      press(target, e)
     end
   elseif is_mouse_release(e) && haskey(_captured, id)
     route_release(w, e)
@@ -1813,6 +1838,6 @@ onmouse(w::Window, e::MouseMove) = begin
   end
 end
 
-export draw, ui, hittest, emit, handled, rect, scene, clipboard, clipboard!, popup!, close_popup!, show_menu!, hide_menu!, show_tooltip!, hide_tooltip!, ishovered, cursor, open_url,
+export draw, ui, hittest, emit, handled, ontaken, rect, scene, clipboard, clipboard!, popup!, close_popup!, show_menu!, hide_menu!, show_tooltip!, hide_tooltip!, ishovered, cursor, open_url,
        invalidate_layout!, set_tool!, clear_tool!, window_tool, app_size, draw_tool, draw_tool_under, tool_input, tool_cursor, inside, offset!,
        frame_stats, FrameStats, semantic_source, viewport, redraw_in!, MouseScroll, Pinch, onpinch, placed!, click_starts!, click_ends!
