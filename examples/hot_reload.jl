@@ -28,7 +28,9 @@
 #   - A method you delete stays until you restart.
 #
 # Kip loads each file from its source here, not from its compiled caches, so that
-# each file has a module to load changes into. That makes starting slower.
+# each file has a module to load changes into. That makes starting slower. It
+# loads each repository from its own folder, as it is on your disk, and not from
+# a copy of its last commit, so a library with nothing to commit is watched too.
 
 const started = time()
 using Kip, Logging
@@ -37,6 +39,9 @@ import GLFW
 isempty(ARGS) && (println(stderr, "Give it an example to run: julia --project=. examples/hot_reload.jl examples/26_finder.jl"); exit(1))
 const entry = realpath(popfirst!(ARGS))
 ENV["KIP_FROZEN"] = "1"
+# Load each repository from its own folder, even one with nothing to commit,
+# since a snapshot of it in ~/.kip/refs isn't watched
+ENV["KIP_WORKTREE"] = "1"
 
 @use "github.com/jkroso/MiniFB.jl" => MiniFB
 
