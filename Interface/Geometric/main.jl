@@ -165,6 +165,16 @@ about `origin`, which is a part of its width and of its height from its top
 left: (0.5, 0.5) is its middle, and (0.5, 1.0) the middle of its bottom edge.
 `opacity` fades it and all that's in it as one picture. None of them changes
 the layout, and a click goes by where the container was laid out.
+
+A container with `above` is drawn after all the rest that's drawn with it, so
+it's over what comes after it in the layout. The containers that it's in
+don't cut it off, and their `rotate`, `scale` and `opacity` don't change it.
+It gets a click before the rest does. It still takes its room in the layout:
+to float it, put it in a place that takes none, and give it a least width
+and height, or the place squashes it:
+
+    Box(width(max=1px), height(max=1px), Alignment.Start, clip=true,
+        Box(width(min=80px), height(min=20px), above=true, offset_y=8px, label))
 """
 @abstract struct Container <: GeometricUI
   background::Background=Background()
@@ -185,6 +195,7 @@ the layout, and a click goes by where the container was laid out.
   scale::Float64=1.0
   origin::Tuple{Float64,Float64}=(0.5, 0.5)
   opacity::Float64=1.0
+  above::Bool=false
   name::String=""
 end
 

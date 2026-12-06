@@ -605,3 +605,24 @@ let hasty = Hasty(left=2), w = Window(hasty, size=(100px, 100px))
   frame(w)
   @test w.wake == 0.0
 end
+
+# A container that's above the rest is drawn over what comes after it, and the place that it's in doesn't cut it off.
+# This black bar hangs from a place 1px big in the top half, 50px down, over the white bottom half. It gets the click there.
+@def mutable struct HangingBar <: SemanticUI end
+describe(::HangingBar) = Box(width(min=60px), height(min=20px), background("black"))
+@def mutable struct BottomHalf <: SemanticUI end
+describe(::BottomHalf) = Box(width(100px), height(50px), background("white"))
+hanging(above) = Column(width(100px), height(100px), Alignment.Start,
+  Box(width(100px), height(50px), Alignment.Start,
+      Box(width(max=1px), height(max=1px), Alignment.Start, clip=true,
+          Box(width(min=60px), height(min=20px), Alignment.Start, above=above, offset_y=50px, HangingBar()))),
+  BottomHalf())
+let colour(pixels, x, y) = reinterpret(UInt32, pixels[y, x]) & 0x00ffffff
+  over, under = hanging(true), hanging(false)
+  @test colour(paint(over, (100px, 100px)), 30, 60) == 0
+  @test colour(paint(under, (100px, 100px)), 30, 60) == 0x00ffffff
+  @test hittest(describe(over, (100px, 100px)), (30px, 60px)) isa HangingBar
+  @test hittest(describe(under, (100px, 100px)), (30px, 60px)) isa BottomHalf
+  # Past the end of the bar, the click is the bottom half's
+  @test hittest(describe(over, (100px, 100px)), (80px, 60px)) isa BottomHalf
+end

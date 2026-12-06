@@ -354,6 +354,11 @@ end
 
 function draw_children(ctx, ui::ConcreteRect)
   for child in ui.children
+    # A child that's above the rest waits until the rest is drawn, out of the clip that it's in now
+    if is_above(child)
+      list = above_list(ctx)
+      list === nothing || (push!(list, child); continue)
+    end
     quick_reject(ctx, child) && continue
     draw(ctx, child.size, child)
   end
@@ -363,7 +368,44 @@ end
 transformed(c::Container) = c.rotate != 0 || c.scale != 1 || c.opacity < 1
 transformed(_) = false
 
+"True for a rectangle whose container says `above`: see `Container`"
+is_above(ui::ConcreteRect) = ui.from isa Container && ui.from.above
+is_above(_) = false
+
+"""
+For each canvas that a task is drawing on, the rectangles that are above the
+rest, which wait until the rest is drawn. The first `draw` on a canvas draws
+them at its end, in the order they came.
+"""
+above_stack() = get!(() -> Tuple{Any,Vector{ConcreteRect}}[], task_local_storage(), :ui_above)::Vector{Tuple{Any,Vector{ConcreteRect}}}
+
+"The list of rectangles above the rest on the canvas `ctx`, or nothing when no `draw` on it keeps one"
+above_list(ctx) = begin
+  stack = above_stack()
+  isempty(stack) || last(stack)[1] !== ctx ? nothing : last(stack)[2]
+end
+
 draw(ctx, size, ui::ConcreteRect) = begin
+  stack = above_stack()
+  (isempty(stack) || last(stack)[1] !== ctx) || return draw_here(ctx, size, ui)
+  list = ConcreteRect[]
+  push!(stack, (ctx, list))
+  try
+    draw_here(ctx, size, ui)
+    # One above the rest can have another in it, which goes on the end of the list
+    i = 0
+    while i < length(list)
+      i += 1
+      quick_reject(ctx, list[i]) || draw_here(ctx, list[i].size, list[i])
+    end
+  finally
+    pop!(stack)
+  end
+  nothing
+end
+
+"Draw a container where it was laid out, turned, grown and faded as it says"
+draw_here(ctx, size, ui::ConcreteRect) = begin
   from = ui.from
   transformed(from) || return draw_rect(ctx, size, ui)
   from.opacity <= 0 && return nothing
@@ -1207,17 +1249,34 @@ end
 inside(ui::ConcreteUI, (x, y)) =
   ui.left <= x <= ui.left + ui.width && ui.top <= y <= ui.top + ui.height && on_shape(ui.from, ui, (x, y))
 
-"Find the deepest SemanticUI node under the given position"
-hittest(ui::ConcreteRect, pos) = begin
+"Find the deepest SemanticUI node under the given position. A container that's above the rest has the first claim."
+hittest(ui::ConcreteRect, pos) = something(hit_above(ui, pos), hit_in(ui, pos), Some(nothing))
+hittest(::ConcreteText, pos) = nothing
+
+"The deepest SemanticUI node under `pos` in `ui`, with no first claim for a container that's above the rest"
+hit_in(ui::ConcreteRect, pos) = begin
   inside(ui, pos) || return nothing
   # Later children draw on top, so they get first claim on the cursor
   for child in Iterators.reverse(ui.children)
-    result = hittest(child, pos)
+    result = hit_in(child, pos)
     result !== nothing && return result
   end
   semantic_source(ui)
 end
-hittest(::ConcreteText, pos) = nothing
+hit_in(ui, pos) = hittest(ui, pos)
+
+"""
+The deepest SemanticUI node under `pos` in a container in `ui` that's above
+the rest, or nothing. The one drawn last is on top, so it's asked first.
+"""
+hit_above(ui::ConcreteRect, pos) = begin
+  for child in Iterators.reverse(ui.children)
+    child isa ConcreteRect || continue
+    result = hit_above(child, pos)
+    result !== nothing && return result
+  end
+  is_above(ui) ? hit_in(ui, pos) : nothing
+end
 
 """
 Find the SemanticUI node under the mouse cursor, or under `pos`. Inside a
