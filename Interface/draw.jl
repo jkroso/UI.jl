@@ -1476,21 +1476,45 @@ ishovered(node::SemanticUI) = begin
 end
 
 """
-The mouse cursor to show over a node: `:hand`, `:ibeam`, `:crosshair`,
-`:resize_x` (arrows that point left and right, for an edge that you drag) or
-`nothing` to leave it to the node's parent.
+The mouse cursor to show over a node: `:arrow`, `:hand`, `:ibeam`, `:crosshair`,
+`:resize_x`, `:resize_y`, `:resize_nwse`, `:resize_nesw`, `:resize_all`,
+`:not_allowed`, or `nothing` to leave it to the node's parent. Common aliases
+like `:pointer`, `:grab`, `:grabbing`, `:move`, `:ew`, `:ns`, `:ew_resize`, and
+`:ns_resize` are also accepted; unknown shapes fall back to `:arrow`.
 """
 cursor(::SemanticUI) = nothing
 
-const cursor_shapes = Dict(:arrow => GLFW.ARROW_CURSOR, :hand => GLFW.HAND_CURSOR,
-                           :ibeam => GLFW.IBEAM_CURSOR, :crosshair => GLFW.CROSSHAIR_CURSOR,
-                           :resize_x => GLFW.HRESIZE_CURSOR)
+const cursor_shapes = Dict(
+  :arrow => GLFW.ARROW_CURSOR,
+  :hand => GLFW.HAND_CURSOR,
+  :pointer => GLFW.HAND_CURSOR,
+  :grab => GLFW.HAND_CURSOR,
+  :grabbing => GLFW.HAND_CURSOR,
+  :ibeam => GLFW.IBEAM_CURSOR,
+  :crosshair => GLFW.CROSSHAIR_CURSOR,
+  :resize_x => GLFW.HRESIZE_CURSOR,
+  :ew => GLFW.HRESIZE_CURSOR,
+  :ew_resize => GLFW.HRESIZE_CURSOR,
+  :resize_y => GLFW.VRESIZE_CURSOR,
+  :ns => GLFW.VRESIZE_CURSOR,
+  :ns_resize => GLFW.VRESIZE_CURSOR,
+  :resize_nwse => GLFW.RESIZE_NWSE_CURSOR,
+  :nwse_resize => GLFW.RESIZE_NWSE_CURSOR,
+  :resize_nesw => GLFW.RESIZE_NESW_CURSOR,
+  :nesw_resize => GLFW.RESIZE_NESW_CURSOR,
+  :resize_all => GLFW.RESIZE_ALL_CURSOR,
+  :move => GLFW.RESIZE_ALL_CURSOR,
+  :not_allowed => GLFW.NOT_ALLOWED_CURSOR,
+)
 const _cursor_shape = Dict{UInt, Symbol}()
 
+cursor_shape(shape::Symbol) = get(cursor_shapes, shape, GLFW.ARROW_CURSOR)
+
 set_cursor!(w::Window, shape::Symbol) = begin
-  get(_cursor_shape, objectid(w), :arrow) == shape && return
-  _cursor_shape[objectid(w)] = shape
-  isempty(w.glfw) || (w.cursor = cursor_shapes[shape])
+  resolved = haskey(cursor_shapes, shape) ? shape : :arrow
+  get(_cursor_shape, objectid(w), :arrow) == resolved && return
+  _cursor_shape[objectid(w)] = resolved
+  isempty(w.glfw) || (w.cursor = cursor_shape(resolved))
 end
 
 update_hover!(w::Window, scene::ConcreteRect, pos=w.mouse) = begin
