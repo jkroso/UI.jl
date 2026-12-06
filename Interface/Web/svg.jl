@@ -513,23 +513,43 @@ end
 # The names of each drawing that's been drawn, so that they're found once (weak keys so detached roots are GC'd)
 const NAMED = WeakKeyDict{Element,Dict{String,Element}}()
 
-# Bounded LRU cache of 2x rasterized inline <svg> SkImages keyed by (element_id, look_id, pw, ph)
-const SVG_CACHE = Dict{Tuple{UInt,UInt,Int,Int},Tuple{Int,Ptr{Cvoid}}}()
+# Bounded LRU cache of 2x rasterized inline <svg> SkImages keyed by (element_id, look_id, gen, pw, ph)
+const SVG_CACHE = Dict{Tuple{UInt,UInt,Int,Int,Int},Tuple{Int,Ptr{Cvoid},Int}}()
 const SVG_CACHE_TICK = Ref(0)
+const SVG_CACHE_BYTES = Ref(0)
 const SVG_CACHE_MAX = 128
+const SVG_CACHE_MAX_BYTES = 32 * 1024 * 1024
+const SVG_GEN = WeakKeyDict{Element,Int}()
 const SVG_SAMPLING = Skia.sk_sampling_options_t(0, false, Skia.sk_cubic_resampler_t(0f0, 0f0), Skia.SK_FILTER_MODE_LINEAR, Skia.sk_mipmap_mode_t(0))
+const SVG_SAMPLING_REF = Ref(SVG_SAMPLING)
+const SVG_BLIT_PAINT = Ref{Ptr{Skia.sk_paint_t}}(C_NULL)
+
+"Bump the cached raster generation of the enclosing `<svg>` element when attributes mutate in-place."
+bump_svg!(el::Element) = begin
+  p = el
+  for _ in 1:16
+    p === nothing && return nothing
+    if p.tag == "svg"
+      SVG_GEN[p] = get(SVG_GEN, p, 0) + 1
+      return nothing
+    end
+    p = p.parent
+  end
+  nothing
+end
 
 "Release all cached inline SVG SkImages (call before sysimage serialization)."
 clear_cache!() = begin
-  for (_, ptr) in values(SVG_CACHE)
+  for (_, ptr, _) in values(SVG_CACHE)
     ptr == C_NULL || Skia.sk_image_unref(ptr)
   end
   empty!(SVG_CACHE)
   SVG_CACHE_TICK[] = 0
+  SVG_CACHE_BYTES[] = 0
   nothing
 end
 
-__init__() = (empty!(NAMED); empty!(SVG_CACHE); SVG_CACHE_TICK[] = 0; nothing)
+__init__() = (empty!(NAMED); empty!(SVG_CACHE); empty!(SVG_GEN); SVG_CACHE_TICK[] = 0; SVG_CACHE_BYTES[] = 0; SVG_BLIT_PAINT[] = C_NULL; nothing)
 
 """
 Draw the <svg> element `e` in the rectangle `(x, y, w, h)` of the canvas.
@@ -540,11 +560,12 @@ draw(canvas, e::Element, look, x, y, w, h) = begin
   # Cache small-to-medium inline SVGs at 2x resolution to avoid re-parsing paths/regexes at 60 Hz
   if w <= 512 && h <= 512
     pw, ph = max(1, round(Int, w * 2)), max(1, round(Int, h * 2))
-    key = (objectid(e), objectid(look), pw, ph)
+    gen = get(SVG_GEN, e, 0)
+    key = (objectid(e), objectid(look), gen, pw, ph)
     hit = get(SVG_CACHE, key, nothing)
     img = if hit !== nothing
       SVG_CACHE_TICK[] += 1
-      SVG_CACHE[key] = (SVG_CACHE_TICK[], hit[2])
+      SVG_CACHE[key] = (SVG_CACHE_TICK[], hit[2], hit[3])
       hit[2]
     else
       top = e
@@ -569,29 +590,42 @@ draw(canvas, e::Element, look, x, y, w, h) = begin
         end
       end
       if made != C_NULL
+        sz = pw * ph * 4
         SVG_CACHE_TICK[] += 1
-        SVG_CACHE[key] = (SVG_CACHE_TICK[], made)
-        if length(SVG_CACHE) > SVG_CACHE_MAX
+        SVG_CACHE[key] = (SVG_CACHE_TICK[], made, sz)
+        SVG_CACHE_BYTES[] += sz
+        while length(SVG_CACHE) > SVG_CACHE_MAX || (SVG_CACHE_BYTES[] > SVG_CACHE_MAX_BYTES && length(SVG_CACHE) > 1)
           oldest_k = key
           oldest_t = typemax(Int)
-          for (k, (t, _)) in SVG_CACHE
+          for (k, (t, _, _)) in SVG_CACHE
             k == key && continue
             t < oldest_t && (oldest_t = t; oldest_k = k)
           end
-          if oldest_k != key
-            _, old_ptr = pop!(SVG_CACHE, oldest_k)
-            old_ptr == C_NULL || Skia.sk_image_unref(old_ptr)
-          end
+          oldest_k == key && break
+          _, old_ptr, old_sz = pop!(SVG_CACHE, oldest_k)
+          SVG_CACHE_BYTES[] = max(0, SVG_CACHE_BYTES[] - old_sz)
+          old_ptr == C_NULL || Skia.sk_image_unref(old_ptr)
         end
       end
       made
     end
     if img != C_NULL
-      paint = Skia.sk_paint_new()
-      Skia.sk_paint_set_color(paint, 0xffffffff)
-      Skia.sk_paint_set_antialias(paint, true)
-      Skia.sk_canvas_draw_image_rect(canvas, img, rect(0, 0, pw, ph), rect(x, y, w, h), Ref(SVG_SAMPLING), paint, Skia.SRC_RECT_CONSTRAINT_FAST)
-      Skia.sk_paint_delete(paint)
+      if Threads.threadid() == 1
+        paint = SVG_BLIT_PAINT[]
+        if paint == C_NULL
+          paint = Skia.sk_paint_new()
+          Skia.sk_paint_set_color(paint, 0xffffffff)
+          Skia.sk_paint_set_antialias(paint, true)
+          SVG_BLIT_PAINT[] = paint
+        end
+        Skia.sk_canvas_draw_image_rect(canvas, img, rect(0, 0, pw, ph), rect(x, y, w, h), SVG_SAMPLING_REF, paint, Skia.SRC_RECT_CONSTRAINT_FAST)
+      else
+        paint = Skia.sk_paint_new()
+        Skia.sk_paint_set_color(paint, 0xffffffff)
+        Skia.sk_paint_set_antialias(paint, true)
+        Skia.sk_canvas_draw_image_rect(canvas, img, rect(0, 0, pw, ph), rect(x, y, w, h), SVG_SAMPLING_REF, paint, Skia.SRC_RECT_CONSTRAINT_FAST)
+        Skia.sk_paint_delete(paint)
+      end
       return nothing
     end
   end

@@ -47,8 +47,8 @@ normal(f::Font) = f.ascent + f.descent + f.gap
 const manager = Ref{Ptr{Skia.sk_font_mgr_t}}(C_NULL)
 const fonts = Dict{Tuple{String,Float64,Int,Bool,Float64},Font}()
 const faces = Dict{Tuple{String,Int,Bool,Float64},Ptr{Skia.sk_typeface_t}}()
-const variants = Dict{Tuple{Ptr{Skia.sk_typeface_t},Any,Float64},Ptr{Skia.sk_typeface_t}}()
-const made_for = Dict{Ptr{Skia.sk_typeface_t},Tuple{Any,Float64}}()   # the weight and the width that each face of `variants` was made for
+const variants = Dict{Tuple{Ptr{Skia.sk_typeface_t},Union{Int,Nothing},Float64},Ptr{Skia.sk_typeface_t}}()
+const made_for = Dict{Ptr{Skia.sk_typeface_t},Tuple{Union{Int,Nothing},Float64}}()   # the weight and the width that each face of `variants` was made for
 const sized = Dict{Tuple{Ptr{Skia.sk_typeface_t},Float64},Font}()
 const glyphs = Dict{Tuple{Ptr{Skia.sk_font_t},Char},Tuple{Font,UInt16,Float64}}()
 const stand_ins = Dict{Tuple{Char,Int,Bool},Ptr{Skia.sk_typeface_t}}()
@@ -166,12 +166,15 @@ web!(key::String, faces) = begin
 end
 
 "True when this computer has a font of the family `name`"
-has(name::AbstractString) = haskey(web, name) || get!(installed, name) do
-  set = Skia.sk_fontmgr_match_family(mgr(), name)
-  set == C_NULL && return false
-  n = Skia.sk_fontstyleset_get_count(set)
-  Skia.sk_fontstyleset_unref(set)
-  n > 0
+has(name::AbstractString) = haskey(web, name) || begin
+  length(installed) > 2048 && empty!(installed)
+  get!(installed, name) do
+    set = Skia.sk_fontmgr_match_family(mgr(), name)
+    set == C_NULL && return false
+    n = Skia.sk_fontstyleset_get_count(set)
+    Skia.sk_fontstyleset_unref(set)
+    n > 0
+  end
 end
 
 "The first of `families` that this computer has, or the font that a page with no font gets"
@@ -539,6 +542,7 @@ line or a tab is as wide as a space.
 advances(f::Font, s::AbstractString) = begin
   isempty(s) && return Float64[]
   str = s isa String ? s : String(s)
+  ncodeunits(str) > 256 && return _advances_raw(f, str, length(str))
   key = (f.raw, str)
   hit = get(ADVANCES_CACHE, key, nothing)
   hit !== nothing && return hit
@@ -551,6 +555,7 @@ end
 advances(f::Font, chars::Vector{Char}) = begin
   isempty(chars) && return Float64[]
   str = String(chars)
+  ncodeunits(str) > 256 && return _advances_raw(f, str, length(chars))
   key = (f.raw, str)
   hit = get(ADVANCES_CACHE, key, nothing)
   hit !== nothing && return hit

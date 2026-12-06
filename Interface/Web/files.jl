@@ -466,6 +466,7 @@ disk with a fresh response from its site.
 """
 forget!(f::Files; again=false, hard=false) = begin
   empty!(f.known); empty!(f.queue); empty!(f.checking)
+  delete!(REQUEST_BODIES, f)
   f.running, f.held = 0, 0
   now = time()
   (again || hard) && (f.since = now)
@@ -488,9 +489,12 @@ end
   f, page = L.files, L.page
   (path(address) === nothing || path(page) !== nothing) || return nothing
   if headers === nothing && uppercase(String(method)) == "GET" && body === nothing
-    ask!(f, address)
-    s = state(f, address)
-    return s == :there ? file(f, address).bytes : s == :coming ? :waiting : nothing
+    key = bare(address)
+    if !isempty(key) && !haskey(f.known, key)
+      ask!(f, address)
+    end
+    got = settle!(f, key)
+    return got isa Got ? got.bytes : got === nothing ? nothing : :waiting
   end
   hdrs = headers === nothing ? String[] : headers
   from = origin(page)

@@ -1764,7 +1764,25 @@ ring(x, y, w, h, radii, widths) = begin
   made
 end
 
+const PAINT_POOL = Ptr{Skia.sk_paint_t}[]
+
 with_paint(f, color::UInt32) = begin
+  if Threads.threadid() == 1
+    paint = isempty(PAINT_POOL) ? Skia.sk_paint_new() : pop!(PAINT_POOL)
+    Skia.sk_paint_reset(paint)
+    Skia.sk_paint_set_antialias(paint, true)
+    Skia.sk_paint_set_color(paint, color)
+    Skia.sk_paint_set_style(paint, Skia.sk_paint_style_t(0))
+    try
+      return f(paint)
+    finally
+      if length(PAINT_POOL) < 8
+        push!(PAINT_POOL, paint)
+      else
+        Skia.sk_paint_delete(paint)
+      end
+    end
+  end
   paint = Skia.sk_paint_new()
   Skia.sk_paint_set_antialias(paint, true)
   Skia.sk_paint_set_color(paint, color)
@@ -1901,13 +1919,44 @@ paint!(canvas, e::Edge) = begin
   x, y, w, h = e.x, e.y, e.w, e.h
   t, r, b, l = e.widths
   colors = ntuple(i -> shade(e, i), 4)
-  shown = [i for i in 1:4 if e.widths[i] > 0 && alpha(colors[i]) > 0]
-  isempty(shown) && return
-  plain = all(i -> e.styles[i] in (:solid, :inset, :outset), shown)
-  one = plain && all(i -> colors[i] == colors[shown[1]], shown)
+  mask = UInt8(0)
+  nshown = 0
+  first_shown = 0
+  plain = true
+  one = true
+  @inbounds for i in 1:4
+    if e.widths[i] > 0 && alpha(colors[i]) > 0
+      mask |= UInt8(1) << (i - 1)
+      nshown += 1
+      if first_shown == 0
+        first_shown = i
+      elseif colors[i] != colors[first_shown]
+        one = false
+      end
+      st = e.styles[i]
+      (st === :solid || st === :inset || st === :outset) || (plain = false)
+    end
+  end
+  nshown == 0 && return
+  one = one && plain
   if e.radii == SQUARE && plain
-    # Each side is a shape with slanted ends, so that two colours meet at a corner on a slant
-    for i in shown
+    # Fast path for single-side or uniform-color square borders: draw disjoint axis-aligned rects without SkPath allocations
+    if one
+      with_paint(colors[first_shown]) do paint
+        Skia.sk_paint_set_antialias(paint, false)
+        top_h = (mask & 0x01) != 0 ? t : 0.0
+        bot_h = (mask & 0x04) != 0 ? b : 0.0
+        mid_h = max(0.0, h - top_h - bot_h)
+        (mask & 0x01) != 0 && Skia.sk_canvas_draw_rect(canvas, rect(x, y, w, t), paint)
+        (mask & 0x04) != 0 && Skia.sk_canvas_draw_rect(canvas, rect(x, y + h - b, w, b), paint)
+        (mask & 0x02) != 0 && mid_h > 0 && Skia.sk_canvas_draw_rect(canvas, rect(x + w - r, y + top_h, r, mid_h), paint)
+        (mask & 0x08) != 0 && mid_h > 0 && Skia.sk_canvas_draw_rect(canvas, rect(x, y + top_h, l, mid_h), paint)
+      end
+      return
+    end
+    # Multi-color square border: each side is a trapezoid so two colors meet at corners on a slant
+    for i in 1:4
+      (mask & (UInt8(1) << (i - 1))) == 0 && continue
       pts = i == 1 ? ((x, y), (x + w, y), (x + w - r, y + t), (x + l, y + t)) :
             i == 2 ? ((x + w, y), (x + w, y + h), (x + w - r, y + h - b), (x + w - r, y + t)) :
             i == 3 ? ((x + w, y + h), (x, y + h), (x + l, y + h - b), (x + w - r, y + h - b)) :
@@ -1922,7 +1971,7 @@ paint!(canvas, e::Edge) = begin
     end
     return
   end
-  if one && length(shown) == 4
+  if one && nshown == 4
     if t == r == b == l && t <= min(w, h) / 2 && uniform_radii(e.radii) && e.radii[1] == e.radii[2] && e.radii[1] >= t
       # Uniform circular rounded border: draw directly with Skia's analytic GPU RRect stroke instead of SkPathOps + SoftwarePathRenderer
       rad = Float32(e.radii[1] - t / 2)
@@ -1940,7 +1989,8 @@ paint!(canvas, e::Edge) = begin
   end
   # Each side is drawn alone, cut to its part of the box: the line from each corner of the outside to the corner of the inside is where two sides meet
   mx, my = x + w / 2, y + h / 2
-  for i in shown
+  for i in 1:4
+    (mask & (UInt8(1) << (i - 1))) == 0 && continue
     # How far along the slanted lines the cut goes: to the middle of the box, or to where the two lines meet
     pts = if i == 1
       k = min((h / 2) / max(t, 1e-9), w / max(l + r, 1e-9))
@@ -2219,7 +2269,7 @@ function clear_gradient_cache!()
   nothing
 end
 
-__init__() = (empty!(GRADIENT_CACHE); empty!(GRADIENT_KEYS); nothing)
+__init__() = (empty!(GRADIENT_CACHE); empty!(GRADIENT_KEYS); empty!(PAINT_POOL); nothing)
 
 cached_gradient(g::Blend, tw::Float64, th::Float64, em::Float64) = begin
   smooth_large = g.kind != :linear && !g.again && tw * th >= 65_536

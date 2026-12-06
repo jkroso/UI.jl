@@ -39,7 +39,7 @@
 @use "./main" => Web
 @use "./live" => Live
 @use "./dom" document
-@use "./style" Clock
+@use "./style" Clock forget_clock!
 
 @def mutable struct View <: SemanticUI
   html::String = ""
@@ -95,7 +95,10 @@ page!(v::View) = begin
   # The page's time starts again for another page, and goes on for another width
   began = time()
   key = (want[1], v.base)
-  (v.showing === nothing || v.showing.key != key) && (v.showing = (; key, doc=document(v.html), clock=Clock(), since=time(), pictures=Web.Pictures(v.load)))
+  if v.showing === nothing || v.showing.key != key
+    release_showing!(v)
+    v.showing = (; key, doc=document(v.html), clock=Clock(), since=time(), pictures=Web.Pictures(v.load))
+  end
   at = max(0.0, began - v.showing.since)
   if v.made != want || Web.due(v.page, at)
     v.page = Web.page(v.showing.doc; wide=want[2], zoom=v.zoom, fit=v.fit, css=v.css, load=v.load, pictures=v.showing.pictures, high=v.high, base=v.base,
@@ -133,6 +136,16 @@ end
 describe(v::View) = (p = page!(v); Box(width(v.wide), height(px(p.tall))))
 
 draw(ctx, size, ui::ConcreteRect, v::View) = v.page === nothing || Web.draw(ctx, v.page; x=Float64(flt(ui.left)), y=Float64(flt(ui.top)))
+
+release_showing!(v::View) = begin
+  s = v.showing
+  s === nothing && return nothing
+  try Web.release(s.pictures) catch end
+  try forget_clock!(s.clock) catch end
+  try Web.forget_page!(s.clock) catch end
+  v.showing = nothing
+  nothing
+end
 
 "The point of the page that the mouse is over, or nothing"
 point(v::View) = begin
@@ -180,7 +193,8 @@ end
 "Read the page's HTML again and start its scripts again, as for another page"
 restart!(v::View) = begin
   v.live === nothing || (close(v.live); v.live = nothing)
-  v.started = v.showing = v.made = nothing
+  release_showing!(v)
+  v.started = v.made = nothing
   v
 end
 

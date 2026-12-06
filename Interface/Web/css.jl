@@ -377,7 +377,7 @@ Read the CSS of `text`, which is at `at`. `inrule` is true for what's in the
 block of a rule: its declarations are given back, and the rules in it are
 added to the sheet.
 """
-read!(sheet::Stylesheet, text::String, at::Scope; inrule=false) = begin
+read!(sheet::Stylesheet, text::AbstractString, at::Scope; inrule=false) = begin
   found = Declaration[]
   i, n = firstindex(text), lastindex(text)
   while i <= n
@@ -397,7 +397,7 @@ read!(sheet::Stylesheet, text::String, at::Scope; inrule=false) = begin
       continue
     end
     stop = closing(text, j, '{', '}')
-    block = String(SubString(text, nextind(text, j), prevind(text, min(stop, n + 1))))
+    block = SubString(text, nextind(text, j), prevind(text, min(stop, n + 1)))
     i = stop > n ? stop : nextind(text, stop)
     # A variable can hold a block: `--x: { ... }`
     if inrule && occursin(r"^--[^:{]*:\s*$", before)

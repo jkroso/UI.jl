@@ -63,8 +63,8 @@ end
 "How a context draws: what `save()` keeps and `restore()` brings back"
 mutable struct State
   m::Matrix
-  fill::Any                    # a colour, a Gradient or a Pattern
-  stroke::Any
+  fill::Union{UInt32,Gradient,Pattern}
+  stroke::Union{UInt32,Gradient,Pattern}
   wide::Float64                # of a line
   cap::Symbol                  # :butt, :round or :square
   join::Symbol                 # :miter, :round or :bevel
@@ -83,7 +83,8 @@ mutable struct State
   smooth::Bool                 # a picture that's made bigger is smoothed
 end
 State() = State(SAME, 0xff000000, 0xff000000, 1.0, :butt, :miter, 10.0, Float32[], 0.0, 1.0, 3, font(["sans-serif"], 10.0), :start, :alphabetic, 0x00000000, 0.0, 0.0, 0.0, true)
-Base.copy(s::State) = State((getfield(s, f) for f in fieldnames(State))...)
+Base.copy(s::State) = State(s.m, s.fill, s.stroke, s.wide, s.cap, s.join, s.miter, isempty(s.dash) ? s.dash : copy(s.dash),
+                            s.phase, s.alpha, s.blend, s.font, s.align, s.base, s.shadow, s.blur, s.dx, s.dy, s.smooth)
 
 "A path that's being made"
 mutable struct Shape

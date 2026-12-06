@@ -55,6 +55,7 @@ using Base.ScopedValues: ScopedValue, with
 @use "./style" => StyleMod
 @use "./style" alpha Clock events! px isauto NO_Z
 @use "./paint" => Paint
+@use "./svg" => SvgMod
 @use "./script" => JS
 @use "./script" Scripts ScriptError
 @use "./main" Page Pictures page moving due retry! forget_page! release
@@ -94,7 +95,7 @@ live(html::AbstractString; wide=700, zoom=1.0, load=src -> nothing, pictures=Pic
   doc = document(html; comments=true)
   StyleMod.track!(doc.root)
   options = (; wide, zoom, load, css=css * WITH_SCRIPTS, fit, widest, high, base, clock=Clock(), dark)
-  l = Live(doc, Scripts(doc; load, base, say, limit, go, allowed, has_parent), options, pictures, nothing, IdDict{Element,Vector{Tuple{Float64,Float64,Float64,Float64,Bool}}}(), IdDict{Element,Box}(),
+  l = Live(doc, Scripts(doc; load, pictures, base, say, limit, go, allowed, has_parent), options, pictures, nothing, IdDict{Element,Vector{Tuple{Float64,Float64,Float64,Float64,Bool}}}(), IdDict{Element,Box}(),
            0.0, nothing, true, nothing, nothing, false, false, 0.0)
   s = l.scripts
   s.scroll = (y...) -> isempty(y) ? l.scroll : scroll!(l, y[1])
@@ -437,6 +438,7 @@ function try_composite!(l::Live)
     for (el, k, val) in svg_dirty
       st = get(svg_look, el, nothing)
       st === nothing && return false
+      SvgMod.bump_svg!(el)
       if val === nothing
         if haskey(st.vars, k)
           st.vars = copy(st.vars)

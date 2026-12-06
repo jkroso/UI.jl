@@ -3420,11 +3420,14 @@ const EVERY_PART = Symbol[f for f in fieldnames(Style) if f != :vars]
 const PARTS = Dict{String,Vector{Symbol}}()
 
 "The parts of a style that the property `name` changes: all of them for `all`"
-parts_of(name::AbstractString) = name == "all" ? EVERY_PART : get!(PARTS, name) do
-  haskey(PROPS, name) && return Symbol[PROPS[name].field]
-  haskey(SEVERAL, name) && return SEVERAL[name]
-  longer = try longhands!(Pair{String,String}[], name, "initial") catch; Pair{String,String}[] end
-  unique!(Symbol[PROPS[n].field for (n, _) in longer if haskey(PROPS, n)])
+parts_of(name::AbstractString) = name == "all" ? EVERY_PART : begin
+  length(PARTS) > 512 && empty!(PARTS)
+  get!(PARTS, name) do
+    haskey(PROPS, name) && return Symbol[PROPS[name].field]
+    haskey(SEVERAL, name) && return SEVERAL[name]
+    longer = try longhands!(Pair{String,String}[], name, "initial") catch; Pair{String,String}[] end
+    unique!(Symbol[PROPS[n].field for (n, _) in longer if haskey(PROPS, n)])
+  end
 end
 
 "The name that CSS has for the part `field` of a style, for the side of it that differs between `old` and `new`"
@@ -4322,6 +4325,7 @@ untrack!(root::Element) = begin
   delete!(TRACKED_SELF, root)
   delete!(TRACKED_ATTRS, root)
   delete!(TRACKED_CHILDREN, root)
+  empty!(LAST_CLEAN_ROOTS)
   nothing
 end
 
@@ -4669,6 +4673,7 @@ forget_clock!(k::Clock) = begin
   delete!(ACTIVE_SHOWN, k)
   delete!(ACTIVE_ANIMS, k)
   delete!(PENDING_ANIMS, k)
+  empty!(LAST_CLEAN_ROOTS)
   nothing
 end
 

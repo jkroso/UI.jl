@@ -175,7 +175,7 @@ const HAS_PARENT = WeakKeyDict{Scripts,Bool}()
 const ON_POST_PARENT = WeakKeyDict{Scripts,Function}()
 const ON_POST_FRAME = WeakKeyDict{Scripts,Function}()
 
-Scripts(doc::Document; load=address -> nothing, base="", say=(level, text) -> nothing, limit=10,
+Scripts(doc::Document; load=address -> nothing, pictures=nothing, base="", say=(level, text) -> nothing, limit=10,
         place=e -> NTuple{4,Float64}[], at=(x, y) -> nothing, computed=(e, name) -> nothing, window=() -> (1024.0, 768.0),
         scroll=(y...) -> 0.0, go=nothing, focused=e -> nothing, allowed=address -> true, has_parent::Bool=false) = begin
   s = Scripts(Context(; limit), doc, Dict{Int,Node}(), IdDict{Node,Int}(), 0, 0, false, Tuple{Symbol,String}[], say, load, String(base),
@@ -199,7 +199,7 @@ Scripts(doc::Document; load=address -> nothing, base="", say=(level, text) -> no
   end
   JS.unhandled!(s.js, s.hooks["rejected"])
   # A <canvas> that a script can draw on: see context.jl
-  s.hooks["ending"] = Drawing.start!(s.js; node=id -> element(s, id), load=address -> s.load(resolve(home(s), address)), now=() -> time() - s.started, changed=() -> (s.changed = true; s.full_changed = true; VISUAL_DIRTY[s] = true))
+  s.hooks["ending"] = Drawing.start!(s.js; node=id -> element(s, id), load=address -> s.load(resolve(home(s), address)), pictures, now=() -> time() - s.started, changed=() -> (s.changed = true; s.full_changed = true; VISUAL_DIRTY[s] = true))
   s
 end
 
@@ -1038,10 +1038,10 @@ True while a script of the page has the mouse to itself, since it asked with
 `requestPointerLock`. Each event of the mouse goes to the element that asked
 then, and the page hears of no element that the mouse is over.
 """
-locked(s::Scripts) = guarded(() -> s.hooks["locked"](), s, 0) != 0
+locked(s::Scripts) = haskey(s.hooks, "locked") && guarded(() -> s.hooks["locked"](), s, 0) != 0
 
 "Take the mouse back from the script that has it to itself, as Esc does. The page hears `pointerlockchange`."
-unlock!(s::Scripts) = (guarded(() -> s.hooks["unlock"](), s); flush!(s); nothing)
+unlock!(s::Scripts) = (haskey(s.hooks, "unlock") && (guarded(() -> s.hooks["unlock"](), s); flush!(s)); nothing)
 
 "Select the option `option` in the `<select>` `list`, keeping the JS DOM mirror in sync"
 select!(s::Scripts, list::Element, option::Element) = (guarded(() -> s.hooks["select"](number(s, list), number(s, option)), s); flush!(s); nothing)

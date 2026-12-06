@@ -902,6 +902,8 @@ split!(L::Liner) = begin
 end
 
 "End the line. A line with nothing in it is no line, unless a <br> ends it."
+const ZERO_WIDTH = Float64[0.0]
+
 newline!(L::Liner; forced=false) = begin
   L.marks === nothing || push!(L.marks, NTuple{2,Float64}[])
   ps = L.cur
@@ -912,7 +914,7 @@ newline!(L::Liner; forced=false) = begin
     if ps[k].space
       used -= ps[k].width
       ps[k].width = 0.0
-      fill!(ps[k].widths, 0.0)
+      ps[k].widths = length(ps[k].widths) == 1 ? ZERO_WIDTH : zeros(Float64, length(ps[k].widths))
     end
     k -= 1
   end
@@ -1085,6 +1087,7 @@ text!(L::Liner, t::Box) = begin
   gap = space(f) + ls + ws
   # During extent measurement (except `min` with `overflow-wrap: anywhere`), we only need word widths, not per-character arrays
   thin = L.measure == :max || (L.measure == :min && s.wrap != :anywhere)
+  space_widths = thin ? EMPTY_WIDTHS : Float64[gap]
   chars = thin ? EMPTY_CHARS : Char[]
   widths = thin ? EMPTY_WIDTHS : Float64[]
   word_w = 0.0
@@ -1119,7 +1122,7 @@ text!(L::Liner, t::Box) = begin
           end
           word_w = 0.0; has_chars = false
         end
-        q = Piece{Box}(:text, t, SPACE_CHARS, thin ? EMPTY_WIDTHS : Float64[gap], gap, 0.0, 0.0, true, i - 1)
+        q = Piece{Box}(:text, t, SPACE_CHARS, space_widths, gap, 0.0, 0.0, true, i - 1)
         if wrap
           commit!(L)
           push!(L.cur, q)
@@ -1150,7 +1153,7 @@ text!(L::Liner, t::Box) = begin
             word_w = 0.0; has_chars = false
           end
           commit!(L)
-          push!(L.cur, Piece{Box}(:text, t, SPACE_CHARS, thin ? EMPTY_WIDTHS : Float64[w], w, 0.0, 0.0, true, i - 1))
+          push!(L.cur, Piece{Box}(:text, t, SPACE_CHARS, w == gap ? space_widths : (thin ? EMPTY_WIDTHS : Float64[w]), w, 0.0, 0.0, true, i - 1))
           L.curw += w
           L.content = true
         else
@@ -1479,7 +1482,7 @@ justify!(line::Line{Box}) = begin
     q.x += shift
     if i in gaps
       q.width += extra
-      q.widths[end] += extra
+      q.widths = length(q.widths) == 1 ? Float64[q.widths[1] + extra] : (ws = copy(q.widths); ws[end] += extra; ws)
       shift += extra
     end
   end

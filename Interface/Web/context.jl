@@ -725,8 +725,8 @@ Gives a function of the script. Call it with "animationend" or
 seconds it took, just before that event is told to the page: the event then
 says those.
 """
-start!(js::Context; node, load=address -> nothing, now=() -> 0.0, changed=() -> nothing) = begin
-  pictures = Pictures(load)
+start!(js::Context; node, load=address -> nothing, pictures=nothing, now=() -> 0.0, changed=() -> nothing) = begin
+  pictures = pictures === nothing ? Pictures(load) : pictures
   # Skia's picture of an element that a canvas can draw, with how wide and how high it is, or nothing
   picture(e::Element) = begin
     if e.tag == "canvas"
