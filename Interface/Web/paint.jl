@@ -1658,16 +1658,42 @@ end
 """
 The one colour that the page shows along the line `y` px down it, or nothing.
 It's looked at in five points across the page, and it's the colour of three
-or more of them. A point under a picture, a gradient or a drawing has no one
-colour. `under` is what shows where the page draws nothing. What's turned
-or skewed is left out, and so is text, which is too thin to colour the line.
+or more of them: see `colours_seen`. `under` is what shows where the page
+draws nothing.
 """
 edge_colour(l::List, y; under=0xffffffff) = begin
-  at = Float64(y) + 0.5
   xs = [l.wide * k / 4 for k in 0:4]
   xs[1], xs[end] = 0.5, l.wide - 0.5
+  one_colour(colours_seen(l, [(x, 0.0) for x in xs], y; under))
+end
+
+"""
+The one colour that the page shows down its left edge, from `from` to `to` px
+down the view, when the view's top is `top` px down the page, or nothing. It's
+looked at in five points down the edge, as `edge_colour` looks across the page.
+"""
+side_colour(l::List, top, from, to; under=0xffffffff) =
+  one_colour(colours_seen(l, [(0.5, from + max(0.0, to - from - 1) * k / 4) for k in 0:4], top; under))
+
+"The colour of three or more of the five colours `seen`, or nothing"
+one_colour(seen) = begin
+  for c in unique(seen)
+    c !== nothing && count(==(c), seen) >= 3 && return c
+  end
+  nothing
+end
+
+"""
+The colour that the page shows at each of the `points`, each an x across the
+page and a y down the view, whose top is `top` px down the page. A point under
+a picture, a gradient or a drawing has no one colour, and is nothing. `under`
+is what shows where the page draws nothing. What's turned or skewed is left
+out, and so is text, which is too thin to colour a point. What's fixed in the
+view is where the view has it.
+"""
+colours_seen(l::List, points, top; under=0xffffffff) = begin
   base = over(under, l.background)
-  seen = Union{UInt32,Nothing}[base for _ in xs]
+  seen = Union{UInt32,Nothing}[base for _ in points]
   m = SAME
   moves = NTuple{6,Float64}[]
   shares = Float64[1.0]          # how much of each piece that's drawn as one shows
@@ -1694,19 +1720,16 @@ edge_colour(l::List, y; under=0xffffffff) = begin
       isempty(cuts) || pop!(cuts)
     elseif i isa Fill || i isa Backing || i isa Picture || i isa Sketch || i isa Moving || i isa Drawing || i isa Widget
       r = placed_area(m, i.x, i.y, i.w, i.h)
-      sample = pinned > 0 ? 0.5 : at
-      (r === nothing || !(r[2] <= sample < r[2] + r[4])) && continue
+      r === nothing && continue
       share = i isa Fill ? alpha(i.color) * shares[end] : 0.0
-      for (k, x) in enumerate(xs)
-        (r[1] <= x < r[1] + r[3] && all(c -> c[1] <= x < c[1] + c[3] && c[2] <= sample < c[2] + c[4], cuts)) || continue
+      for (k, (x, y)) in enumerate(points)
+        at = (pinned > 0 ? Float64(y) : Float64(top) + y) + 0.5
+        (r[2] <= at < r[2] + r[4] && r[1] <= x < r[1] + r[3] && all(c -> c[1] <= x < c[1] + c[3] && c[2] <= at < c[2] + c[4], cuts)) || continue
         seen[k] = !(i isa Fill) ? nothing : share >= 1 ? i.color | 0xff000000 : seen[k] === nothing ? nothing : over(seen[k], i.color, share)
       end
     end
   end
-  for c in unique(seen)
-    c !== nothing && count(==(c), seen) >= 3 && return c
-  end
-  nothing
+  seen
 end
 
 "The rectangle `(x, y, w, h)` where the move `m` puts it, or nothing when `m` turns or skews it"

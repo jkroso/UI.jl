@@ -16,6 +16,7 @@
 #     page_now(b)                          # the address that was asked for the page that shows, or that's on its way
 #     scroll!(b, 400)                      # put the top of the window 400 px down the page
 #     tint(b)                              # the colour of the page for a bar over it, or nothing
+#     side_colour(b, from, to)             # the colour down the page's left edge, or nothing
 #
 # In place of an address, `html` is the HTML of a page to show, and `base` is
 # the address that the addresses in it are from. That page has a place among
@@ -407,6 +408,18 @@ top edge of what shows. Nothing before the page shows, and when its top edge
 has no one colour. See `Web.tint`.
 """
 tint(b::Browser) = (p = b.view.page; p === nothing ? nothing : Web.tint(p, scrolled(b)))
+
+"""
+The one colour that the page shows down its left edge, from `from` to `to` px
+down the view, or nothing: before the page shows, and where the edge has no
+one colour, like a picture there. See `Paint.side_colour`.
+"""
+side_colour(b::Browser, from, to) = begin
+  p = b.view.page
+  p === nothing && return nothing
+  z = p.zoom
+  Web.Paint.side_colour(p.list, scrolled(b) / z, from / z, to / z)
+end
 
 describe(b::Browser) = begin
   v = b.view
