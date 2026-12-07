@@ -8,7 +8,7 @@
 @use "github.com/jkroso/MiniFB.jl" Window Keys KeyPress KeyRelease Typed onkey ontype onscroll
 @use "github.com/jkroso/Font.jl/units" px
 @use "github.com/jkroso/UI.jl" padding background border shadow Shadow BorderSide BorderStyle Radius rgb pt mm px Container Box Stack Column Row Scroll ScrollbarMode scroll_into_view! Image Wedge Text TextAlign width height GrowType Alignment radius rect clipboard popups frame save_png
-@use "github.com/jkroso/UI.jl/Interface/testing" click! move! press! type! holding
+@use "github.com/jkroso/UI.jl/Interface/testing" click! move! press! type! holding pixels
 @use "../web/dom" document Element attr
 @use "../web/form" => Forms
 @use "../web/files" => Fetch
@@ -575,6 +575,29 @@ end
   press!(w, Keys.c, Keys.cmd)
   @test clipboard(w) == "in a"
   close(w)
+end
+
+@testset "a selection of several lines is one shape with round corners" begin
+  b = Browser(html="""<!DOCTYPE html><body style="margin:0;background:white;font:16px/30px sans-serif">
+    <p style="margin:0;width:150px">One two three four five six seven eight nine ten</p></body>""", wide=300px, high=200px)
+  w = Window(b, size=(300px, 200px))
+  frame(w); frame(w)
+  Browsers.select_all!(b)
+  frame(w)
+  m = Select.marks(b.view.page.words, Browsers.selection(b)...)
+  @test length(m) >= 2
+  (x1, y1, _, t1), (_, y2, _, _) = m[1], m[2]
+  path = joinpath(mktempdir(), "lines.png")
+  save_png(path, w)
+  shot(w, "web-browser-selected-lines.png")
+  ps = pixels(path)
+  k = size(ps, 2) / 300   # the picture's pixels to a px of the window
+  colour(x, y) = (p = ps[ceil(Int, y * k), ceil(Int, x * k)]; (Int(p >> 16 & 0xff), Int(p >> 8 & 0xff), Int(p & 0xff)))
+  white = (255, 255, 255)
+  # The space between the first two lines is filled, so the lines join
+  @test y2 > y1 + t1 && colour(x1 + 10, (y1 + t1 + y2) / 2) != white
+  # The top left corner is round: its very corner isn't filled, and a little in from it is
+  @test colour(x1 + 0.5, y1 + 0.5) == white && colour(x1 + 0.5, y1 + 8) != white
 end
 
 @testset "a game that has the mouse and the keys" begin

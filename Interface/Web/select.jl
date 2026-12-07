@@ -9,6 +9,7 @@
 #     a = place(ws, x, y)            # the place nearest a point of the page
 #     copied(ws, a, b)               # the words between two places, as they're copied
 #     marks(ws, a, b)                # where the page draws them: a rectangle for each line
+#     joined(ws, a, b)               # those rectangles grown to meet the lines above and below
 #     word(ws, a), paragraph(ws, a)  # the places round the word or the paragraph at a place
 #     over_words(ws, x, y)           # true over a letter
 #     letter_count(ws)               # the place at the end of the words
@@ -102,8 +103,10 @@ rectangle for each line, as the left, the top, how wide and how tall it is,
 in px. The words of a line that are in more than one piece, like a word in
 bold, are one rectangle. Two cells of a row of a table are two. Each is cut
 to where its words can be seen, and words that can't be seen have none.
+With `starts`, what goes before the first words of each rectangle when
+they're copied is added to it: `""` for a line that the words wrap onto.
 """
-marks(ws, a, b) = begin
+marks(ws, a, b; starts=nothing) = begin
   a, b = minmax(a, b)
   out = NTuple{4,Float64}[]
   for w in ws
@@ -121,6 +124,38 @@ marks(ws, a, b) = begin
       end
     end
     push!(out, (left, top, right - left, bottom - top))
+    starts === nothing || push!(starts, w.before)
+  end
+  out
+end
+
+"""
+Where the page draws the words of `ws` between the places `a` and `b`, as
+the left, top, right and bottom of a rectangle for each line, with each line
+grown to meet the next where the two are one shape. See `joined(ms)`.
+"""
+joined(ws, a, b) = (starts = String[]; ms = marks(ws, a, b; starts); joined(ms; wraps=isempty.(starts)))
+
+"""
+The rectangles `ms` of `marks`, as their left, top, right and bottom, each one
+grown to meet the next one where that's the line under it. The space between
+the two is shared between them, so that a selection of several lines can be
+drawn as one shape. `wraps` says of each rectangle whether it's a line that
+the words wrap onto: it always meets the line above it. A new block, like a
+paragraph, or a line after a `<br>`, meets it only when the space between
+them is less than half as tall as the lines, as lines of a paragraph are.
+The space between two paragraphs, or round a picture, stays.
+"""
+joined(ms; wraps=fill(true, length(ms))) = begin
+  out = [(x, y, x + across, y + tall) for (x, y, across, tall) in ms]
+  for i in 2:length(out)
+    (l1, t1, r1, b1), (l2, t2, r2, b2) = out[i-1], out[i]
+    # The next line is below this one, and some of it is under it
+    (t2 > t1 && b2 > b1 && l2 < r1 && r2 > l1) || continue
+    (wraps[i] || t2 - b1 < min(b1 - t1, b2 - t2) / 2) || continue
+    middle = (b1 + t2) / 2
+    out[i-1] = (l1, t1, r1, middle)
+    out[i] = (l2, middle, r2, b2)
   end
   out
 end

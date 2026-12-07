@@ -89,6 +89,7 @@
 @use "./entities" entities
 @use "./view" View page! refresh! restart!
 @use "./select" => Select
+@use "../selection_shape" fill_joined
 @use "./dom" Element document attr text
 @use "./url" resolve
 
@@ -486,19 +487,12 @@ draw(ctx, size, ui::ConcreteRect, b::Browser) = begin
     # The page's words that are selected, in grey while the keyboard is elsewhere, as a browser shows them. A view that
     # only shows the page shows no selection.
     colour = focused(b) ? SELECTED : ASIDE
-    if b.active
-      for (x, y, across, tall) in Select.marks(p.words, selection(b)...)
-        s - tall <= y <= s + high && patch(ctx, left + x, top - s + y, across, tall, colour)
-      end
-    end
+    # Its lines are one shape with round corners, as a selection in Ladder's own pages is.
+    b.active && fill_joined(ctx, shown_marks(Select.joined(p.words, selection(b)...), left, top - s, s, s + high), colour)
     if e !== nothing && focused(b)
       stops = caret_stops(b, e)
       lo, hi = extrema((clamp(b.caret, 0, length(stops) - 1), clamp(b.anchor, 0, length(stops) - 1)))
-      # Each character that's selected is marked from the place before it to the place after it
-      for k in lo:hi-1
-        (x0, y0, tall), (x1, y1, _) = stops[k+1], stops[k+2]
-        y0 == y1 && x1 > x0 && patch(ctx, left + x0, top - s + y0, x1 - x0, tall, SELECTED)
-      end
+      fill_joined(ctx, shown_marks(Select.joined(field_marks(stops, lo, hi)), left, top - s), SELECTED)
       if lo == hi && (time() - b.touched < 0.5 || mod(time() - b.touched - 0.5, 1.0) < 0.5)
         x, y, tall = stops[lo+1]
         patch(ctx, left + x - 0.75, top - s + y, 1.5, tall, ink(b, e))
@@ -515,6 +509,33 @@ draw(ctx, size, ui::ConcreteRect, b::Browser) = begin
       patch(ctx, left, top, wide * (1 - exp(-(time() - b.coming.since + 0.15) / 1.5)), 2, COMING)
     end
   end
+end
+
+"""
+The rectangles `rs` of what's selected, as their left, top, right and bottom,
+moved by `(dx, dy)` to where the window shows them. The ones that are all
+above `from` or below `to` in the page are left out.
+"""
+shown_marks(rs, dx, dy, from=-Inf, to=Inf) = [(l + dx, t + dy, r + dx, b + dy) for (l, t, r, b) in rs if b >= from && t <= to]
+
+"""
+The rectangles over the letters `lo` to `hi` of a field whose caret can stop at
+`stops`: one for each line, as its left, its top, how wide and how tall it is.
+Each letter is marked from the place before it to the place after it.
+"""
+field_marks(stops, lo, hi) = begin
+  out = NTuple{4,Float64}[]
+  for k in lo:hi-1
+    (x0, y0, tall), (x1, y1, _) = stops[k+1], stops[k+2]
+    (y0 == y1 && x1 > x0) || continue
+    if !isempty(out) && out[end][2] == y0
+      l, t, across, high = out[end]
+      out[end] = (min(l, x0), t, max(l + across, x1) - min(l, x0), max(high, tall))
+    else
+      push!(out, (x0, y0, x1 - x0, tall))
+    end
+  end
+  out
 end
 
 "The point of the page that the mouse is over, or that's at the point `at` of the window, in px of the page as it's drawn, or nothing"
