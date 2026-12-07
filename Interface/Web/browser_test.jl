@@ -598,6 +598,31 @@ end
   @test y2 > y1 + t1 && colour(x1 + 10, (y1 + t1 + y2) / 2) != white
   # The top left corner is round: its very corner isn't filled, and a little in from it is
   @test colour(x1 + 0.5, y1 + 0.5) == white && colour(x1 + 0.5, y1 + 8) != white
+  close(w)
+end
+
+@testset "selecting in one column doesn't flicker to the other, and hidden words aren't selected" begin
+  b = Browser(html="""<!DOCTYPE html><body style="margin:0;font:16px/28px sans-serif">
+    <div style="display:grid;grid-template-columns:180px 180px;gap:40px">
+      <div><p style="margin:0">First line of the left column wraps onto several lines here so the mouse crosses the space between them.</p></div>
+      <div style="padding-top:14px">
+        <p style="margin:0">Visible words on the right hand side staggered against the left.</p>
+        <p style="margin:0;visibility:hidden">Invisible text <span style="visibility:visible">shown inside</span></p>
+      </div>
+    </div></body>""", wide=420px, high=240px)
+  w = Window(b, size=(420px, 240px))
+  frame(w); frame(w)
+  ws = b.view.page.words
+  all_text = Select.copied(ws, 0, Select.letter_count(ws))
+  # visibility: hidden text is not part of the page's selectable words, while a visibility: visible child is
+  @test !occursin("Invisible text", all_text) && occursin("shown inside", all_text)
+  left_ws = filter(p -> p.edges[1] < 200, ws)
+  @test length(left_ws) >= 3
+  left_end = left_ws[end].from + length(left_ws[end].letters)
+  x = (left_ws[1].edges[1] + left_ws[1].edges[end]) / 2
+  # Sweeping down the left column across every line-height gap never jumps to the right column
+  @test all(Select.place(ws, x, y) <= left_end for y in range(left_ws[1].top, left_ws[end].top + left_ws[end].tall, step=1.0))
+  close(w)
 end
 
 @testset "a game that has the mouse and the keys" begin

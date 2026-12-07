@@ -1575,13 +1575,13 @@ inside!(l::List, b::Box, x, y, cx, cy) = begin
         end
       elseif q.kind == :text && !isempty(q.chars)
         t = q.box.style
+        (t.visible && t.size > 0) || continue
         f = font(t.family, t.size, t.weight, t.italic, t.stretch)
         has_pos = pos_stack !== nothing && !isempty(pos_stack)
         dx, dy = has_pos ? (pos_stack[end][3], pos_stack[end][4]) : (0.0, 0.0)
         px0, base = cx + q.x + dx, cy + q.y + dy
         top, tall = base - f.ascent, f.ascent + f.descent
         words!(l, line, q, px0, top, tall)
-        (t.visible && t.size > 0) || continue
         ink = t.textfill == CURRENT ? t.color : t.textfill
         if !has_pos
           emit_text_piece!(l, t, f, q, px0, base, ink, line_glyph_floor)

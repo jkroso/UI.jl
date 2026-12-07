@@ -53,23 +53,67 @@ sees(w, x, y) = w.seen[1] <= x <= w.seen[3] && w.seen[2] <= y <= w.seen[4]
 "True when the words `w` are in the same line as words whose top is `top` and that are `tall`: when most of the shorter is level with the other"
 level(w, top, tall) = min(w.top + w.tall, top + tall) - max(w.top, top) > min(w.tall, tall) / 2
 
+"How far `v` is outside the span `lo` to `hi`, or 0 inside it"
+outside(v, lo, hi) = v < lo ? lo - v : max(0.0, v - hi)
+
+"The rectangle of the words `w` that can be seen: their left, top, right and bottom"
+visible_box(w) = (max(w.edges[1], w.seen[1]), max(w.top, w.seen[2]), min(w.edges[end], w.seen[3]), min(w.top + w.tall, w.seen[4]))
+
+"Group adjacent pieces of words on the same line into one bounding box and its piece indices"
+lines_of(seen) = begin
+  out = NamedTuple{(:l, :t, :r, :b, :ws), Tuple{Float64,Float64,Float64,Float64,Vector{Int}}}[]
+  for (i, w) in enumerate(seen)
+    l, t, r, b = visible_box(w)
+    if !isempty(out) && isempty(w.before)
+      p = out[end]
+      if l >= p.r - 1 && level(w, p.t, p.b - p.t)
+        push!(p.ws, i)
+        out[end] = (l=min(p.l, l), t=min(p.t, t), r=max(p.r, r), b=max(p.b, b), ws=p.ws)
+        continue
+      end
+    end
+    push!(out, (l=l, t=t, r=r, b=b, ws=[i]))
+  end
+  out
+end
+
 """
 The place in the words `ws` that's nearest the point `(x, y)` of the page, in
 px from its top left corner. The point is in the line of words that it's
-level with, or in the nearest line up or down. In that line, the place is
-before the letter that the point is over, or after it when the point is over
-its right half. Over the first line of words, it's the start of the words.
-Under the last line, it's their end.
+level with, or in the nearest line up or down in the same column, so dragging
+through the space between lines of one column doesn't jump to another. In that
+line, the place is before the letter that the point is over, or after it when
+the point is over its right half. Over the first line of words, it's the start
+of the words. Under the last line, it's their end.
 """
 place(ws, x, y) = begin
   # Words that can't be seen are never the nearest
   seen = filter(shown, ws)
   isempty(seen) && return 0
-  y < minimum(w -> w.top, seen) && return 0
-  y > maximum(w -> w.top + w.tall, seen) && return letter_count(ws)
-  # A line can have more than one piece of words, like a word in bold, or the cells of a row of a table
-  near = argmin(w -> off_line(w, y), seen)
-  w = argmin(w -> off_words(w, x), Iterators.filter(w -> level(w, near.top, near.tall), seen))
+  y < minimum(w -> max(w.top, w.seen[2]), seen) && return 0
+  y > maximum(w -> min(w.top + w.tall, w.seen[4]), seen) && return letter_count(ws)
+  rs = lines_of(seen)
+  # Pick the nearest line in 2D, weighting vertical distance higher so space beside
+  # a line stays on that line while gaps between lines stay in the same column.
+  near = argmin(r -> (hypot(outside(x, r.l, r.r), 6 * outside(y, r.t, r.b)), abs(y - (r.t + r.b) / 2)), rs)
+  # When (x, y) is beside a short line in the same column as `near`, prefer that
+  # vertically-closer line without jumping across columns.
+  dy = outside(y, near.t, near.b)
+  if dy > 0
+    best = nothing
+    for r in rs
+      r.l < near.r && near.l < r.r || continue
+      rdy = outside(y, r.t, r.b)
+      rdy < dy || continue
+      (r.l <= x || outside(x, r.l, r.r) < dy) || continue
+      if best === nothing || (rdy, outside(x, r.l, r.r), abs(y - (r.t + r.b) / 2)) <
+                             (outside(y, best.t, best.b), outside(x, best.l, best.r), abs(y - (best.t + best.b) / 2))
+        best = r
+      end
+    end
+    best === nothing || (near = best)
+  end
+  w = seen[argmin(i -> off_words(seen[i], x), near.ws)]
   w.from + count(i -> (w.edges[i] + w.edges[i+1]) / 2 < x, eachindex(w.letters))
 end
 
