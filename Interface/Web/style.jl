@@ -51,6 +51,7 @@ const LEN_FIT_CONTENT = 0x08
 const LEN_FIT_LIMIT   = 0x09
 const LEN_STRETCH     = 0x0a
 const LEN_CONTENT     = 0x0b
+const LEN_CH          = 0x0c
 
 const LEN_HOW_WORDS = (:min_content, :max_content, :fit_content, :fit_limit, :stretch, :content)
 
@@ -115,7 +116,7 @@ Len(m::Math) = Len(0.0, LEN_MATH, m)
   elseif name === :auto
     return k == LEN_AUTO
   elseif name === :how
-    return k >= LEN_MIN_CONTENT ? (@inbounds LEN_HOW_WORDS[k - LEN_MIN_CONTENT + 1]) : :length
+    return (LEN_MIN_CONTENT <= k <= LEN_CONTENT) ? (@inbounds LEN_HOW_WORDS[k - LEN_MIN_CONTENT + 1]) : :length
   elseif name === :math
     return k == LEN_MATH ? getfield(l, :extra) : nothing
   end
@@ -152,22 +153,31 @@ end
   false
 end
 "True for a word in place of a length, like `min-content`"
-@inline iskey(l::Len) = getfield(l, :kind) >= LEN_MIN_CONTENT
-Base.:+(a::Len, b::Len) = a.math === nothing && b.math === nothing ? Len(a.px + b.px, a.pct + b.pct, a.em + b.em, false) : Len(Math(:add, [a, b], 1.0))
-Base.:*(a::Len, k::Real) = a.math === nothing ? Len(a.px * k, a.pct * k, a.em * k, false) : Len(Math(:scale, [a], Float64(k)))
+@inline iskey(l::Len) = LEN_MIN_CONTENT <= getfield(l, :kind) <= LEN_CONTENT
+Base.:+(a::Len, b::Len) = a.math === nothing && b.math === nothing && getfield(a, :kind) != LEN_CH && getfield(b, :kind) != LEN_CH ?
+  Len(a.px + b.px, a.pct + b.pct, a.em + b.em, false) : Len(Math(:add, [a, b], 1.0))
+Base.:*(a::Len, k::Real) = getfield(a, :kind) == LEN_CH ? Len(getfield(a, :val) * Float64(k), LEN_CH, nothing) :
+  a.math === nothing ? Len(a.px * k, a.pct * k, a.em * k, false) : Len(Math(:scale, [a], Float64(k)))
 Base.:-(a::Len, b::Len) = a + b * -1
 
-"`l` with its ems as px, for a font `size` px tall"
-flat(l::Len, size) = begin
+@inline needs_flat(l::Len) = begin
+  k = getfield(l, :kind)
+  k == LEN_EM || k == LEN_CH || k == LEN_MATH || ((k == LEN_COMPOUND || k == LEN_FIT_LIMIT) && (getfield(l, :extra)::CompoundLen).em != 0.0)
+end
+
+"`l` with its ems and chs as px, for a font `size` px tall"
+flat(l::Len, size, ch=0.5 * size) = begin
   k = getfield(l, :kind)
   if k == LEN_EM
     return Len(getfield(l, :val) * size)
+  elseif k == LEN_CH
+    return Len(getfield(l, :val) * (ch isa Function ? ch() : Float64(ch)))
   elseif k == LEN_COMPOUND || k == LEN_FIT_LIMIT
     c = getfield(l, :extra)::CompoundLen
     return c.em == 0.0 ? l : Len(c.px + c.em * size, c.pct, 0.0, false, k == LEN_FIT_LIMIT ? :fit_limit : :length, nothing)
   elseif k == LEN_MATH
     m = getfield(l, :extra)::Math
-    out = Len(Math(m.op, Len[flat(a, size) for a in m.args], m.k))
+    out = Len(Math(m.op, Len[flat(a, size, ch) for a in m.args], m.k))
     return ispercent(out) ? out : Len(px(out))
   end
   l
@@ -179,8 +189,11 @@ struct Context
   root::Float64     # the font size of the <html> element
   quirks::Bool      # a number with no unit is px
   high::Float64     # how high the window that the page is seen through is
+  cwide::Float64    # width of the nearest query container, or `wide`
+  chigh::Float64    # height of the nearest size query container, or `high`
 end
-Context(wide, root, quirks) = Context(wide, root, quirks, 800.0)
+Context(wide, root, quirks) = Context(wide, root, quirks, 800.0, wide, 800.0)
+Context(wide, root, quirks, high) = Context(wide, root, quirks, high, wide, high)
 
 const UNITS = Dict("px" => 1.0, "pt" => 4 / 3, "pc" => 16.0, "in" => 96.0, "cm" => 96 / 2.54, "mm" => 96 / 25.4, "q" => 96 / 101.6)
 const NUMBER = r"^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)([a-z%]*)$"
@@ -189,13 +202,17 @@ const ANGLES = Dict("deg" => π / 180, "rad" => 1.0, "grad" => π / 200, "turn" 
 "What the number `x` with the unit `unit` is: a length, or a plain number (an angle is in radians), or nothing"
 quantity(x, unit, c::Context) =
   unit == "" ? x : unit == "%" ? Len(0, x / 100, 0, false) : unit == "px" ? Len(x) :
-  unit == "em" ? Len(0, 0, x, false) : unit in ("ex", "ch") ? Len(0, 0, x / 2, false) : unit == "cap" ? Len(0, 0, 0.7x, false) :
+  unit == "em" ? Len(0, 0, x, false) : unit == "ex" ? Len(0, 0, x / 2, false) : unit == "ch" ? Len(Float64(x), LEN_CH, nothing) : unit == "cap" ? Len(0, 0, 0.7x, false) :
   unit == "ic" ? Len(0, 0, x, false) : unit == "lh" ? Len(0, 0, 1.2x, false) : unit == "rlh" ? Len(1.2x * c.root) :
   unit == "rem" ? Len(x * c.root) :
-  unit in ("vw", "svw", "lvw", "dvw", "vi", "cqw", "cqi") ? Len(x * c.wide / 100) :
-  unit in ("vh", "svh", "lvh", "dvh", "vb", "cqh", "cqb") ? Len(x * c.high / 100) :
-  unit in ("vmin", "svmin", "lvmin", "dvmin", "cqmin") ? Len(x * min(c.wide, c.high) / 100) :
-  unit in ("vmax", "svmax", "lvmax", "dvmax", "cqmax") ? Len(x * max(c.wide, c.high) / 100) :
+  unit in ("vw", "svw", "lvw", "dvw", "vi") ? Len(x * c.wide / 100) :
+  unit in ("vh", "svh", "lvh", "dvh", "vb") ? Len(x * c.high / 100) :
+  unit in ("vmin", "svmin", "lvmin", "dvmin") ? Len(x * min(c.wide, c.high) / 100) :
+  unit in ("vmax", "svmax", "lvmax", "dvmax") ? Len(x * max(c.wide, c.high) / 100) :
+  unit in ("cqw", "cqi") ? Len(x * c.cwide / 100) :
+  unit in ("cqh", "cqb") ? Len(x * c.chigh / 100) :
+  unit == "cqmin" ? Len(x * min(c.cwide, c.chigh) / 100) :
+  unit == "cqmax" ? Len(x * max(c.cwide, c.chigh) / 100) :
   haskey(UNITS, unit) ? Len(x * UNITS[unit]) : haskey(ANGLES, unit) ? x * ANGLES[unit] :
   unit in ("s", "ms", "x", "dppx", "dpi", "hz") ? x : nothing
 
@@ -2093,6 +2110,8 @@ const SHAPE = Set(["fill", "fill-opacity", "fill-rule", "stroke", "stroke-width"
                    "stroke-dashoffset", "stroke-opacity", "stop-color", "stop-opacity", "clip-rule", "text-anchor", "dominant-baseline", "alignment-baseline",
                    "paint-order", "vector-effect", "shape-rendering", "marker-start", "marker-mid", "marker-end", "flood-color", "flood-opacity"])
 
+const MASK_VARS = Set(["mask-size", "mask-position", "mask-repeat"])
+
 # What's understood and changes nothing in a page that's drawn once: no mouse, no time, no printer
 const UNUSED = Set(["pointer-events", "user-select", "resize", "caret-color", "touch-action", "will-change", "transition", "transition-property",
                     "transition-duration", "transition-timing-function", "transition-delay", "transition-behavior", "animation", "animation-name",
@@ -2108,7 +2127,7 @@ const UNUSED = Set(["pointer-events", "user-select", "resize", "caret-color", "t
                     "orphans", "widows", "page-break-before", "page-break-after", "page-break-inside", "break-before", "break-after", "break-inside",
                     "unicode-bidi", "writing-mode", "text-orientation", "text-underline-position", "text-decoration-skip-ink", "text-decoration-skip",
                     "hanging-punctuation", "color-scheme", "forced-color-adjust", "print-color-adjust", "-webkit-print-color-adjust",
-                    "background-attachment", "background-blend-mode", "backdrop-filter", "mask-size", "mask-position", "mask-repeat", "mask-mode",
+                    "background-attachment", "background-blend-mode", "backdrop-filter", "mask-mode",
                     "mask-type", "mask-clip", "mask-origin", "mask-composite", "shape-outside", "shape-margin", "shape-image-threshold", "zoom",
                     "box-decoration-break", "math-style", "math-depth", "view-transition-name", "anchor-name", "position-anchor", "position-area",
                     "field-sizing", "interpolate-size", "overflow-anchor", "overflow-clip-margin", "text-emphasis", "text-emphasis-style",
@@ -2128,7 +2147,7 @@ known(name, value) = begin
   end
   longer = expand(name, value)
   longer !== nothing && return !isempty(longer) && all(((n, v),) -> n == name || known(n, v), longer)
-  (name == "cursor" || name in SHAPE || name in UNUSED) && return true
+  (name == "cursor" || name in SHAPE || name in MASK_VARS || name in UNUSED) && return true
   m = match(r"^-(?:webkit|moz|ms|o)-(.+)$", name)
   m !== nothing && known(m[1], value)
 end
@@ -2305,8 +2324,10 @@ set!(s::Style, name::AbstractString, value::AbstractString, c::Context, parent::
           want === nothing ? delete!(s.vars, "cursor") : (s.vars["cursor"] = want)
         end
         return nothing
-      elseif name in SHAPE
-        want = lower_strip(value) == "inherit" ? get(parent.vars, name, nothing) : String(strip(value))
+      elseif name in SHAPE || name in MASK_VARS
+        v = lower_strip(value)
+        want = v == "inherit" ? get(parent.vars, name, nothing) :
+               v in ("initial", "unset", "revert", "revert-layer") ? nothing : String(strip(value))
         if get(s.vars, name, nothing) != want
           s.vars === parent.vars && (s.vars = copy(s.vars))
           want === nothing ? delete!(s.vars, name) : (s.vars[name] = want)
@@ -2329,7 +2350,7 @@ set!(s::Style, name::AbstractString, value::AbstractString, c::Context, parent::
     get_side(parent, p)
   elseif wide && (v == "initial" || v == "unset" || v == "revert" || v == "revert-layer")
     get_side(p.inherited && v != "initial" ? parent : DEFAULT, p)
-  elseif vcache !== nothing && !p.parent_dep
+  elseif vcache !== nothing && !p.parent_dep && !occursin("cq", v)
     ck = (String(name), String(value))
     hit = get(vcache, ck, missing)
     if hit !== missing
@@ -2348,11 +2369,42 @@ set!(s::Style, name::AbstractString, value::AbstractString, c::Context, parent::
   nothing
 end
 
-# Turn the ems of the plain lengths of a style into px: written out field by field, which is quicker than a loop over the names
-@eval flatten!(s::Style, size) = begin
-  $((:(s.$f = flat(s.$f, size)) for f in (:width, :height, :minwidth, :minheight, :maxwidth, :maxheight, :indent, :letterspacing, :wordspacing, :basis, :outline,
-                                          :outlineoffset, :colwidth, :colrule, :decothick, :underoffset, :stroke))...)
-  $((:(s.$f = map(l -> flat(l, size), s.$f)) for f in (:margin, :padding, :border, :radius, :radiusv, :inset))...)
+"Width of the '0' glyph for `s` at `size` px, for CSS `ch` units"
+ch_width(s::Style, size::Float64) = begin
+  size > 0 || return 0.0
+  w = Fonts.drawn(Fonts.font(s.family, size, s.weight, s.italic, s.stretch), '0')[3]
+  w > 0 ? w : 0.5 * size
+end
+
+"Build a temporary background `Style` for painting `s.mask` with its `mask-size`, `mask-position`, and `mask-repeat`"
+function mask_style(s::Style)
+  rep = Tuple{Symbol,Symbol}[(:no_repeat, :no_repeat)]
+  pos = Tuple{Len,Len}[(ZERO, ZERO)]
+  sz = Any[(Len(0, 1, 0, false), Len(0, 1, 0, false))]
+  c = Context(0.0, s.size, false, 0.0)
+  msz = get(s.vars, "mask-size", nothing)
+  if msz !== nothing
+    got = PROPS["background-size"].read(lower_strip(msz), msz, c, DEFAULT)
+    got === nothing || (sz = Any[x isa Tuple ? (flat(x[1], s.size), flat(x[2], s.size)) : x for x in got])
+  end
+  mpos = get(s.vars, "mask-position", nothing)
+  if mpos !== nothing
+    got = PROPS["background-position"].read(lower_strip(mpos), mpos, c, DEFAULT)
+    got === nothing || (pos = Tuple{Len,Len}[(flat(at[1], s.size), flat(at[2], s.size)) for at in got])
+  end
+  mrep = get(s.vars, "mask-repeat", nothing)
+  if mrep !== nothing
+    got = PROPS["background-repeat"].read(lower_strip(mrep), mrep, c, DEFAULT)
+    got === nothing || (rep = got)
+  end
+  Style(image=[s.mask], repeat=rep, bgposition=pos, bgsize=sz, size=s.size)
+end
+
+# Turn the ems and chs of the plain lengths of a style into px: written out field by field, which is quicker than a loop over the names
+@eval flatten!(s::Style, size, ch=0.5 * size) = begin
+  $((:(s.$f = flat(s.$f, size, ch)) for f in (:width, :height, :minwidth, :minheight, :maxwidth, :maxheight, :indent, :letterspacing, :wordspacing, :basis, :outline,
+                                              :outlineoffset, :colwidth, :colrule, :decothick, :underoffset, :stroke))...)
+  $((:(s.$f = map(l -> flat(l, size, ch), s.$f)) for f in (:margin, :padding, :border, :radius, :radiusv, :inset))...)
   nothing
 end
 
@@ -2372,8 +2424,10 @@ settle!(s::Style, parent::Style, tag="") = begin
     mono != monospaced(parent) && (s.size = mono ? s.size * 13 / 16 : s.size * 16 / 13)
   end
   size = s.size
-  f(l::Len) = flat(l, size)
-  flatten!(s, size)
+  ch_val = NaN
+  ch() = isnan(ch_val) ? (ch_val = ch_width(s, size)) : ch_val
+  f(l::Len) = flat(l, size, ch)
+  flatten!(s, size, ch)
   s.gap = map(f, s.gap)
   s.origin = map(f, s.origin)
   s.objectat = map(f, s.objectat)
@@ -2383,9 +2437,9 @@ settle!(s::Style, parent::Style, tag="") = begin
   s.lineheight[1] == :em && (s.lineheight = (:px, s.lineheight[2] * size))
   for name in (:transform, :translate)
     ts = getfield(s, name)
-    isempty(ts) || any(t -> t.x.em != 0 || t.y.em != 0, ts) && setfield!(s, name, [Turn(t.kind, f(t.x), f(t.y), t.n) for t in ts])
+    isempty(ts) || any(t -> needs_flat(t.x) || needs_flat(t.y), ts) && setfield!(s, name, [Turn(t.kind, f(t.x), f(t.y), t.n) for t in ts])
   end
-  fs(x::Size) = x.len.em == 0 ? x : Size(x.kind, f(x.len), x.fr)
+  fs(x::Size) = needs_flat(x.len) ? Size(x.kind, f(x.len), x.fr) : x
   ft(ts) = isempty(ts) ? ts : [Track(fs(t.min), fs(t.max)) for t in ts]
   for name in (:gridcols, :gridrows)
     t = getfield(s, name)
@@ -3923,7 +3977,7 @@ cached_sheet_list(sheets::Vector{Tuple{String,String}}, wide::Float64, high::Flo
       STARTING_INDEX_CACHE[idx.rest] = Index(srules)
     end
   end
-  contained = any(r -> !isempty(r.container), rules)
+  contained = any(r -> !isempty(r.container) || any(d -> d.name == "container-type" || d.name == "container", r.prop_decls), rules)
   entry = CachedSheet(css, idx, contained, raw_imports)
   length(SHEET_CACHE) >= 32 && empty!(SHEET_CACHE)
   SHEET_CACHE[(String(from), String(extra), wide, high, DARK[], REDUCED_MOTION[], copy(sheets))] = entry
@@ -3999,6 +4053,22 @@ end
   get!(env.families, name) do
     web_family(env.css, name, address -> env.load(resolve(env.from, address)))
   end
+end
+
+function container_dims(containers, e::Element, wide::Float64, high::Float64; self::Bool=false)
+  containers === nothing && return (wide, high)
+  cw, ch = NaN, NaN
+  p = self ? e : e.parent
+  while p !== nothing
+    box = get(containers, p, nothing)
+    if box !== nothing
+      isnan(cw) && isfinite(box[1]) && (cw = box[1])
+      isnan(ch) && isfinite(box[2]) && (ch = box[2])
+      !isnan(cw) && !isnan(ch) && break
+    end
+    p = p.parent
+  end
+  (isnan(cw) ? wide : cw, isnan(ch) ? high : ch)
 end
 
 function env_inside(env::StyleEnv, r::Rule, e::Element)
@@ -4276,8 +4346,8 @@ function apply_pseudo!(env::StyleEnv, part::Symbol, rules_list::Vector{Tuple{Rul
   ps = child(s)
   env.animated = false
   apply_style!(env, ps, pf, pv, c, s, (e, part))
-  settle!(ps, s)
   isempty(env.css.faces) || ps.family === s.family || (ps.family = String[env_family(env, name) for name in ps.family])
+  settle!(ps, s)
   if env.timed
     _, stops = change!(env.clock, ps, s, pf, (e, part), moving, env.animated, env.at)
     env.look.until = max(env.look.until, stops)
@@ -4915,6 +4985,7 @@ end
 
 function reuse_node!(look::Look, prev_nodes::IdDict{Element,MemoNode}, next_nodes::IdDict{Element,MemoNode}, timed::Bool, clock, e::Element, mn::MemoNode)
   look.styles[e] = mn.style
+  mn.style.container != :none && (look.contained = true)
   next_nodes[e] = mn
   mn.before === nothing || (look.before[e] = mn.before)
   mn.after === nothing || (look.after[e] = mn.after)
@@ -5097,9 +5168,9 @@ end
 function finish_el!(env::StyleEnv, e::Element, s::Style, parent::Style, c::Context, moving_in, scheme_in::String, here::String, anc_bits::Bloom, parent_bits::Bloom, state_bits::UInt8, inc, force_subtree::Bool, scached=nothing)
   env.animated = false
   top, bottom = apply_style!(env, s, env.found, env.var_found, c, parent, e, env.var_rules)
+  isempty(env.css.faces) || s.family === parent.family || (s.family = String[env_family(env, name) for name in s.family])
   settle!(s, parent, e.tag)
   e.tag in LOOSE && (s.loose = (top, bottom))
-  isempty(env.css.faces) || s.family === parent.family || (s.family = String[env_family(env, name) for name in s.family])
   next_moving = if env.timed
     starting = starting_before_style!(env, e, s, parent, c, anc_bits, parent_bits, state_bits)
     going, stops = change!(env.clock, s, parent, env.found, e, moving_in, env.animated, env.at; starting)
@@ -5128,9 +5199,11 @@ function finish_el!(env::StyleEnv, e::Element, s::Style, parent::Style, c::Conte
     end
   end
   env.look.styles[e] = s
-  env.has_before_content && apply_pseudo!(env, :before, env.before_rules, e, s, c, next_moving)
-  env.has_after_content && apply_pseudo!(env, :after, env.after_rules, e, s, c, next_moving)
-  isempty(env.marker_rules) || apply_pseudo!(env, :marker, env.marker_rules, e, s, c, next_moving)
+  s.container != :none && (env.look.contained = true)
+  pc = (env.containers !== nothing && s.container != :none) ? let (pw, ph) = container_dims(env.containers, e, env.wide, env.high; self=true); Context(env.wide, env.rootsize, env.quirks, env.high, pw, ph) end : c
+  env.has_before_content && apply_pseudo!(env, :before, env.before_rules, e, s, pc, next_moving)
+  env.has_after_content && apply_pseudo!(env, :after, env.after_rules, e, s, pc, next_moving)
+  isempty(env.marker_rules) || apply_pseudo!(env, :marker, env.marker_rules, e, s, pc, next_moving)
   bef = get(env.look.before, e, nothing)
   aft = get(env.look.after, e, nothing)
   mrk = get(env.look.marker, e, nothing)
@@ -5190,7 +5263,8 @@ function visit_el!(env::StyleEnv, e::Element, parent::Style, moving, scheme::Str
       end
     end
   end
-  c = Context(env.wide, env.rootsize, env.quirks, env.high)
+  cwide, chigh = container_dims(env.containers, e, env.wide, env.high)
+  c = Context(env.wide, env.rootsize, env.quirks, env.high, cwide, chigh)
   s = child(parent)
   empty!(env.found)
   empty!(env.var_found)

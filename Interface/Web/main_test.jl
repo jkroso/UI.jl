@@ -979,3 +979,46 @@ end
   tm = Styles.mix(t1, t0, 0.5)
   @test length(tm.tracks) == 1 && tm.tracks[1].max.fr ≈ 0.5
 end
+
+@testset "Container query units, ch unit, and mask-size" begin
+  # cqw/cqh resolve against the nearest query container (not viewport) and container-type: size enforces size containment
+  p_cq = Web.page("""<!DOCTYPE html><style>
+    body { margin: 0; }
+    .card { container-type: size; aspect-ratio: 2 / 1; }
+    .inner { width: calc(100cqw - 20px); height: calc(100cqh - 10px); }
+    .outer { container-type: size; width: 300px; height: 120px; }
+    .mid { container-type: inline-size; width: 160px; }
+    .nested { width: 50cqw; height: 50cqh; }
+  </style><body>
+    <div id="c1" class="card" style="width:200px"><div id="i1" class="inner"></div></div>
+    <div id="c2" class="card" style="width:400px"><div id="i2" class="inner"></div></div>
+    <div class="outer"><div class="mid"><div id="n" class="nested"></div></div></div>
+  </body>"""; wide=1000, high=800)
+  find_id(b, id) = (b.element !== nothing && Dom.attr(b.element, "id") == id) ? b :
+    (for k in b.children; r = find_id(k, id); r !== nothing && return r; end; nothing)
+  c1, i1 = find_id(p_cq.root, "c1"), find_id(p_cq.root, "i1")
+  c2, i2 = find_id(p_cq.root, "c2"), find_id(p_cq.root, "i2")
+  n = find_id(p_cq.root, "n")
+  @test c1.width ≈ 200.0 && c1.height ≈ 100.0
+  @test i1.width ≈ 180.0 && i1.height ≈ 90.0
+  @test c2.width ≈ 400.0 && c2.height ≈ 200.0
+  @test i2.width ≈ 380.0 && i2.height ≈ 190.0
+  # inline-size container supplies cqw (160/2 = 80), outer size container supplies cqh (120/2 = 60)
+  @test n.width ≈ 80.0 && n.height ≈ 60.0
+
+  # ch unit measures the '0' glyph advance of the element's resolved font
+  p_ch = Web.page("""<!DOCTYPE html><body style="margin:0"><div id="t" style="font:40px Helvetica;width:10ch">0</div></body>"""; wide=600)
+  tb = find_id(p_ch.root, "t")
+  zero_w = Styles.Fonts.drawn(Styles.Fonts.font(tb.style.family, 40.0, tb.style.weight, tb.style.italic, tb.style.stretch), '0')[3]
+  @test tb.width ≈ 10 * zero_w atol=0.5
+
+  # mask-size: contain + mask-position: left center preserves aspect ratio instead of stretching across the box
+  svg_mask = "data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20' viewBox='0 0 20 20'><rect width='20' height='20' fill='black'/></svg>"
+  p_mask = Web.page("""<!DOCTYPE html><body style="margin:0;background:#ffffff">
+    <div style="width:100px;height:40px;background:#e02020;mask-image:url(&quot;$svg_mask&quot;);mask-size:contain;mask-position:left center;mask-repeat:no-repeat"></div>
+  </body>"""; wide=120)
+  r_in, g_in, b_in = pixel(p_mask, 20, 20)
+  r_out, g_out, b_out = pixel(p_mask, 75, 20)
+  @test r_in > 200 && g_in < 60 && b_in < 60
+  @test r_out > 240 && g_out > 240 && b_out > 240
+end

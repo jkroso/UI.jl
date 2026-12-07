@@ -25,7 +25,7 @@
 @use Skia
 @use "./dom" Element attr
 @use "./url" resolve
-@use "./style" Style Len Turn Shade Effect px isauto ispercent border colour alpha argb terms len flat PLAIN CURRENT NO_Z
+@use "./style" Style Len Turn Shade Effect px isauto ispercent border colour alpha argb terms len flat mask_style PLAIN CURRENT NO_Z
 @use "./text" Font font drawn ascii_glyphs normal
 @use "./box" Box Piece Span Line floats placed flexes grids
 @use "./svg" => Svg
@@ -1203,7 +1203,7 @@ piece!(l::List, b::Box, ox, oy) = begin
   if !isempty(s.mask)
     # Only what's under the mask's picture stays
     push!(l.items, Layer(1.0, :dst_in, Effect[], nothing))
-    mask = Style(image=[s.mask], repeat=[(:no_repeat, :no_repeat)], bgsize=Any[(Len(0, 1, 0, false), Len(0, 1, 0, false))], size=s.size)
+    mask = mask_style(s)
     backdrop!(l, mask, 1, (x, y, w, h), (x, y, w, h), SQUARE)
     push!(l.items, Unlayer())
   end

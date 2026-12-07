@@ -392,20 +392,26 @@ page(doc::Document; dark=false, wide=700, zoom=1.0, load=src -> nothing, picture
     prev_c = clock === nothing ? nothing : last_containers(clock)
     look, root, tall, layout_skipped, use_cache = make(prev_c)
     if look.contained
-      # Some rules ask how big the box that an element is in is. Now that each box has a size, the styles are worked out again only if container sizes changed.
-      sizes = IdDict{Any,Tuple{Float64,Float64,String}}()
-      note(b::Box) = begin
-        if b.element !== nothing && b.style.container != :none
-          cw = b.width - b.padding[2] - b.padding[4] - b.border[2] - b.border[4]
-          ch = b.style.container == :inline_size ? NaN : b.height - b.padding[1] - b.padding[3] - b.border[1] - b.border[3]
-          sizes[b.element] = (cw, ch, b.style.containername)
+      # Some rules ask how big the box that an element is in is (@container or cqw/cqh).
+      # Now that each box has a size, re-run styles and layout if container sizes changed (up to 2 passes for nested containers).
+      cur_c = prev_c
+      for _ in 1:2
+        sizes = IdDict{Any,Tuple{Float64,Float64,String}}()
+        note(b::Box) = begin
+          if b.element !== nothing && b.style.container != :none
+            cw = b.width - b.padding[2] - b.padding[4] - b.border[2] - b.border[4]
+            ch = b.style.container == :inline_size ? NaN : b.height - b.padding[1] - b.padding[3] - b.border[1] - b.border[3]
+            sizes[b.element] = (cw, ch, b.style.containername)
+          end
+          foreach(note, b.children)
+          foreach(note, b.over)
         end
-        foreach(note, b.children)
-        foreach(note, b.over)
+        note(root)
+        next_c = isempty(sizes) ? nothing : sizes
+        same_containers(cur_c, next_c) && break
+        look, root, tall, layout_skipped, use_cache = make(next_c)
+        cur_c = next_c
       end
-      note(root)
-      next_c = isempty(sizes) ? nothing : sizes
-      same_containers(prev_c, next_c) || ((look, root, tall, layout_skipped, use_cache) = make(next_c))
     end
     if pc !== nothing && (length(pictures.found) != pc.pic_n || length(pictures.films) != pc.film_n)
       pc.pic_n = length(pictures.found)

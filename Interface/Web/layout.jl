@@ -199,6 +199,8 @@ extent(b::Box, p::Pass; own=true) = begin
     hi = image_size(b, Inf)[1]
     lo = ispercent(s.width) || ispercent(s.maxwidth) || b.fills ? 0.0 : hi
     return (b.extent = (lo + pad, hi + pad))
+  elseif s.container != :none
+    # Inline-size and size query containers have intrinsic content width 0 (contain: inline-size)
   elseif own && !isauto(s.width) && !iskey(s.width) && !ispercent(s.width)
     # Fixed px width overrides content measurements below; skip recursing into children
   elseif flexes(b)
@@ -521,6 +523,13 @@ content!(b::Box, p::Pass, flow::Flow, fx, fy) = begin
   b.baseline = b.first = NaN
   b.cols = nothing
   sure = said_height(b)
+  if isnan(sure) && s.container == :size && b.kind != :cell
+    inner_h(l) = max(0.0, px(l, b.cbh) - (s.borderbox ? vertical : 0.0))
+    ah = isnan(s.aspect[1]) ? 0.0 : max(0.0, s.borderbox ? b.width / s.aspect[1] - vertical : cw / s.aspect[1])
+    isauto(s.maxheight) || (ispercent(s.maxheight) && isnan(b.cbh)) || (ah = min(ah, inner_h(s.maxheight)))
+    ispercent(s.minheight) && isnan(b.cbh) || (ah = max(ah, inner_h(s.minheight)))
+    sure = ah
+  end
   # A box that no element made is as tall as its content, and what's in it takes its percents from the box round it
   b.sure = isnan(sure) && b.element === nothing && isauto(s.height) ? b.cbh : sure
   for k in b.children

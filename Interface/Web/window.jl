@@ -258,13 +258,24 @@ class DragEvent extends MouseEvent {
 class SubmitEvent extends Event {
   constructor(type, init = {}) { super(type, init); this.submitter = init.submitter ?? null }
 }
+class ProgressEvent extends Event {
+  constructor(type, init = {}) {
+    super(type, init)
+    this.lengthComputable = !!init.lengthComputable
+    this.loaded = Number(init.loaded) || 0
+    this.total = Number(init.total) || 0
+  }
+}
 
 // The names that a handler can have as a property (`el.onclick = f`) or in a tag (`<a onclick="...">`)
-const HANDLED = ['abort', 'blur', 'change', 'click', 'contextmenu', 'dblclick', 'error', 'focus', 'focusin', 'focusout', 'input', 'keydown', 'keypress',
-  'keyup', 'load', 'mousedown', 'mouseenter', 'mouseleave', 'mousemove', 'mouseout', 'mouseover', 'mouseup', 'pointerdown', 'pointermove', 'pointerup',
-  'pointerover', 'pointerout', 'pointerenter', 'pointerleave', 'pointercancel', 'gotpointercapture', 'lostpointercapture',
-  'readystatechange', 'reset', 'resize', 'scroll', 'select', 'submit', 'toggle', 'touchend', 'touchmove', 'touchstart', 'transitionend', 'animationend',
-  'wheel', 'DOMContentLoaded', 'hashchange', 'popstate', 'unload', 'beforeunload', 'message', 'visibilitychange', 'pointerlockchange', 'pointerlockerror']
+const HANDLED = ['abort', 'blur', 'canplay', 'canplaythrough', 'change', 'click', 'contextmenu', 'dblclick', 'durationchange', 'emptied', 'ended',
+  'error', 'focus', 'focusin', 'focusout', 'input', 'keydown', 'keypress', 'keyup', 'load', 'loadeddata', 'loadedmetadata', 'loadstart',
+  'mousedown', 'mouseenter', 'mouseleave', 'mousemove', 'mouseout', 'mouseover', 'mouseup', 'pause', 'play', 'playing',
+  'pointerdown', 'pointermove', 'pointerup', 'pointerover', 'pointerout', 'pointerenter', 'pointerleave', 'pointercancel',
+  'gotpointercapture', 'lostpointercapture', 'progress', 'ratechange', 'readystatechange', 'reset', 'resize', 'scroll', 'seeked', 'seeking',
+  'select', 'stalled', 'submit', 'suspend', 'timeupdate', 'toggle', 'touchend', 'touchmove', 'touchstart', 'transitionend', 'animationend',
+  'volumechange', 'waiting', 'wheel', 'DOMContentLoaded', 'hashchange', 'popstate', 'unload', 'beforeunload', 'message', 'visibilitychange',
+  'pointerlockchange', 'pointerlockerror']
 
 class EventTarget {
   static [Symbol.hasInstance](x) {
@@ -662,6 +673,7 @@ function place(parent, child, before) {
   // A <script> that a script adds to the page runs
   if (child instanceof HTMLScriptElement && child[CONNECTED]) { flush(); native.run(child[ID]) }
   if (child instanceof HTMLLinkElement && child[CONNECTED]) loadLink(child)
+  if (child instanceof HTMLMediaElement && child[CONNECTED]) ensureMedia(child)
   return child
 }
 
@@ -1180,6 +1192,8 @@ class Element extends Node {
     this[ATTRS].set(name, value)
     emit1s2(OP_SET_ATTR, this[ID], name, value)
     if (name === 'src' && this instanceof HTMLImageElement) loadImage(this, value)
+    if (name === 'src' && this instanceof HTMLMediaElement) loadMedia(this, value)
+    if (name === 'src' && this instanceof HTMLMediaElement) loadMedia(this, '')
     if (name.startsWith('on') && this[HANDLERS]) delete this[HANDLERS][name.slice(2)]
     if (observers.size) record(this, 'attributes', {attributeName: name, oldValue: old})
     if (this[MADE]) changed(this, name, old, value)
@@ -1196,6 +1210,7 @@ class Element extends Node {
     if (name === 'id' && this[CONNECTED] && !this[IN_SHADOW]) removeId(old, this)
     this[ATTRS].delete(name)
     emit1s(OP_REMOVE_ATTR, this[ID], name)
+    if (name === 'src' && this instanceof HTMLMediaElement) loadMedia(this, '')
     if (name.startsWith('on') && this[HANDLERS]) delete this[HANDLERS][name.slice(2)]
     if (observers.size) record(this, 'attributes', {attributeName: name, oldValue: old})
     if (this[MADE]) changed(this, name, old, null)
@@ -1643,8 +1658,209 @@ const HTMLSlotElement = tags('HTMLSlotElement', ['slot'], HTMLElement, {
   },
 })
 reflect(HTMLSlotElement, ['name'])
-tags('HTMLVideoElement', ['video'])
-tags('HTMLAudioElement', ['audio'])
+const playingMedia = new Set()
+
+function mediaSrc(el) {
+  const s = (el.getAttribute('src') || '').trim()
+  if (s) return s
+  for (let c = el[FIRST]; c; c = c[NEXT]) {
+    if (c.nodeType === 1 && c[TAG] === 'source') {
+      const ss = (c.getAttribute('src') || '').trim()
+      if (ss) return ss
+    }
+  }
+  return ''
+}
+
+function emptyRanges() {
+  return {length: 0, start() { throw new DOMException('Index out of range', 'IndexSizeError') }, end() { throw new DOMException('Index out of range', 'IndexSizeError') }}
+}
+
+function fullRanges(dur) {
+  if (!Number.isFinite(dur) || dur <= 0) return emptyRanges()
+  return {length: 1, start(i) { if (i !== 0) throw new DOMException('Index out of range', 'IndexSizeError'); return 0 }, end(i) { if (i !== 0) throw new DOMException('Index out of range', 'IndexSizeError'); return dur }}
+}
+
+function applyMediaResult(el, src, got, asyncEvents) {
+  if (el._mediaSrc !== src) return
+  if (got && got.length >= 3) {
+    el._duration = Number(got[0])
+    el._videoWidth = Number(got[1]) || 0
+    el._videoHeight = Number(got[2]) || 0
+    el._readyState = 4
+    el._networkState = 1
+    el._mediaError = null
+    const fire = () => {
+      if (el._mediaSrc !== src) return
+      dispatch(el, new Event('durationchange'))
+      dispatch(el, new Event('loadedmetadata'))
+      dispatch(el, new Event('loadeddata'))
+      dispatch(el, new Event('canplay'))
+      dispatch(el, new Event('canplaythrough'))
+      if (el.autoplay && el._paused) el.play().catch(() => {})
+    }
+    asyncEvents ? microtask(fire) : fire()
+  } else {
+    el._readyState = 0
+    el._networkState = 3
+    el._mediaError = {code: 4, message: 'MEDIA_ERR_SRC_NOT_SUPPORTED'}
+    const fireErr = () => { if (el._mediaSrc === src) dispatch(el, new Event('error')) }
+    asyncEvents ? microtask(fireErr) : fireErr()
+  }
+}
+
+function loadMedia(el, src) {
+  src = String(src ?? '').trim()
+  el._mediaSrc = src
+  el._mediaLoaded = true
+  el._readyState = 0
+  el._duration = NaN
+  el._videoWidth = 0
+  el._videoHeight = 0
+  el._mediaError = null
+  playingMedia.delete(el)
+  if (!src) {
+    el._networkState = 0
+    el._paused = true
+    return
+  }
+  el._networkState = 2
+  flush()
+  const got = native.loadMedia(el[ID], src)
+  if (got === false) {
+    asks.push([src, 'media', res => applyMediaResult(el, src, res, false), el])
+  } else {
+    applyMediaResult(el, src, got, true)
+  }
+}
+
+function ensureMedia(el) {
+  const src = mediaSrc(el)
+  if (!el._mediaLoaded || (src && src !== el._mediaSrc)) loadMedia(el, src)
+}
+
+function stepMedia(now) {
+  if (!playingMedia.size) return
+  for (const el of [...playingMedia]) {
+    if (!el[CONNECTED] || el._paused) { playingMedia.delete(el); continue }
+    flush()
+    const spot = native.mediaSpot(el[ID])
+    const t = spot ? Number(spot[0]) : 0
+    const going = spot ? spot[1] > 0.5 : false
+    if (!going && Number.isFinite(el._duration) && el._duration > 0 && t >= el._duration - 1e-4 && !el.loop) {
+      el._paused = true
+      playingMedia.delete(el)
+      dispatch(el, new Event('timeupdate'))
+      dispatch(el, new Event('ended'))
+    } else if (now - (el._lastTimeUpdate || 0) >= 250) {
+      el._lastTimeUpdate = now
+      dispatch(el, new Event('timeupdate'))
+    }
+  }
+}
+
+const HTMLMediaElement = tags('HTMLMediaElement', [], HTMLElement, {
+  NETWORK_EMPTY: 0, NETWORK_IDLE: 1, NETWORK_LOADING: 2, NETWORK_NO_SOURCE: 3,
+  HAVE_NOTHING: 0, HAVE_METADATA: 1, HAVE_CURRENT_DATA: 2, HAVE_FUTURE_DATA: 3, HAVE_ENOUGH_DATA: 4,
+  addEventListener(type, listener, options) {
+    EventTarget.prototype.addEventListener.call(this, type, listener, options)
+    if (type === 'loadedmetadata' || type === 'loadeddata' || type === 'canplay' || type === 'canplaythrough') ensureMedia(this)
+  },
+  get readyState() { ensureMedia(this); return this._readyState ?? 0 },
+  get networkState() { ensureMedia(this); return this._networkState ?? 0 },
+  get duration() { ensureMedia(this); return this._duration ?? NaN },
+  get currentSrc() { const s = mediaSrc(this); return s ? native.resolve(s) : '' },
+  get currentTime() {
+    ensureMedia(this)
+    if (!this._mediaSrc) return 0
+    flush()
+    const spot = native.mediaSpot(this[ID])
+    return spot ? Number(spot[0]) : 0
+  },
+  set currentTime(v) {
+    const t = Number(v)
+    if (!Number.isFinite(t)) return
+    ensureMedia(this)
+    flush()
+    native.mediaSeek(this[ID], Math.max(0, t))
+    dispatch(this, new Event('seeking'))
+    dispatch(this, new Event('seeked'))
+    dispatch(this, new Event('timeupdate'))
+  },
+  get paused() {
+    if (this._paused === undefined) return !this.hasAttribute('autoplay')
+    return !!this._paused
+  },
+  get ended() {
+    const d = this.duration
+    return Number.isFinite(d) && d > 0 && !this.loop && this.currentTime >= d - 1e-4
+  },
+  get muted() { return this._muted !== undefined ? !!this._muted : this.hasAttribute('muted') },
+  set muted(v) { this._muted = !!v },
+  get volume() { return this._volume ?? 1 },
+  set volume(v) { this._volume = Math.max(0, Math.min(1, Number(v) || 0)) },
+  get playbackRate() { return this._playbackRate ?? 1 },
+  set playbackRate(v) { this._playbackRate = Number(v) || 1 },
+  get defaultPlaybackRate() { return this._defaultPlaybackRate ?? 1 },
+  set defaultPlaybackRate(v) { this._defaultPlaybackRate = Number(v) || 1 },
+  get error() { return this._mediaError ?? null },
+  get buffered() { return fullRanges(this.duration) },
+  get seekable() { return fullRanges(this.duration) },
+  get played() { return fullRanges(this.currentTime) },
+  load() { loadMedia(this, mediaSrc(this)) },
+  play() {
+    ensureMedia(this)
+    const wasPaused = this.paused
+    this._paused = false
+    this._lastTimeUpdate = native.now()
+    playingMedia.add(this)
+    flush()
+    native.mediaPlay(this[ID])
+    return new Promise(resolve => {
+      microtask(() => {
+        if (!this._paused) {
+          if (wasPaused) dispatch(this, new Event('play'))
+          if ((this._readyState ?? 0) >= 2) dispatch(this, new Event('playing'))
+        }
+        resolve()
+      })
+    })
+  },
+  pause() {
+    if (this.paused) return
+    this._paused = true
+    playingMedia.delete(this)
+    flush()
+    native.mediaPause(this[ID])
+    microtask(() => { if (this._paused) dispatch(this, new Event('pause')) })
+  },
+  canPlayType(type) {
+    const t = String(type || '').toLowerCase()
+    if (/^video\/(mp4|quicktime|x-m4v)/.test(t)) return 'probably'
+    if (/^(video|audio)\//.test(t)) return 'maybe'
+    return ''
+  },
+})
+Object.assign(HTMLMediaElement, {
+  NETWORK_EMPTY: 0, NETWORK_IDLE: 1, NETWORK_LOADING: 2, NETWORK_NO_SOURCE: 3,
+  HAVE_NOTHING: 0, HAVE_METADATA: 1, HAVE_CURRENT_DATA: 2, HAVE_FUTURE_DATA: 3, HAVE_ENOUGH_DATA: 4,
+})
+reflect(HTMLMediaElement, ['preload', ['crossOrigin', 'crossorigin']])
+reflect(HTMLMediaElement, ['autoplay', 'loop', 'controls', ['defaultMuted', 'muted']], 'flag')
+reflect(HTMLMediaElement, ['src'], 'address')
+
+const HTMLVideoElement = tags('HTMLVideoElement', ['video'], HTMLMediaElement, {
+  get videoWidth() { ensureMedia(this); return this._videoWidth ?? 0 },
+  get videoHeight() { ensureMedia(this); return this._videoHeight ?? 0 },
+  get width() { return Number(this.getAttribute('width')) || 0 },
+  set width(v) { this.setAttribute('width', String(v)) },
+  get height() { return Number(this.getAttribute('height')) || 0 },
+  set height(v) { this.setAttribute('height', String(v)) },
+})
+reflect(HTMLVideoElement, ['poster'], 'address')
+reflect(HTMLVideoElement, [['playsInline', 'playsinline']], 'flag')
+
+const HTMLAudioElement = tags('HTMLAudioElement', ['audio'], HTMLMediaElement)
 tags('HTMLUnknownElement', [])
 
 const HTMLAnchorElement = tags('HTMLAnchorElement', ['a', 'area'], HTMLElement, {
@@ -2736,6 +2952,7 @@ function waiting(now) {
   if (frames.length) return 0
   for (const a of animations) if (a.playState === 'running' && a.effect.target && a.effect.target.isConnected) return 0
   let soonest = asks.length ? now + 50 : Infinity
+  if (playingMedia.size) soonest = Math.min(soonest, now + 250)
   for (const t of timers.values()) soonest = Math.min(soonest, t.at)
   return soonest === Infinity ? -1 : Math.max(0, soonest - now)
 }
@@ -2746,9 +2963,17 @@ function tick(now) {
   asks = []
   for (const [address, headers, then, method, body] of asked) {
     if (headers === 'image') askImage(address, then)
+    else if (headers === 'media') {
+      const el = method
+      flush()
+      const got = native.loadMedia(el[ID], address)
+      if (got === false) asks.push([address, 'media', then, el])
+      else try { then(got) } catch (e) { report(e) }
+    }
     else if (headers !== null) askFetch(address, headers, then, method || 'GET', body ?? null)
     else ask(address, then)
   }
+  stepMedia(now)
   stepAnimations(now)
   const waited = frames
   frames = []
@@ -3103,10 +3328,18 @@ class BroadcastChannel extends EventTarget {
 }
 handlers(BroadcastChannel.prototype, ['message', 'messageerror'])
 
+function decodeBase64Bytes(s) {
+  const bin = atob(s), out = new Uint8Array(bin.length)
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i)
+  return out
+}
+
 class Response {
-  #body; #stream = null
+  #body; #bytes = null; #stream = null
   constructor(body = '', init = {}) {
     if (body instanceof ReadableStream) { this.#stream = body; this.#body = '' }
+    else if (body instanceof ArrayBuffer) { this.#bytes = new Uint8Array(body); this.#body = '' }
+    else if (ArrayBuffer.isView(body)) { this.#bytes = new Uint8Array(body.buffer, body.byteOffset, body.byteLength); this.#body = '' }
     else this.#body = body == null ? '' : String(body)
     this.status = init.status ?? 200
     this.statusText = init.statusText ?? (this.status === 200 ? 'OK' : '')
@@ -3119,11 +3352,17 @@ class Response {
   }
   get body() {
     if (this.#stream) return this.#stream
-    const text = this.#body
-    return this.#stream = new ReadableStream({start(c) { if (text.length) c.enqueue(new TextEncoder().encode(text)); c.close() }})
+    const bytes = this.#bytes, text = this.#body
+    return this.#stream = new ReadableStream({
+      start(c) {
+        if (bytes) { if (bytes.byteLength) c.enqueue(bytes) }
+        else if (text.length) c.enqueue(new TextEncoder().encode(text))
+        c.close()
+      }
+    })
   }
   text() {
-    if (this.#stream && !this.#body) {
+    if (this.#stream && !this.#body && !this.#bytes) {
       const reader = this.#stream.getReader(), dec = new TextDecoder()
       let out = ''
       const read = () => reader.read().then(({value, done}) => {
@@ -3133,12 +3372,35 @@ class Response {
       })
       return read()
     }
+    if (this.#bytes) return Promise.resolve(new TextDecoder().decode(this.#bytes))
     return Promise.resolve(this.#body)
   }
   json() { return this.text().then(JSON.parse) }
-  clone() { return new Response(this.#body, this) }
-  arrayBuffer() { return this.text().then(t => new TextEncoder().encode(t).buffer) }
-  blob() { return this.arrayBuffer() }
+  clone() { return new Response(this.#bytes ? this.#bytes.slice() : this.#body, this) }
+  arrayBuffer() {
+    if (this.#stream && !this.#bytes && !this.#body) {
+      const reader = this.#stream.getReader(), chunks = []
+      let total = 0
+      const read = () => reader.read().then(({value, done}) => {
+        if (done) {
+          const out = new Uint8Array(total)
+          let off = 0
+          for (const ch of chunks) { out.set(ch, off); off += ch.byteLength }
+          return out.buffer
+        }
+        const chunk = typeof value === 'string' ? new TextEncoder().encode(value)
+          : value instanceof ArrayBuffer ? new Uint8Array(value)
+          : ArrayBuffer.isView(value) ? new Uint8Array(value.buffer, value.byteOffset, value.byteLength)
+          : new Uint8Array(0)
+        if (chunk.byteLength) { chunks.push(chunk); total += chunk.byteLength }
+        return read()
+      })
+      return read()
+    }
+    if (this.#bytes) return Promise.resolve(this.#bytes.slice().buffer)
+    return Promise.resolve(new TextEncoder().encode(this.#body).buffer)
+  }
+  blob() { return this.arrayBuffer().then(buf => new Blob([buf], {type: this.headers.get('content-type') || ''})) }
 }
 
 // What `fetch` is asked for: the address, as a whole address, and how
@@ -3172,11 +3434,11 @@ function fetch(input, init = {}) {
     const resolved = native.resolve(address)
     askFetch(address, hdrs, res => {
       if (res == null) return reject(new TypeError('Load failed'))
-      const text = typeof res === 'string' ? res : (res.text ?? '')
+      const payload = method === 'HEAD' ? '' : (res && res.b64 ? decodeBase64Bytes(res.b64) : (typeof res === 'string' ? res : (res.text ?? '')))
       const url = (res && res.url) || resolved
       const status = (res && res.status) || 200
       const headers = res && res.type ? {'content-type': res.type} : {}
-      const resp = new Response(method === 'HEAD' ? '' : text, {status, url, headers})
+      const resp = new Response(payload, {status, url, headers})
       resp.redirected = !!(url && url !== resolved)
       resolve(resp)
     }, method, body)
@@ -3946,9 +4208,9 @@ Object.assign(global, {
     return o
   },
   Event, CustomEvent, UIEvent, MouseEvent, PointerEvent, WheelEvent, KeyboardEvent, FocusEvent, InputEvent, ErrorEvent, MessageEvent,
-  PopStateEvent, HashChangeEvent, PageTransitionEvent, StorageEvent, PromiseRejectionEvent, TransitionEvent, AnimationEvent, ClipboardEvent, DragEvent, SubmitEvent,
+  PopStateEvent, HashChangeEvent, PageTransitionEvent, StorageEvent, PromiseRejectionEvent, TransitionEvent, AnimationEvent, ClipboardEvent, DragEvent, SubmitEvent, ProgressEvent,
   EventTarget, DOMException,
-  Node, CharacterData, Text, Comment, DocumentFragment, ShadowRoot, Element, HTMLElement, SVGElement, Document, HTMLDocument: Document, NodeList, HTMLCollection,
+  Node, CharacterData, Text, Comment, DocumentFragment, ShadowRoot, Element, HTMLElement, HTMLMediaElement, HTMLVideoElement, HTMLAudioElement, SVGElement, Document, HTMLDocument: Document, NodeList, HTMLCollection,
   DOMTokenList, DOMRect, DOMRectReadOnly, NodeFilter, TreeWalker, Range, MutationObserver, IntersectionObserver, ResizeObserver, PerformanceObserver, URL, URLSearchParams, Headers, Request, Response,
   ReadableStream, WritableStream, TransformStream, MessageChannel, MessagePort, BroadcastChannel, Animation, KeyframeEffect, CSSAnimation, CSSTransition, DocumentTimeline,
   XMLHttpRequest, AbortController, AbortSignal, Storage, TextEncoder, TextDecoder, CSSStyleSheet, Blob, File, FileList, FormData, DOMParser, XMLSerializer,

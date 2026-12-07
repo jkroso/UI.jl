@@ -155,10 +155,21 @@ frame(v::Video, seconds::Real) = begin
   t = clamp(Float64(seconds), 0.0, max(0.0, v.long - 0.05))
   v.shown !== nothing && v.at == t && return v.shown
   made = ccall((:objc_msgSend, OBJC), Object, (Object, Object, CMTime, Ptr{Cvoid}, Ptr{Cvoid}), v.maker, selector("copyCGImageAtTime:actualTime:error:"), cmtime(t), C_NULL, C_NULL)
-  made == C_NULL && return nothing
+  if made == C_NULL
+    # Some codecs (e.g. AV1 with sparse keyframes) fail exact-time seeks: retry with generous tolerance
+    tol = cmtime(max(5.0, v.long))
+    for name in ("setRequestedTimeToleranceBefore:", "setRequestedTimeToleranceAfter:")
+      ccall((:objc_msgSend, OBJC), Cvoid, (Object, Object, CMTime), v.maker, selector(name), tol)
+    end
+    made = ccall((:objc_msgSend, OBJC), Object, (Object, Object, CMTime, Ptr{Cvoid}, Ptr{Cvoid}), v.maker, selector("copyCGImageAtTime:actualTime:error:"), cmtime(t), C_NULL, C_NULL)
+    for name in ("setRequestedTimeToleranceBefore:", "setRequestedTimeToleranceAfter:")
+      ccall((:objc_msgSend, OBJC), Cvoid, (Object, Object, CMTime), v.maker, selector(name), cmtime(0.0))
+    end
+  end
+  made == C_NULL && return v.shown
   shown = picture(made)
   ccall((:CGImageRelease, GRAPHICS), Cvoid, (Object,), made)
-  shown === nothing && return nothing
+  shown === nothing && return v.shown
   v.at = t
   v.shown = shown
 end

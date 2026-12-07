@@ -509,7 +509,7 @@ end
   s == :there || return nothing
   got = file(f, address; headers=req_headers, method, body)
   (got === nothing || !readable(f, address, page; headers=req_headers, method, body)) && return nothing
-  (text=text(got), type=got.type, url=got.address, status=200)
+  (text=text(got), bytes=got.bytes, type=got.type, url=got.address, status=200)
 end
 
 loader(f::Files, page::AbstractString="") = Loader(f, String(page))

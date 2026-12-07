@@ -1221,3 +1221,63 @@ end
 
   close(l_wc)
 end
+
+@testset "HTMLVideoElement, ProgressEvent, and binary fetch" begin
+  # ProgressEvent constructor and fields
+  l_ev = Live.live("""<!DOCTYPE html><body><script>
+    const pe = new ProgressEvent('progress', {lengthComputable: true, loaded: 12, total: 48});
+    window._pe = [pe instanceof Event, pe.type, pe.lengthComputable, pe.loaded, pe.total];
+  </script></body>"""; wide=200, high=100)
+  @test js(l_ev, "JSON.stringify(window._pe)") == "[true,\"progress\",true,12,48]"
+  close(l_ev)
+
+  # Binary fetch preserves raw bytes (including NUL and invalid UTF-8) through arrayBuffer() and ReadableStream
+  raw_bin = UInt8[0x67, 0x6c, 0x54, 0x46, 0x02, 0x00, 0x00, 0x00, 0xff, 0x80, 0xfe, 0x01]
+  bin_load(addr) = endswith(addr, "model.glb") ? raw_bin : nothing
+  l_bin = Live.live("""<!DOCTYPE html><body><script>
+    window._direct = null;
+    window._stream = null;
+    fetch('https://example.com/model.glb').then(r => r.arrayBuffer()).then(buf => {
+      window._direct = Array.from(new Uint8Array(buf));
+    });
+    fetch('https://example.com/model.glb').then(r => new Response(r.body).arrayBuffer()).then(buf => {
+      window._stream = Array.from(new Uint8Array(buf));
+    });
+  </script></body>"""; wide=200, high=100, load=bin_load, base="https://example.com/")
+  for _ in 1:5
+    Live.step!(l_bin)
+  end
+  @test js(l_bin, "JSON.stringify(window._direct)") == "[103,108,84,70,2,0,0,0,255,128,254,1]"
+  @test js(l_bin, "JSON.stringify(window._stream)") == "[103,108,84,70,2,0,0,0,255,128,254,1]"
+  close(l_bin)
+
+  # HTMLVideoElement metadata, events, play/pause/seek backed by web/video.jl
+  if Sys.isapple() && isfile(joinpath(@__DIR__, "web_clip.mp4"))
+    clip_bytes = read(joinpath(@__DIR__, "web_clip.mp4"))
+    vid_load(addr) = endswith(addr, "clip.mp4") ? clip_bytes : nothing
+    l_vid = Live.live("""<!DOCTYPE html><body>
+      <video id="v" src="https://example.com/clip.mp4" muted playsinline></video>
+      <script>
+        const v = document.getElementById('v');
+        window._events = [];
+        for (const ev of ['loadedmetadata', 'canplay', 'play', 'playing', 'pause', 'seeked']) {
+          v.addEventListener(ev, () => window._events.push(ev));
+        }
+        window._meta = [v.readyState >= v.HAVE_METADATA, v.readyState >= v.HAVE_FUTURE_DATA, Number.isFinite(v.duration) && v.duration > 0, v.videoWidth > 0, v.videoHeight > 0];
+        v.currentTime = 0.25;
+        v.play().then(() => { window._played = !v.paused; });
+      </script>
+    </body>"""; wide=300, high=200, load=vid_load, base="https://example.com/")
+    for _ in 1:5
+      Live.step!(l_vid)
+    end
+    @test js(l_vid, "JSON.stringify(window._meta)") == "[true,true,true,true,true]"
+    @test js(l_vid, "window._played") == true
+    @test js(l_vid, "window._events.includes('loadedmetadata') && window._events.includes('canplay') && window._events.includes('play') && window._events.includes('playing')") == true
+    js(l_vid, "document.getElementById('v').pause()")
+    Live.step!(l_vid)
+    @test js(l_vid, "document.getElementById('v').paused") == true
+    @test js(l_vid, "window._events.includes('pause')") == true
+    close(l_vid)
+  end
+end

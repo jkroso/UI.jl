@@ -62,7 +62,7 @@
 # file the three things that need a layout: `place`, `at` and `computed`.
 
 @use Random: RandomDevice
-@use Base64: base64decode
+@use Base64: base64decode, base64encode
 @use "./jsc" => JS
 @use "./jsc" Context Object ScriptError Raw
 @use "./dom" Node Element Text Document document attr text VOID RAW shadow shadow_host set_shadow! set_shadow_adopted! attr_order
@@ -75,6 +75,7 @@ using Base.ScopedValues: with
 @use "./canvas" => CanvasMod
 @use "./module" Converted script_of wrapped LOADER
 @use "./gl" giveback!
+@use "./video" => Film
 
 "The modules of a page: where its import map says each name is, and each module that was asked for"
 mutable struct Modules
@@ -183,7 +184,7 @@ Scripts(doc::Document; load=address -> nothing, pictures=nothing, base="", say=(
               scroll, go, focused, allowed, Element[], Modules(limit), false, false, Element[])
   has_parent && (HAS_PARENT[s] = true)
   apart!(s, doc.root)
-  made = JS.evaluate(s.js, WINDOW; name="window.js")(natives(s), snapshot(s, Node[doc.root]))
+  made = JS.evaluate(s.js, WINDOW; name="window.js")(natives(s, pictures), snapshot(s, Node[doc.root]))
   s.kept = length(s.nodes)
   JS.evaluate(s.js, LOADER; name="modules.js")(Dict{String,Any}(
     # What `import()` asks: the address of the module, once it's there with what it imports, false while a file is on its way
@@ -731,7 +732,7 @@ end
 # --- what a script can ask ----------------------------------------------------------------
 
 "The Julia functions that window.jl calls, by name. Each takes and gives numbers, strings and lists of them."
-natives(s::Scripts) = begin
+natives(s::Scripts, pictures=nothing) = begin
   Dict{String,Any}(
     "root" => () -> number(s, s.doc.root),
     "quirks" => () -> s.doc.mode == :quirks,
@@ -804,27 +805,96 @@ natives(s::Scripts) = begin
       found = s.load(resolved)
       found === :waiting ? false : found === nothing ? nothing : true
     end,
+    "loadMedia" => (id, address) -> begin
+      src = strip(String(address))
+      isempty(src) && return nothing
+      m = match(r"^(.*)#t=([0-9.]+)", src)
+      clean = m === nothing ? src : String(m[1])
+      resolved = startswith(lowercase(clean), "data:") ? clean : resolve(home(s), clean)
+      v = if pictures !== nothing && haskey(pictures.films, resolved)
+        pictures.films[resolved]
+      else
+        found = if startswith(lowercase(clean), "data:")
+          dm = match(r"^data:[^,]*?(;base64)?,(.*)$"is, clean)
+          dm === nothing ? nothing : try
+            dm[1] === nothing ? Vector{UInt8}(dm[2]) : base64decode(replace(dm[2], r"\s" => ""))
+          catch; nothing end
+        else
+          s.load(resolved)
+        end
+        found === :waiting && return false
+        found === nothing && return nothing
+        vid = Film.video(Vector{UInt8}(found), resolved)
+        pictures !== nothing && (pictures.films[resolved] = vid)
+        vid
+      end
+      v === nothing && return nothing
+      e = element(s, Int(id))
+      p = Film.play(e)
+      p.from = m === nothing ? 0.0 : min(something(tryparse(Float64, m[2]), 0.0), v.long)
+      p.long = v.long
+      Float64[v.long, v.wide, v.high]
+    end,
+    "mediaPlay" => id -> begin
+      e = element(s, Int(id))
+      Film.play!(Film.play(e), time() - s.started, haskey(e.attrs, "loop"))
+      s.changed = true; s.full_changed = true; VISUAL_DIRTY[s] = true
+      nothing
+    end,
+    "mediaPause" => id -> begin
+      e = element(s, Int(id))
+      Film.pause!(Film.play(e), time() - s.started, haskey(e.attrs, "loop"))
+      s.changed = true; s.full_changed = true; VISUAL_DIRTY[s] = true
+      nothing
+    end,
+    "mediaSeek" => (id, t) -> begin
+      e = element(s, Int(id))
+      Film.seek!(Film.play(e), time() - s.started, Float64(t), haskey(e.attrs, "loop"))
+      s.changed = true; s.full_changed = true; VISUAL_DIRTY[s] = true
+      nothing
+    end,
+    "mediaSpot" => id -> begin
+      e = element(s, Int(id))
+      t, going = Film.spot(Film.play(e), time() - s.started, haskey(e.attrs, "loop"))
+      Float64[t, going ? 1.0 : 0.0]
+    end,
     "fetch" => (address, headers, method="GET", body=nothing) -> begin
       resolved = resolve(home(s), address)
       hdrs = headers isa AbstractVector ? String[string(h) for h in headers] : String[]
       m = uppercase(String(method))
       b = body === nothing ? nothing : String(body)
+      pack(found) = begin
+        d = Dict{String,Any}("text" => found.text, "type" => found.type, "url" => found.url, "status" => found.status)
+        if hasproperty(found, :bytes) && found.bytes isa AbstractVector{UInt8} && !isempty(found.bytes)
+          bs = found.bytes
+          if !isvalid(String, bs) || UInt8(0) in bs || startswith(lowercase(String(found.type)), "model/") ||
+             lowercase(String(found.type)) in ("application/octet-stream", "application/wasm")
+            d["b64"] = base64encode(bs)
+            d["text"] = ""
+          end
+        end
+        d
+      end
       if applicable(s.load, resolved, hdrs, m, b)
         found = s.load(resolved, hdrs, m, b)
         found === :waiting && return false
         found === nothing && return nothing
-        return Dict{String,Any}("text" => found.text, "type" => found.type, "url" => found.url, "status" => found.status)
+        return pack(found)
       end
       if m == "GET" && b === nothing && applicable(s.load, resolved, hdrs)
         found = s.load(resolved, hdrs)
         found === :waiting && return false
         found === nothing && return nothing
-        return Dict{String,Any}("text" => found.text, "type" => found.type, "url" => found.url, "status" => found.status)
+        return pack(found)
       end
       (m != "GET" && m != "HEAD") && return nothing
-      found = loaded(s, address)
-      found === :waiting && return false
-      (found === nothing || !s.allowed(resolved)) && return nothing
+      raw = s.load(resolved)
+      raw === :waiting && return false
+      (raw === nothing || !s.allowed(resolved)) && return nothing
+      if raw isa AbstractVector{UInt8} && (!isvalid(String, raw) || UInt8(0) in raw)
+        return Dict{String,Any}("text" => "", "b64" => base64encode(raw), "type" => "", "url" => resolved, "status" => 200)
+      end
+      found = raw isa AbstractVector{UInt8} ? String(copy(raw)) : String(raw)
       Dict{String,Any}("text" => found, "type" => "", "url" => resolved, "status" => 200)
     end,
     "resolve" => address -> isempty(address) ? home(s) : resolve(home(s), address),

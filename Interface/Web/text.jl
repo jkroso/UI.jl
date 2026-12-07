@@ -67,9 +67,10 @@ end
 const web = Dict{String,Vector{WebFace}}()
 # Core Text's description of each face that came from a file, so that its text is measured with the file's own widths
 const described = Dict{Ptr{Skia.sk_typeface_t},Ptr{Cvoid}}()
+const opsz_axes = Dict{Ptr{Skia.sk_typeface_t},Union{NTuple{3,Float64},Nothing}}()
 
 # What Skia made is gone when the process ends, so a compiled app starts with none of it
-__init__() = (manager[] = C_NULL; foreach(empty!, (fonts, faces, variants, made_for, sized, glyphs, stand_ins, installed, spaces, web, described, FAST_FONTS, ASCII_GLYPHS, ADVANCES_CACHE, NAMED_SYMS)); CT_ZERO[] = C_NULL)
+__init__() = (manager[] = C_NULL; foreach(empty!, (fonts, faces, variants, made_for, sized, glyphs, stand_ins, installed, spaces, web, described, opsz_axes, FAST_FONTS, ASCII_GLYPHS, ADVANCES_CACHE, NAMED_SYMS)); CT_ZERO[] = C_NULL)
 
 "Skia's font manager. The faces of the system font are found when it's first asked for, while Skia is sure to find them."
 mgr() = begin
@@ -199,16 +200,17 @@ Skia finds no system font for a weight between two of them, like 550, and
 after it's asked for one it finds no system font at all.
 """
 face(name::String, weight::Int, italic::Bool, width::Real=100.0) = begin
-  weight = 100clamp(round(Int, weight / 100), 1, 9)
+  is_web = haskey(web, name)
+  weight = is_web ? clamp(weight, 1, 1000) : 100clamp(round(Int, weight / 100), 1, 9)
   width = Float64(width)
   get!(faces, (name, weight, italic, width)) do
-    if haskey(web, name)
+    if is_web
       f = picked(name, weight, italic; width)
       # A variable font is drawn at the weight and the width that its @font-face allows, nearest those asked for
       f === nothing || return varied(f.face, clamp(weight, f.weights...), clamp(width, f.widths...))
     end
-    st = style(weight, italic, width)
-    found = haskey(web, name) ? Ptr{Skia.sk_typeface_t}(C_NULL) : Skia.sk_fontmgr_match_family_style(mgr(), name, st)
+    st = style(100clamp(round(Int, weight / 100), 1, 9), italic, width)
+    found = is_web ? Ptr{Skia.sk_typeface_t}(C_NULL) : Skia.sk_fontmgr_match_family_style(mgr(), name, st)
     # A family that has no such face, which shouldn't happen, is drawn in the font that every Mac has
     found == C_NULL && name != STANDARD && (found = Skia.sk_fontmgr_match_family_style(mgr(), STANDARD, st))
     Skia.sk_fontstyle_delete(st)
@@ -232,8 +234,41 @@ narrowed(found, name, weight, italic, width) = begin
   found
 end
 
-# The tags of a variable font's axes of weight and of width
-const WGHT, WDTH = 0x77676874, 0x77647468
+# The tags of a variable font's axes of weight, width and optical size
+const WGHT, WDTH, OPSZ = 0x77676874, 0x77647468, 0x6f70737a
+
+"The optical-size (`opsz`) axis range of `face`, or nothing"
+opsz_range(face::Ptr{Skia.sk_typeface_t}) = get!(opsz_axes, face) do
+  haskey(described, face) || return nothing
+  ct = ct_font(face)
+  ct == C_NULL && return nothing
+  get(variation_axes(ct), OPSZ, nothing)
+end
+
+"Core Text's single-character glyph ID for `c` in `core` (capturing `opsz`/`rvrn` substitutions), or 0"
+function core_glyph(core::Ptr{Cvoid}, c::Char)
+  text = cf_string(string(c))
+  none = CT_ZERO[]
+  if none == C_NULL
+    none = cf_number(Int32(0))
+    CT_ZERO[] = none
+  end
+  attrs = cf_dict(named(CT, :kCTFontAttributeName) => core, named(CT, :kCTLigatureAttributeName) => none)
+  styled = ccall((:CFAttributedStringCreate, CF), Ptr{Cvoid}, (Ptr{Cvoid}, Ptr{Cvoid}, Ptr{Cvoid}), C_NULL, text, attrs)
+  line = ccall((:CTLineCreateWithAttributedString, CT), Ptr{Cvoid}, (Ptr{Cvoid},), styled)
+  runs = ccall((:CTLineGetGlyphRuns, CT), Ptr{Cvoid}, (Ptr{Cvoid},), line)
+  gid = UInt16(0)
+  if runs != C_NULL && ccall((:CFArrayGetCount, CF), Clong, (Ptr{Cvoid},), runs) == 1
+    run = ccall((:CFArrayGetValueAtIndex, CF), Ptr{Cvoid}, (Ptr{Cvoid}, Clong), runs, 0)
+    if ccall((:CTRunGetGlyphCount, CT), Clong, (Ptr{Cvoid},), run) == 1
+      buf = Ref{UInt16}(0)
+      ccall((:CTRunGetGlyphs, CT), Cvoid, (Ptr{Cvoid}, Tuple{Clong,Clong}, Ptr{UInt16}), run, (0, 1), buf)
+      gid = buf[]
+    end
+  end
+  foreach(release, (line, styled, attrs, text))
+  gid
+end
 
 "Core Text's font of the Skia face `face`, or C_NULL. Skia keeps it."
 ct_font(face) = Sys.isapple() && face != C_NULL ? ccall((:_Z23SkTypeface_GetCTFontRefPK10SkTypeface, Skia.libskia), Ptr{Cvoid}, (Ptr{Cvoid},), face) : C_NULL
@@ -369,6 +404,9 @@ function _drawn_slow(f::Font, c::Char)
       use = other
       g = Skia.sk_font_unichar_to_glyph(use.raw, Int32(c))
     end
+  elseif f.core != C_NULL && opsz_range(f.face) !== nothing
+    cg = core_glyph(f.core, c)
+    cg != 0 && (g = cg)
   end
   wide = Ref{Cfloat}(0)
   id = Ref{UInt16}(g)
