@@ -526,7 +526,7 @@ call(c::Context, name::AbstractString, args...) = begin
 end
 
 "Ask JavaScriptCore to free what no script can reach"
-collect!(c::Context) = ccall((:JSGarbageCollect, LIB), Cvoid, (Handle,), c.ref)
+collect!(c::Context) = (isopen(c) || return; guard(); ccall((:JSGarbageCollect, LIB), Cvoid, (Handle,), c.ref))
 
 # A pointer to a Julia function is made when the program starts: one that's made while this file is compiled is no good later
 __init__() = begin
@@ -535,6 +535,11 @@ __init__() = begin
   # the script itself looks, each time round a loop, whether it has to stop. It has to be set before the first context
   # is made. A loop of 300 million steps took 0.37 s with it and 0.31 s without.
   get!(ENV, "JSC_usePollingTraps", "1")
+  # JavaScriptCore's collector runs on a background thread by default and halts this thread at any time to scan its
+  # stack. When Julia is running an @async task on a heap stack above this thread's OS stack, the scan length
+  # underflows and JavaScriptCore aborts with out-of-memory. Collecting synchronously keeps scanning inside calls
+  # where `guard` has already checked the stack.
+  get!(ENV, "JSC_useConcurrentGC", "0")
   thread = ccall(:pthread_self, Ptr{Cvoid}, ())
   top = UInt(ccall(:pthread_get_stackaddr_np, Ptr{Cvoid}, (Ptr{Cvoid},), thread))
   size = ccall(:pthread_get_stacksize_np, Csize_t, (Ptr{Cvoid},), thread)

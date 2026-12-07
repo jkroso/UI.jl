@@ -64,6 +64,45 @@ lines(l, level=:log) = [text for (lv, text) in l.scripts.log if lv == level]
   @test !haskey(JS.CONTEXTS, ref) && isempty(JS.DROPPED)
   # In a task with a stack of its own, JavaScriptCore would end the program: it's an error there
   @test_throws TaskFailedException fetch(@async JS.evaluate(c, "1"))
+  @test_throws TaskFailedException fetch(@async JS.collect!(c))
+  # JavaScriptCore's collector must not scan this thread from a background thread while Julia runs an @async task on a
+  # heap stack above the thread's OS stack (where `stackBase - sp` underflows and bmalloc aborts with out-of-memory).
+  let stop = Base.Event(), done = Ref(false), ch = Channel{UInt}(1), holders = Task[], worker = nothing
+    try
+      for _ in 1:200
+        t = @async begin
+          sp = JS.frame()
+          put!(ch, sp)
+          if sp > JS.MAIN_HIGH[]
+            s = 0
+            while !done[]
+              for i in 1:1_000_000; s += i end
+              yield()
+            end
+            s
+          else
+            wait(stop)
+          end
+        end
+        push!(holders, t)
+        if take!(ch) > JS.MAIN_HIGH[]
+          worker = t
+          break
+        end
+      end
+      @test worker !== nothing
+      JS.evaluate(c, "var live = []; for (let i = 0; i < 300000; i++) live.push({a: i, b: {c: i}, s: 'x' + i}); live.length")
+      for _ in 1:100
+        JS.evaluate(c, "(() => { let a = []; for (let i = 0; i < 50000; i++) a.push({x: i, y: live[i]}); return a.length })()")
+        yield()
+      end
+      @test JS.evaluate(c, "live.length") == 300000
+    finally
+      done[] = true
+      notify(stop)
+      foreach(wait, holders)
+    end
+  end
   close(c)
   @test !isopen(c)
   @test_throws ErrorException JS.evaluate(c, "1")
