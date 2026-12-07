@@ -1669,11 +1669,41 @@ end
 
 """
 The one colour that the page shows down its left edge, from `from` to `to` px
-down the view, when the view's top is `top` px down the page, or nothing. It's
-looked at in five points down the edge, as `edge_colour` looks across the page.
+down the view, when the view's top is `top` px down the page, or nothing. It
+draws a thin strip of the page's left edge without text, so SVG, gradient,
+canvas, picture and sticky backgrounds are seen as they draw, and takes the
+median colour when at least half of the strip stays close to it.
 """
-side_colour(l::List, top, from, to; under=0xffffffff) =
-  one_colour(colours_seen(l, [(0.5, from + max(0.0, to - from - 1) * k / 4) for k in 0:4], top; under))
+side_colour(l::List, top, from, to; under=0xffffffff, vh=NaN) = begin
+  h = clamp(ceil(Int, to - from), 1, 2048)
+  w = l.wide >= 2 ? 2 : 1
+  info = Ref(Skia.sk_image_info_t(C_NULL, Skia.SK_COLOR_TYPE_BGRA_8888, Skia.SK_ALPHA_TYPE_PREMUL, Int32(w), Int32(h)))
+  buf = Vector{UInt32}(undef, w * h)
+  base = (isempty(l.items) || l.background >> 24 == 0xff) ? over(under, l.background) : under
+  GC.@preserve info buf begin
+    surf = Skia.sk_surface_make_raster_direct(pointer_from_objref(info), pointer(buf), Csize_t(w * 4), C_NULL)
+    surf == C_NULL && return nothing
+    canvas = Skia.sk_surface_get_canvas(surf)
+    Skia.sk_canvas_clear(canvas, base)
+    Skia.sk_canvas_translate(canvas, 0f0, Float32(-(top + from)))
+    draw(canvas, l; top=top + from, bottom=top + to, scroll=top, vh=Float64(vh), text=false)
+    Skia.sk_surface_unref(surf)
+  end
+  # Sample one pixel in when the page is wide enough, so a 1px border on x=0 doesn't tint the tab
+  rs, gs, bs = Vector{Int}(undef, h), Vector{Int}(undef, h), Vector{Int}(undef, h)
+  @inbounds for k in 1:h
+    c = buf[(k - 1) * w + w]
+    rs[k], gs[k], bs[k] = (c >> 16) & 0xff, (c >> 8) & 0xff, c & 0xff
+  end
+  mid = (h + 1) ÷ 2
+  mr, mg, mb = sort(rs)[mid], sort(gs)[mid], sort(bs)[mid]
+  close = 0
+  @inbounds for k in 1:h
+    abs(rs[k] - mr) <= 12 && abs(gs[k] - mg) <= 12 && abs(bs[k] - mb) <= 12 && (close += 1)
+  end
+  close * 2 >= h || return nothing
+  0xff000000 | (UInt32(mr) << 16) | (UInt32(mg) << 8) | UInt32(mb)
+end
 
 "The colour of three or more of the five colours `seen`, or nothing"
 one_colour(seen) = begin
@@ -1719,6 +1749,7 @@ colours_seen(l::List, points, top; under=0xffffffff) = begin
     elseif i isa Unclip
       isempty(cuts) || pop!(cuts)
     elseif i isa Fill || i isa Backing || i isa Picture || i isa Sketch || i isa Moving || i isa Drawing || i isa Widget
+      shares[end] <= 0.0 && continue
       r = placed_area(m, i.x, i.y, i.w, i.h)
       r === nothing && continue
       share = i isa Fill ? alpha(i.color) * shares[end] : 0.0
@@ -2750,13 +2781,12 @@ Draw the page, with its top left corner at the canvas's. With `top` and
 that they don't move when the window scrolls. What the canvas cuts off, as
 a window does with what's scrolled out of it, isn't drawn either.
 """
-draw(canvas, l::List; top=-Inf, bottom=Inf, scroll=0.0, at=l.now[]) = begin
+draw(canvas, l::List; top=-Inf, bottom=Inf, scroll=0.0, at=l.now[], vh=(isfinite(top) && isfinite(bottom)) ? Float64(bottom - top) : NaN, text=true) = begin
   moved = 0    # how many non-identity moves are open: what's moved isn't where its numbers say
   move_nonid = Bool[]
   pinned = 0   # how many fixed layers are open: what's fixed stays in the window as the page scrolls
   stick_dys = Float64[]
   stick_total = 0.0
-  vh = (isfinite(top) && isfinite(bottom)) ? Float64(bottom - top) : NaN
   # A picture that moves shows its picture of the moment `at`, and the list is as it was after
   was, l.now[] = l.now[], at
   # Reuse one antialiased fill SkPaint for Fill and plain Glyphs (the vast majority of items)
@@ -2864,6 +2894,10 @@ draw(canvas, l::List; top=-Inf, bottom=Inf, scroll=0.0, at=l.now[]) = begin
       (!isempty(move_nonid) && pop!(move_nonid)) && (moved -= 1)
     end
     if !(i isa Bracket)
+      if !text && (i isa Glyphs || i isa Stroke)
+        idx += 1
+        continue
+      end
       shift_y = pinned > 0 ? Float64(scroll) : stick_total
       lo, hi = (top - shift_y, bottom - shift_y)
       # Inline fast path for Fill, Glyphs, Edge, Stroke to avoid 2 dynamic dispatches per item

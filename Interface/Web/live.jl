@@ -658,6 +658,9 @@ function has_blocking_css_runs(clock::Clock, now::Float64)
   false
 end
 
+"Bumped whenever a compositor fast path mutates a display list in place without allocating a new `Page`"
+const COMPOSITE_GEN = Ref{Int}(0)
+
 "The page of `l`, laid out as its tree is now"
 page!(l::Live; need_places::Bool=false, place_target::Union{Element,Nothing}=nothing, tick::Bool=true) = begin
   s = l.scripts
@@ -677,6 +680,7 @@ page!(l::Live; need_places::Bool=false, place_target::Union{Element,Nothing}=not
   if l.page !== nothing && s.changed && !s.full_changed && !l.dirty && (!isempty(s.composited) || has_svg_dirty)
     has_css_runs = tick && due(l.page, now) && time() >= l.rest && has_blocking_css_runs(l.options.clock, now)
     if !has_css_runs && try_composite!(l)
+      COMPOSITE_GEN[] += 1
       s.changed = false
       empty!(s.composited)
       has_svg_dirty && empty!(svg_dirty)
@@ -692,6 +696,7 @@ page!(l::Live; need_places::Bool=false, place_target::Union{Element,Nothing}=not
   # Compositor fast path for pure CSS opacity/transform transitions (60 FPS without relayout)
   if tick && !need_places && l.page !== nothing && !s.changed && !l.dirty && due(l.page, now)
     if try_composite_transitions!(l, now)
+      COMPOSITE_GEN[] += 1
       return l.page
     end
   end

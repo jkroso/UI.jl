@@ -409,6 +409,9 @@ has no one colour. See `Web.tint`.
 """
 tint(b::Browser) = (p = b.view.page; p === nothing ? nothing : Web.tint(p, scrolled(b)))
 
+"Generation bumped whenever an in-place composited animation or style update mutates the current page's display list"
+visual_gen(b::Browser) = (l = live(b); l === nothing ? 0 : Live.COMPOSITE_GEN[])
+
 """
 The one colour that the page shows down its left edge, from `from` to `to` px
 down the view, or nothing: before the page shows, and where the edge has no
@@ -418,7 +421,7 @@ side_colour(b::Browser, from, to) = begin
   p = b.view.page
   p === nothing && return nothing
   z = p.zoom
-  Web.Paint.side_colour(p.list, scrolled(b) / z, from / z, to / z)
+  Web.Paint.side_colour(p.list, scrolled(b) / z, from / z, to / z; vh=Float64(flt(b.high)) / z)
 end
 
 describe(b::Browser) = begin
