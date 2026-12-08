@@ -584,7 +584,8 @@ controls_over(ctx, v::VideoPlayer, m, button, track, strip, _, speeds) = begin
   ink = Skia.sk_paint_new()
   Skia.sk_paint_set_antialias(ink, true)
   Skia.sk_paint_set_color(ink, white)
-  blob = Skia.sk_textblob_make_from_string(said, f.raw, Skia.SK_TEXT_ENCODING_UTF8)
+  s = String(said)
+  blob = GC.@preserve s Skia.sk_textblob_make_from_text(pointer(s), Csize_t(ncodeunits(s)), f.raw, Skia.SK_TEXT_ENCODING_UTF8)
   Skia.sk_canvas_draw_text_blob(ctx, blob, flt(words.left + words.width) - flt(text_width(f, said)), flt(words.top + words.height / 2) + size * 0.36f0, ink)
   Skia.sk_textblob_unref(blob)
   # The speed button, after the times
@@ -599,7 +600,8 @@ controls_over(ctx, v::VideoPlayer, m, button, track, strip, _, speeds) = begin
   end
   Skia.sk_paint_set_color(ink, s == 1 ? white : sk_color(colorant"black"))
   said = speed_label(s)
-  blob = Skia.sk_textblob_make_from_string(said, f.raw, Skia.SK_TEXT_ENCODING_UTF8)
+  s = String(said)
+  blob = GC.@preserve s Skia.sk_textblob_make_from_text(pointer(s), Csize_t(ncodeunits(s)), f.raw, Skia.SK_TEXT_ENCODING_UTF8)
   Skia.sk_canvas_draw_text_blob(ctx, blob, flt(speeds.left + speeds.width / 2) - flt(text_width(f, said)) / 2, flt(speeds.top + speeds.height / 2) + size * 0.36f0, ink)
   Skia.sk_textblob_unref(blob)
   Skia.sk_paint_delete(ink)
@@ -646,7 +648,8 @@ captions(ctx, words, left, top, wide, tall) = begin
   y = top + tall - tall * 0.06f0 - step * (length(lines) - 1)
   for line in lines
     x = left + (wide - flt(text_width(f, line))) / 2
-    blob = Skia.sk_textblob_make_from_string(line, f.raw, Skia.SK_TEXT_ENCODING_UTF8)
+    s = String(line)
+    blob = GC.@preserve s Skia.sk_textblob_make_from_text(pointer(s), Csize_t(ncodeunits(s)), f.raw, Skia.SK_TEXT_ENCODING_UTF8)
     Skia.sk_canvas_draw_text_blob(ctx, blob, x, y, edge)
     Skia.sk_canvas_draw_text_blob(ctx, blob, x, y, fill)
     Skia.sk_textblob_unref(blob)

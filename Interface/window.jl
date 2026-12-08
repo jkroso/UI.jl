@@ -98,7 +98,7 @@ place_window_buttons!(w::AbstractWindow, x, y) = begin
 end
 
 "True when the window fills a screen of its own, as the green button of its title bar makes it. A window that isn't on the screen never does."
-fills_screen(w::AbstractWindow) = !isempty(w.glfw) && get_value(UInt, nswindow(w), "styleMask") & full_screen != 0
+fills_screen(w::AbstractWindow) = Sys.isapple() && !isempty(w.glfw) && get_value(UInt, nswindow(w), "styleMask") & full_screen != 0
 
 """
 Make the window fill a screen of its own, as the green button of its title bar
@@ -107,7 +107,8 @@ does, or with `on` false put it back. macOS takes a moment to do it, and
 stays as it is.
 """
 fill_screen!(w::AbstractWindow, on::Bool=true) = begin
-  isempty(w.glfw) || fills_screen(w) == on || with_pool(() -> msg(nswindow(w), "toggleFullScreen:", C_NULL))
+  (Sys.isapple() && !isempty(w.glfw)) || return w
+  fills_screen(w) == on || with_pool(() -> msg(nswindow(w), "toggleFullScreen:", C_NULL))
   w
 end
 

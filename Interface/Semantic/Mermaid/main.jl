@@ -506,7 +506,8 @@ show!(ctx, paint, t::Theme, u, w::Words) = begin
   f = font(Pen(t.family, u); size=w.size, bold=w.bold, italic=w.italic)
   x = w.align == :left ? w.x : w.x - wide(Pen(t.family, u), w.text; size=w.size, bold=w.bold, italic=w.italic) / (w.align == :right ? 1 : 2)
   fill!(paint, colour(t, w.colour))
-  blob = Skia.sk_textblob_make_from_string(w.text, f.raw, Skia.SK_TEXT_ENCODING_UTF8)
+  s = String(w.text)
+  blob = GC.@preserve s Skia.sk_textblob_make_from_text(pointer(s), Csize_t(ncodeunits(s)), f.raw, Skia.SK_TEXT_ENCODING_UTF8)
   # The middle of a line of text is the middle of its capital letters
   Skia.sk_canvas_draw_text_blob(ctx, blob, flt(x), flt(w.y + font_metrics(f).capHeight / 2), paint)
   Skia.sk_textblob_unref(blob)
