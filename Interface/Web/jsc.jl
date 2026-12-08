@@ -196,6 +196,7 @@ end
 
 "Stop with an error where JavaScriptCore can't be called from. Where it can, give it back what Julia has freed."
 guard() = begin
+  Sys.isapple() || error("JavaScriptCore is only available on macOS")
   athome() || error("JavaScript can run only in the main task of a thread, not in a task that @async or @spawn made")
   isempty(DROPPED) || release_dropped()
 end
@@ -530,6 +531,7 @@ collect!(c::Context) = (isopen(c) || return; guard(); ccall((:JSGarbageCollect, 
 
 # A pointer to a Julia function is made when the program starts: one that's made while this file is compiled is no good later
 __init__() = begin
+  Sys.isapple() || return nothing
   # To stop a script that runs too long, JavaScriptCore by default halts the thread from another thread and changes
   # the code that it's running. In a Julia program that never returns: the thread waits for ever. With this setting
   # the script itself looks, each time round a loop, whether it has to stop. It has to be set before the first context

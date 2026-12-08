@@ -82,13 +82,18 @@ mgr() = begin
   manager[]
 end
 
-const SYSTEM = ".AppleSystemUIFont"
-# The fonts that Safari draws these names with
-const GENERIC = Dict("serif" => "Times", "sans-serif" => "Helvetica", "monospace" => "Courier", "cursive" => "Apple Chancery", "fantasy" => "Papyrus",
-                     "system-ui" => SYSTEM, "-apple-system" => SYSTEM, "blinkmacsystemfont" => SYSTEM,
-                     "ui-sans-serif" => SYSTEM, "ui-rounded" => SYSTEM, "ui-serif" => "Times", "ui-monospace" => "Menlo",
-                     "math" => "STIX Two Math", "emoji" => "Apple Color Emoji")
-const STANDARD = "Times"
+const SYSTEM = Sys.iswindows() ? "Segoe UI" : ".AppleSystemUIFont"
+# The fonts that Safari draws these names with (and Windows equivalents)
+const GENERIC = Sys.iswindows() ?
+  Dict("serif" => "Times New Roman", "sans-serif" => "Arial", "monospace" => "Consolas", "cursive" => "Comic Sans MS", "fantasy" => "Impact",
+       "system-ui" => SYSTEM, "-apple-system" => SYSTEM, "blinkmacsystemfont" => SYSTEM,
+       "ui-sans-serif" => SYSTEM, "ui-rounded" => SYSTEM, "ui-serif" => "Times New Roman", "ui-monospace" => "Consolas",
+       "math" => "Cambria Math", "emoji" => "Segoe UI Emoji") :
+  Dict("serif" => "Times", "sans-serif" => "Helvetica", "monospace" => "Courier", "cursive" => "Apple Chancery", "fantasy" => "Papyrus",
+       "system-ui" => SYSTEM, "-apple-system" => SYSTEM, "blinkmacsystemfont" => SYSTEM,
+       "ui-sans-serif" => SYSTEM, "ui-rounded" => SYSTEM, "ui-serif" => "Times", "ui-monospace" => "Menlo",
+       "math" => "STIX Two Math", "emoji" => "Apple Color Emoji")
+const STANDARD = Sys.iswindows() ? "Times New Roman" : "Times"
 
 covers(f::WebFace, c::Char) = isempty(f.ranges) || any(r -> UInt32(c) in r, f.ranges)
 
@@ -211,8 +216,10 @@ face(name::String, weight::Int, italic::Bool, width::Real=100.0) = begin
     end
     st = style(100clamp(round(Int, weight / 100), 1, 9), italic, width)
     found = is_web ? Ptr{Skia.sk_typeface_t}(C_NULL) : Skia.sk_fontmgr_match_family_style(mgr(), name, st)
-    # A family that has no such face, which shouldn't happen, is drawn in the font that every Mac has
+    # A family that has no such face, which shouldn't happen, is drawn in the font that every system has
     found == C_NULL && name != STANDARD && (found = Skia.sk_fontmgr_match_family_style(mgr(), STANDARD, st))
+    found == C_NULL && (found = Skia.sk_fontmgr_match_family_style(mgr(), "Arial", st))
+    found == C_NULL && (found = Skia.sk_fontmgr_match_family_style(mgr(), "", st))
     Skia.sk_fontstyle_delete(st)
     width == 100 || found == C_NULL || (found = narrowed(found, name, weight, italic, width))
     found
