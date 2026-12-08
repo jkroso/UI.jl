@@ -8,9 +8,6 @@
 # `load(address)` gives the bytes of a picture or a video that the page names,
 # and `now()` gives how many seconds ago the page was first shown.
 #
-# A script can start, stop and move a <video> too (`play()`, `pause()`,
-# `currentTime`): video.jl keeps how far each has got. A video makes no sound.
-#
 # What `start!` gives back is for live.jl, which tells the scripts when an
 # animation or a transition has ended (`animationend`, `transitionend`): the
 # event then names what ended.
@@ -34,7 +31,7 @@
 @use "./dom" Element attr
 @use "./canvas" Board Shape Gradient Pattern board clear! add! paint! clip! inside rect! write! measure lettering stamp! pixels pixels! address ink written replay_commands!
 @use "./canvas" save! restore! matrix! turn! image! unflip! times BLENDS SAME
-@use "./video" frame play spot play! pause! seek!
+@use "./video" frame play spot
 @use "./main" Pictures film
 @use "./gl" => Webgl
 
@@ -576,34 +573,6 @@ Object.defineProperties(HTMLImageElement.prototype, {
   naturalHeight: {configurable: true, get() { flushDOM(); return (native.size(this[ID]) || [0, 0])[1] }},
   complete: {configurable: true, get() { if (this._imgComplete === false) return false; flushDOM(); return !this.getAttribute('src') || native.size(this[ID]) != null }},
 })
-// A <video> that a script starts, stops and moves. It shows its pictures and makes no sound.
-const flag = name => ({configurable: true, enumerable: true, get() { return this.hasAttribute(name) }, set(v) { v ? this.setAttribute(name, '') : this.removeAttribute(name) }})
-Object.defineProperties(HTMLVideoElement.prototype, {
-  videoWidth: {configurable: true, get() { flushDOM(); return (native.size(this[ID]) || [0, 0])[0] }},
-  videoHeight: {configurable: true, get() { flushDOM(); return (native.size(this[ID]) || [0, 0])[1] }},
-  autoplay: flag('autoplay'), loop: flag('loop'), controls: flag('controls'), muted: flag('muted'), playsInline: flag('playsinline'),
-  currentTime: {configurable: true, get() { flushDOM(); return native.media(this[ID])[0] }, set(v) { if (Number.isFinite(+v)) { flushDOM(); native.seek(this[ID], +v) } }},
-  paused: {configurable: true, get() { flushDOM(); return !native.media(this[ID])[1] }},
-  duration: {configurable: true, get() { flushDOM(); return native.media(this[ID])[2] ?? NaN }},
-  ended: {configurable: true, get() { flushDOM(); const [t, going, long] = native.media(this[ID]); return !going && long != null && t >= long }},
-  readyState: {configurable: true, get() { flushDOM(); return native.media(this[ID])[2] == null ? 0 : 4 }},
-  src: {configurable: true, enumerable: true, get() { const v = this.getAttribute('src'); return v == null ? '' : new URL(v, document.baseURI).href },
-        set(v) { this.setAttribute('src', String(v)) }},
-  poster: {configurable: true, enumerable: true, get() { return this.getAttribute('poster') ?? '' }, set(v) { this.setAttribute('poster', String(v)) }},
-  volume: {configurable: true, writable: true, value: 1},
-  playbackRate: {configurable: true, writable: true, value: 1},
-  play: {configurable: true, writable: true, value: function play() {
-    flushDOM()
-    if (native.media(this[ID])[2] == null) return Promise.reject(new DOMException('The video can\'t be read', 'NotSupportedError'))
-    native.play(this[ID])
-    this.dispatchEvent(new Event('play'))
-    this.dispatchEvent(new Event('playing'))
-    return Promise.resolve()
-  }},
-  pause: {configurable: true, writable: true, value: function pause() { if (!this.paused) { flushDOM(); native.pause(this[ID]); this.dispatchEvent(new Event('pause')) } }},
-  load: {configurable: true, writable: true, value: function load() {}},
-  canPlayType: {configurable: true, writable: true, value: function canPlayType(kind) { return /mp4|quicktime|m4v/i.test(String(kind)) ? 'maybe' : '' }},
-})
 
 // --- what ended ---------------------------------------------------------------------------
 
@@ -811,16 +780,6 @@ start!(js::Context; node, load=address -> nothing, pictures=nothing, now=() -> 0
       nothing
     end),
     "url" => (id, kind, quality) -> address(at(id), kind, something(quality, 0.92)),
-    # A <video>: how far it has got, whether it plays, and how long it is. Then what starts it, stops it and moves it.
-    "media" => id -> begin
-      e = node(id)::Element
-      v = reel(e)
-      t, going = spot(play(e), now(), haskey(e.attrs, "loop"))
-      [t, going, v === nothing ? nothing : v.long]
-    end,
-    "play" => id -> (e = node(id)::Element; reel(e); play!(play(e), now(), haskey(e.attrs, "loop")); changed(); nothing),
-    "pause" => id -> (e = node(id)::Element; pause!(play(e), now(), haskey(e.attrs, "loop")); changed(); nothing),
-    "seek" => (id, t) -> (e = node(id)::Element; reel(e); seek!(play(e), now(), t, haskey(e.attrs, "loop")); changed(); nothing),
   )
   ending = evaluate(js, CONTEXT; name="canvas.js")(natives)
   Webgl.start!(js; node, picture, board=at)

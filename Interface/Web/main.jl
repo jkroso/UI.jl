@@ -260,8 +260,16 @@ there was one: lay the page out again then, to see it play.
 toggle!(p::Page, x, y; scroll=0.0, high=NaN) = begin
   x, y, s, vh = x / p.zoom, y / p.zoom, scroll / p.zoom, high / p.zoom
   i = findlast(q -> (dy = q.fixed ? s : Paint.sticky_shift(p.list, q.element, s, vh); py = y - dy; q.element.tag == "video" && q.left <= x < q.left + q.wide && q.top <= py < q.top + q.tall), p.list.places)
-  (i === nothing || !haskey(p.list.places[i].element.attrs, "controls")) && return false
-  e = p.list.places[i].element
+  i !== nothing && toggle!(p, p.list.places[i].element)
+end
+
+"""
+Start or stop the video of the <video> element `e` of the page, as a click on
+it does in a browser. True when `e` is a video that shows its buttons
+(`controls`): lay the page out again then, to see it play.
+"""
+toggle!(p::Page, e::Element) = begin
+  (e.tag == "video" && haskey(e.attrs, "controls")) || return false
   at, again = something(p.at, 0.0), haskey(e.attrs, "loop")
   how = Film.play(e)
   Film.spot(how, at, again)[2] ? Film.pause!(how, at, again) : Film.play!(how, at, again)

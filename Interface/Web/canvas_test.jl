@@ -191,7 +191,9 @@ end
   # A script starts, moves and stops a video, and draws its picture on a canvas
   @test js("[v.paused, v.duration, v.videoWidth, v.videoHeight, v.currentTime, v.readyState].join()") == "true,2,64,48,0,4"
   js("x.drawImage(v, 0, 0)")
-  @test js("Array.from(x.getImageData(10, 10, 1, 1).data).join()")[1:2] in ("24", "25") && js("var played = 0; v.addEventListener('play', () => played++); v.currentTime = 1.5; v.play(); [v.paused, played].join()") == "false,1"
+  @test js("Array.from(x.getImageData(10, 10, 1, 1).data).join()")[1:2] in ("24", "25")
+  # The `play` event comes a moment after `play()`, as in a browser
+  @test js("var played = 0; v.addEventListener('play', () => played++); v.currentTime = 1.5; v.play(); v.paused") === false && js("played") == 1
   @test Web.moving(Live.page!(l)) && js("v.currentTime >= 1.5 && v.currentTime < 2") === true
   js("x.drawImage(v, 0, 0); v.pause()")
   @test js("Array.from(x.getImageData(10, 10, 1, 1).data)[2] > 200") === true && js("v.paused") === true && !Web.moving(Live.page!(l)) && isempty(l.scripts.log)

@@ -4093,10 +4093,16 @@ const customElements = {
 
 // --- a click ------------------------------------------------------------------------------
 
-// What a click on `target` does: the page's scripts hear it, then a tick box changes. True unless a script said to do no more.
+// What a click on `target` does: the page's scripts hear it, then a tick box changes, or a video that shows its buttons
+// starts or stops. True unless a script said to do no more.
 function click(target, x, y) {
   const at = {bubbles: true, cancelable: true, clientX: x, clientY: y, screenX: x, screenY: y, detail: 1}
   if (!dispatch(target, new MouseEvent('click', at))) return false
+  const film = target instanceof Element ? target.closest('video') : null
+  if (film && film.controls) {
+    film.paused ? film.play().catch(() => {}) : film.pause()
+    return true
+  }
   let field = target instanceof Element ? target.closest('input, label, button') : null
   if (field instanceof HTMLLabelElement) field = field.control
   if (field instanceof HTMLInputElement && !field.disabled && (field.type === 'checkbox' || field.type === 'radio')) {

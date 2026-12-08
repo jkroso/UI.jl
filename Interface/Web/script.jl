@@ -811,7 +811,8 @@ natives(s::Scripts, pictures=nothing) = begin
       m = match(r"^(.*)#t=([0-9.]+)", src)
       clean = m === nothing ? src : String(m[1])
       resolved = startswith(lowercase(clean), "data:") ? clean : resolve(home(s), clean)
-      v = if pictures !== nothing && haskey(pictures.films, resolved)
+      # The layout keeps nothing for a video whose file hasn't come yet, so only a video that was read is taken from there
+      v = if pictures !== nothing && get(pictures.films, resolved, nothing) !== nothing
         pictures.films[resolved]
       else
         found = if startswith(lowercase(clean), "data:")

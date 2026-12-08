@@ -16,6 +16,7 @@
 @use "../web/browser" Browser go! back! forward! reload! can_back can_forward loading scroll!
 @use "../web/browser" => Browsers
 @use "../web/select" => Select
+@use "../web/video" => Film
 @use "./drive" drive
 
 const (; shot) = drive()
@@ -468,6 +469,58 @@ end
   @test opened == ["https://www.youtube.com/watch?v=abc"] && b.shown == "https://example.com/" && !loading(b)
   shot(w, "browser_video.png")
   close(w)
+end
+
+@testset "a video that shows its buttons" begin
+  # A click on a <video controls> starts it, and a second click stops it, as in a browser. The page is like
+  # lexifina.com's: the video shows a poster until it starts, and its big file comes late. The test's
+  # video is 64 by 48 and 2 seconds long: red for a second, then blue. The poster is green. It starts again at its end,
+  # so that it still plays after a slow run of the test.
+  html = """<!DOCTYPE html><body style="margin:0"><video src="/clip.mp4" poster="/poster.svg" controls muted playsinline preload="metadata" loop
+    style="display:block;width:320px;height:240px"></video></body>"""
+  site = Dict("https://example.com/" => ("text/html", html),
+    "https://example.com/clip.mp4" => ("video/mp4", String(read(joinpath(@__DIR__, "web_clip.mp4")))),
+    "https://example.com/poster.svg" => ("image/svg+xml", """<svg xmlns="http://www.w3.org/2000/svg" width="64" height="48"><rect width="64" height="48" fill="#0f0"/></svg>"""))
+  for scripts in (true, false)
+    # The video's file takes a while to come, as a big one does
+    held = Set(["https://example.com/clip.mp4"])
+    b = Browser(address="example.com", wide=400px, high=300px, scripts=scripts, files=Fetch.Files(getter=fake(site; held)))
+    w = Window(b, size=(400px, 300px))
+    for _ in 1:8
+      frame(w)
+    end
+    # The colour of the window at a point of the video that the play arrow doesn't cover
+    colour() = begin
+      path = joinpath(mktempdir(), "video.png")
+      save_png(path, w)
+      ps = pixels(path)
+      k = size(ps, 2) / 400
+      p = ps[ceil(Int, 40k), ceil(Int, 40k)]
+      (Int(p >> 16 & 0xff), Int(p >> 8 & 0xff), Int(p & 0xff))
+    end
+    v = Browsers.element(b, 100, 100)
+    @test v isa Element && v.tag == "video" && !Film.play(v).going
+    c = colour()
+    @test c[2] > 200 && max(c[1], c[3]) < 60
+    click!(w, (100px, 100px))
+    for _ in 1:8
+      frame(w)
+    end
+    # The view lays the page out again for the file that came a quarter of a second after its last layout
+    empty!(held)
+    for _ in 1:10
+      frame(w)
+      sleep(0.05)
+    end
+    c = colour()
+    @test Film.play(v).going && c[2] < 60 && max(c[1], c[3]) > 180
+    # The page's scripts see the video that plays, and no error
+    @test scripts ? Live.evaluate(Browsers.live(b), "(v => [v.paused, v.readyState, v.duration, v.error].join())(document.querySelector('video'))") == "false,4,2," : Browsers.live(b) === nothing
+    click!(w, (100px, 100px))
+    frame(w)
+    @test !Film.play(v).going
+    close(w)
+  end
 end
 
 @testset "selecting the words of a page" begin

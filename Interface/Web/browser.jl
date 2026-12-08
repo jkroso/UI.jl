@@ -1201,6 +1201,8 @@ click!(b::Browser, x, y) = begin
     # The page's scripts hear the click first. window.jl ticks a tick box and sends the form of a button.
     Live.click!(l, x, y) || return b
   elseif e !== nothing
+    # A click on a video that shows its buttons starts it or stops it
+    Web.toggle!(p, e) && (b.view.made = nothing; wake!(b); return b)
     button = something(Forms.within(e, "button"), e)
     Forms.tick!(e) ? (b.view.made = nothing; wake!(b)) : Forms.sends(button) && send!(b, button, button)
   end
