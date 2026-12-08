@@ -97,6 +97,7 @@ end
 "Make current again the context that was current before a script's OpenGL context was, and destroy what's freed"
 giveback!() = begin
   ACTIVE[] = C_NULL
+  Sys.isapple() || return nothing
   current() in OURS && (setcurrent(BEFORE[]); BEFORE[] = C_NULL)
   if !isempty(GONE)
     lock(GOING)

@@ -35,7 +35,9 @@
 # own, which JavaScriptCore knows nothing of: a script that ran there would end
 # the program. So `Context`, `evaluate` and `call` throw an error there.
 
-const LIB = "/System/Library/Frameworks/JavaScriptCore.framework/JavaScriptCore"
+const LIB = Sys.isapple() ? "/System/Library/Frameworks/JavaScriptCore.framework/JavaScriptCore" :
+            Sys.iswindows() ? "JavaScriptCore.dll" : "libjavascriptcoregtk-4.1.so"
+const AVAILABLE = Ref(false)
 const Handle = Ptr{Cvoid}   # a JSValueRef, a JSObjectRef, a JSStringRef or a JSContextRef
 
 "What a script threw"
@@ -184,19 +186,32 @@ frame() = Base.llvmcall(("""
     ret i64 %2
   }""", "frame"), UInt, Tuple{})
 
+"The low and high addresses of the current OS thread's stack"
+thread_stack() = if Sys.iswindows()
+  lo, hi = Ref{UInt}(0), Ref{UInt}(0)
+  ccall((:GetCurrentThreadStackLimits, "kernel32"), Cvoid, (Ref{UInt}, Ref{UInt}), lo, hi)
+  (lo[], hi[])
+else
+  thread = ccall(:pthread_self, Ptr{Cvoid}, ())
+  top = UInt(ccall(:pthread_get_stackaddr_np, Ptr{Cvoid}, (Ptr{Cvoid},), thread))
+  size = ccall(:pthread_get_stacksize_np, Csize_t, (Ptr{Cvoid},), thread)
+  (top - size, top)
+end
+
 "True when the code that's running is on the stack that its thread started with, which is where JavaScriptCore looks"
 athome() = begin
   sp = frame()
   MAIN_LOW[] <= sp < MAIN_HIGH[] && return true
-  thread = ccall(:pthread_self, Ptr{Cvoid}, ())
-  top = UInt(ccall(:pthread_get_stackaddr_np, Ptr{Cvoid}, (Ptr{Cvoid},), thread))
-  size = ccall(:pthread_get_stacksize_np, Csize_t, (Ptr{Cvoid},), thread)
-  top - size <= sp < top
+  # On Windows, Julia tasks run on Win32 fibers whose own stack bounds replace the TEB's,
+  # so `GetCurrentThreadStackLimits` would always include `sp` even inside `@async`/`@spawn`.
+  Sys.iswindows() && return false
+  lo, hi = thread_stack()
+  lo <= sp < hi
 end
 
 "Stop with an error where JavaScriptCore can't be called from. Where it can, give it back what Julia has freed."
 guard() = begin
-  Sys.isapple() || error("JavaScriptCore is only available on macOS")
+  AVAILABLE[] || error("JavaScriptCore ($LIB) is not available")
   athome() || error("JavaScript can run only in the main task of a thread, not in a task that @async or @spawn made")
   isempty(DROPPED) || release_dropped()
 end
@@ -529,28 +544,70 @@ end
 "Ask JavaScriptCore to free what no script can reach"
 collect!(c::Context) = (isopen(c) || return; guard(); ccall((:JSGarbageCollect, LIB), Cvoid, (Handle,), c.ref))
 
+"Locate and load `JavaScriptCore.dll` on Windows (including sibling DLLs like `WTF.dll` and ICU)"
+load_windows_jsc() = begin
+  candidates = String[]
+  env_path = get(ENV, "LADDER_JSC_DLL", "")
+  isempty(env_path) || push!(candidates, env_path)
+  push!(candidates, joinpath(homedir(), "ladder-win", "webkit", "JavaScriptCore.dll"))
+  pw = joinpath(homedir(), "AppData", "Local", "ms-playwright")
+  if isdir(pw)
+    for d in sort(readdir(pw); rev=true)
+      startswith(d, "webkit-") || continue
+      push!(candidates, joinpath(pw, d, "JavaScriptCore.dll"))
+    end
+  end
+  for path in candidates
+    isfile(path) || continue
+    dir = dirname(path)
+    # Add the DLL's folder to the search order so JavaScriptCore.dll resolves WTF.dll and ICU beside it
+    ccall((:SetDllDirectoryW, "kernel32"), Cint, (Cwstring,), dir)
+    h = Base.Libc.Libdl.dlopen_e(path)
+    if h != C_NULL
+      return true
+    end
+  end
+  Base.Libc.Libdl.dlopen_e(LIB) != C_NULL
+end
+
+"Set a `JSC_*` environment variable where both Julia and JavaScriptCore's C runtime (`getenv`) see it."
+set_jsc_env(k::String, v::String) = begin
+  haskey(ENV, k) && return
+  ENV[k] = v
+  # On Windows, Julia's `ENV` calls Win32 `SetEnvironmentVariableW`, which doesn't update
+  # `ucrtbase`'s cached `environ` read by `getenv()` inside `JavaScriptCore.dll`.
+  if Sys.iswindows()
+    try
+      ccall((:_wputenv_s, "ucrtbase"), Cint, (Cwstring, Cwstring), k, v)
+    catch
+    end
+  end
+  nothing
+end
+
 # A pointer to a Julia function is made when the program starts: one that's made while this file is compiled is no good later
 __init__() = begin
-  Sys.isapple() || return nothing
+  AVAILABLE[] = false
   # To stop a script that runs too long, JavaScriptCore by default halts the thread from another thread and changes
   # the code that it's running. In a Julia program that never returns: the thread waits for ever. With this setting
   # the script itself looks, each time round a loop, whether it has to stop. It has to be set before the first context
   # is made. A loop of 300 million steps took 0.37 s with it and 0.31 s without.
-  get!(ENV, "JSC_usePollingTraps", "1")
+  set_jsc_env("JSC_usePollingTraps", "1")
   # JavaScriptCore's collector runs on a background thread by default and halts this thread at any time to scan its
   # stack. When Julia is running an @async task on a heap stack above this thread's OS stack, the scan length
   # underflows and JavaScriptCore aborts with out-of-memory. Collecting synchronously keeps scanning inside calls
   # where `guard` has already checked the stack.
-  get!(ENV, "JSC_useConcurrentGC", "0")
-  thread = ccall(:pthread_self, Ptr{Cvoid}, ())
-  top = UInt(ccall(:pthread_get_stackaddr_np, Ptr{Cvoid}, (Ptr{Cvoid},), thread))
-  size = ccall(:pthread_get_stacksize_np, Csize_t, (Ptr{Cvoid},), thread)
-  MAIN_HIGH[] = top
-  MAIN_LOW[] = top - size
+  set_jsc_env("JSC_useConcurrentGC", "0")
+  ok = Sys.isapple() ? true : Sys.iswindows() ? load_windows_jsc() : Base.Libc.Libdl.dlopen_e(LIB) != C_NULL
+  ok || return nothing
+  lo, hi = thread_stack()
+  MAIN_LOW[] = lo
+  MAIN_HIGH[] = hi
   EMPTY_STR[] = ccall((:JSStringCreateWithUTF8CString, LIB), Handle, (Cstring,), "")
   LENGTH_STR[] = ccall((:JSStringCreateWithUTF8CString, LIB), Handle, (Cstring,), "length")
   CALLED[] = @cfunction(called, Handle, (Handle, Handle, Handle, Csize_t, Ptr{Handle}, Ptr{Handle}))
   STOP[] = @cfunction(stop, Bool, (Handle, Ptr{Cvoid}))
+  AVAILABLE[] = true
 end
 
 export Context, Object, ScriptError, Raw, Native, Value, evaluate, call
