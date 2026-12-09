@@ -1329,3 +1329,37 @@ end
     close(l_vid)
   end
 end
+
+"The box of the element whose id is `id`, in the page that `l` showed last"
+box_of(l, id) = begin
+  walk(b) = begin
+    b.element !== nothing && get(b.element.attrs, "id", "") == id && return b
+    for k in Iterators.flatten((b.children, b.over))
+      k.kind in (:text, :break) && continue
+      found = walk(k)
+      found === nothing || return found
+    end
+    nothing
+  end
+  walk(Live.seen(l).root)
+end
+
+@testset "a box with a place of its own stays put when the page is laid out again" begin
+  # A heading hidden as text for screen readers is: `position: absolute` with no top, in a part that no script
+  # changes. A layout after a script changed the line above reuses that part, and placed the heading again from
+  # where the last layout had put it, a margin further each time. The page grew longer than what's in it.
+  l = Live.live("""<!DOCTYPE html><style>body { margin: 0 } .vh { position: absolute; width: 1px; height: 1px; overflow: hidden }</style>
+    <body><p id=n style="margin:0;height:20px">0</p><section><h2 id=h class=vh style="margin: 20px 7px">Hidden</h2><p style="margin:0;height:10px">Words</p></section>
+    <footer style="height:30px">End</footer></body>"""; wide=400, high=100)
+  tall = Live.page!(l).tall
+  h = box_of(l, "h")
+  x, y = h.x, h.y
+  for i in 1:5
+    js(l, "document.getElementById('n').textContent = '$i'")
+    Live.page!(l)
+  end
+  h = box_of(l, "h")
+  @test (h.x, h.y) == (x, y)
+  @test Live.seen(l).tall == tall
+  close(l)
+end

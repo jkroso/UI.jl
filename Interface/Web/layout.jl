@@ -45,6 +45,9 @@ struct LayoutMemo
   notch::NTuple{3,Float64}
   pend_out::Vector{Box}
   fixed_out::Vector{Box}
+  # Where each box of `pend_out`, then of `fixed_out`, is in the text, as it was when it waited: placing one moves it
+  # from there, so a box that's laid out again from this memo puts them back first
+  out_at::Vector{Tuple{Float64,Float64,Union{Nothing,Tuple{Box,Float64,Float64}}}}
 end
 
 mutable struct Pass
@@ -500,6 +503,9 @@ content!(b::Box, p::Pass, flow::Flow, fx, fy) = begin
       b.baseline = m.baseline
       b.first = m.first
       b.notch = m.notch
+      for (k, (x, y, lone)) in zip(Iterators.flatten((m.pend_out, m.fixed_out)), m.out_at)
+        k.x, k.y, k.lone = x, y, lone
+      end
       isempty(m.pend_out) || isempty(p.pending) || append!(p.pending[end], m.pend_out)
       isempty(m.fixed_out) || append!(p.fixed, m.fixed_out)
       p.layout_skipped !== nothing && push!(p.layout_skipped, b)
@@ -596,7 +602,7 @@ content!(b::Box, p::Pass, flow::Flow, fx, fy) = begin
       fixed_out = length(p.fixed) > fix0 ? p.fixed[fix0+1:end] : Box[]
       b.layout_memo = LayoutMemo(b.width, b.cbh, b.forced, b.padding, b.border, b.margin, b.item,
                                  p.wide, p.high, p.mode, b.height, b.sure, b.below, b.baseline, b.first, b.notch,
-                                 pend_out, fixed_out)
+                                 pend_out, fixed_out, [(k.x, k.y, k.lone) for k in Iterators.flatten((pend_out, fixed_out))])
     else
       b.layout_memo = nothing
     end
