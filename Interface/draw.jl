@@ -1431,8 +1431,13 @@ const pasteboard = Ref("")
 "The text on the system's clipboard"
 clipboard(w::AbstractWindow) = begin
   isempty(w.glfw) && return pasteboard[]
-  text = ccall((:glfwGetClipboardString, GLFW.libglfw), Cstring, (GLFW.Window,), w.glfw[1])
-  text == C_NULL ? "" : unsafe_string(text)
+  try
+    text = ccall((:glfwGetClipboardString, GLFW.libglfw), Cstring, (GLFW.Window,), w.glfw[1])
+    text == C_NULL ? "" : unsafe_string(text)
+  catch e
+    e isa GLFW.GLFWError && e.code == GLFW.FORMAT_UNAVAILABLE && return ""
+    rethrow()
+  end
 end
 
 "Put `text` on the system's clipboard"
