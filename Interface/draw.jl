@@ -69,12 +69,15 @@ end
 
 "How far a node's shadow reaches past its left, top, right and bottom edges"
 shadow_reach(ui::ConcreteUI) = (0px, 0px, 0px, 0px)
-shadow_reach(ui::ConcreteRect) = begin
-  s = ui.from.shadow
+shadow_reach(ui::ConcreteRect)::NTuple{4,px} = begin
+  from = ui.from
+  from isa Container || return (0px, 0px, 0px, 0px)
+  s = from.shadow::Shadow
   isempty(s) && return (0px, 0px, 0px, 0px)
   # A blur fades out over 3 sigma, and sigma is half of the blur
-  grow = s.spread + 1.5s.blur
-  (max(0px, grow - s.x), max(0px, grow - s.y), max(0px, grow + s.x), max(0px, grow + s.y))
+  sx, sy = convert(px, s.x), convert(px, s.y)
+  grow = convert(px, s.spread) + 1.5convert(px, s.blur)
+  (max(0px, grow - sx), max(0px, grow - sy), max(0px, grow + sx), max(0px, grow + sy))
 end
 
 "A Skia path around a node's shape: its slice if it's a Wedge, or its box with `grow` added to each side"
