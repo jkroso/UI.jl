@@ -549,6 +549,7 @@ load_windows_jsc() = begin
   candidates = String[]
   env_path = get(ENV, "LADDER_JSC_DLL", "")
   isempty(env_path) || push!(candidates, env_path)
+  push!(candidates, joinpath(Sys.BINDIR, "JavaScriptCore.dll"))
   push!(candidates, joinpath(homedir(), "ladder-win", "webkit", "JavaScriptCore.dll"))
   pw = joinpath(homedir(), "AppData", "Local", "ms-playwright")
   if isdir(pw)
