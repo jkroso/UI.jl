@@ -114,6 +114,7 @@ end
 # The pointers that JavaScriptCore calls Julia through: `called` for a script's call, and `stop` for a script that ran too long
 const CALLED = Ref{Ptr{Cvoid}}(C_NULL)
 const STOP = Ref{Ptr{Cvoid}}(C_NULL)
+const SYNC_COLLECT = Ref{Ptr{Cvoid}}(C_NULL)
 const MAIN_LOW = Ref{UInt}(0)
 const MAIN_HIGH = Ref{UInt}(0)
 const EMPTY_STR = Ref{Handle}(C_NULL)
@@ -542,7 +543,17 @@ call(c::Context, name::AbstractString, args...) = begin
 end
 
 "Ask JavaScriptCore to free what no script can reach"
-collect!(c::Context) = (isopen(c) || return; guard(); ccall((:JSGarbageCollect, LIB), Cvoid, (Handle,), c.ref))
+collect!(c::Context) = begin
+  isopen(c) || return
+  guard()
+  f = SYNC_COLLECT[]
+  if f != C_NULL
+    ccall(f, Cvoid, (Handle,), c.ref)
+  else
+    ccall((:JSGarbageCollect, LIB), Cvoid, (Handle,), c.ref)
+  end
+  nothing
+end
 
 "Locate and load `JavaScriptCore.dll` on Windows (including sibling DLLs like `WTF.dll` and ICU)"
 load_windows_jsc() = begin
@@ -601,6 +612,18 @@ __init__() = begin
   set_jsc_env("JSC_useConcurrentGC", "0")
   ok = Sys.isapple() ? true : Sys.iswindows() ? load_windows_jsc() : Base.Libc.Libdl.dlopen_e(LIB) != C_NULL
   ok || return nothing
+  lib = Base.Libc.Libdl.dlopen_e(LIB)
+  if lib != C_NULL
+    # Even with JSC_useConcurrentGC=0, JSC's Eden/Full GCActivityCallback run-loop timers call Heap::collectAsync,
+    # waking the background JSC Heap Collector Thread during Cocoa/GLFW event polling. Disable the GC timers before
+    # any context group is created so collection only runs synchronously inside guarded JSC calls.
+    disable = Base.Libc.Libdl.dlsym(lib, :JSDisableGCTimer; throw_error=false)
+    disable === nothing || ccall(disable, Cvoid, ())
+    sync = Base.Libc.Libdl.dlsym(lib, :JSSynchronousGarbageCollectForDebugging; throw_error=false)
+    SYNC_COLLECT[] = sync === nothing ? C_NULL : sync
+  else
+    SYNC_COLLECT[] = C_NULL
+  end
   lo, hi = thread_stack()
   MAIN_LOW[] = lo
   MAIN_HIGH[] = hi

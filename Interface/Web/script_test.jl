@@ -92,8 +92,17 @@ lines(l, level=:log) = [text for (lv, text) in l.scripts.log if lv == level]
       end
       @test worker !== nothing
       JS.evaluate(c, "var live = []; for (let i = 0; i < 300000; i++) live.push({a: i, b: {c: i}, s: 'x' + i}); live.length")
+      cfmode = Sys.isapple() ? unsafe_load(cglobal((:kCFRunLoopDefaultMode, "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation"), Ptr{Cvoid})) : C_NULL
       for _ in 1:100
         JS.evaluate(c, "(() => { let a = []; for (let i = 0; i < 50000; i++) a.push({x: i, y: live[i]}); return a.length })()")
+        # Pump the main CFRunLoop without blocking (like GLFW.PollEvents) so any enabled JSC GCActivityCallback
+        # timer would fire Heap::collectAsync on the background collector thread while the @async task runs.
+        Sys.isapple() && ccall((:CFRunLoopRunInMode, "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation"), Int32, (Ptr{Cvoid}, Cdouble, UInt8), cfmode, 0.0, 0)
+        yield()
+      end
+      JS.collect!(c)
+      Sys.isapple() && for _ in 1:20
+        ccall((:CFRunLoopRunInMode, "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation"), Int32, (Ptr{Cvoid}, Cdouble, UInt8), cfmode, 0.0, 0)
         yield()
       end
       @test JS.evaluate(c, "live.length") == 300000
