@@ -1672,8 +1672,7 @@ event may be out of date.
 """
 sync_mouse!(w::Window) = begin
   isempty(w.glfw) && return
-  x, y = GLFW.GetCursorPos(w.glfw[1])
-  pos = Vec2{px}(px(x), px(y))
+  pos = cursor_pos(w)
   pos == w.mouse && return
   w.mouse = pos
   scene = get(_scenes, objectid(w), nothing)

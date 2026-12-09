@@ -8,6 +8,7 @@
 @use "github.com/jkroso/Font.jl/units" px
 
 nswindow(w::AbstractWindow) = ccall((:glfwGetCocoaWindow, GLFW.libglfw), Ptr{Cvoid}, (GLFW.Window,), w.glfw[1])
+hwnd(w::AbstractWindow) = ccall((:glfwGetWin32Window, GLFW.libglfw), Ptr{Cvoid}, (GLFW.Window,), w.glfw[1])
 
 const full_size_content = UInt(1) << 15 # NSWindowStyleMaskFullSizeContentView
 const title_hidden = 1                   # NSWindowTitleHidden
@@ -234,11 +235,22 @@ Call it from a `KeyPress{Keys.mouse_left}` handler on an empty part of your top
 bar. It returns when the mouse button is released.
 """
 drag_window!(w::AbstractWindow) = begin
-  (Sys.isapple() && !isempty(w.glfw)) || return w
-  win = nswindow(w)
-  with_pool() do
-    event = msg(msg(cls("NSApplication"), "sharedApplication"), "currentEvent")
-    event == C_NULL || msg(win, "performWindowDragWithEvent:", event)
+  isempty(w.glfw) && return w
+  if Sys.isapple()
+    win = nswindow(w)
+    with_pool() do
+      event = msg(msg(cls("NSApplication"), "sharedApplication"), "currentEvent")
+      event == C_NULL || msg(win, "performWindowDragWithEvent:", event)
+    end
+  elseif Sys.iswindows()
+    win = hwnd(w)
+    if win != C_NULL
+      ccall((:ReleaseCapture, "user32"), Cint, ())
+      ccall((:SendMessageW, "user32"), Cssize_t, (Ptr{Cvoid}, Cuint, Csize_t, Cssize_t),
+            win, Cuint(0x00A1), Csize_t(2), Cssize_t(0))   # WM_NCLBUTTONDOWN, HTCAPTION
+    end
+  else
+    return w
   end
   # The drag uses up the release, so the window never hears the button go up
   Keys.mouse_left in w.keys && (w.keys ⊻= Keys.mouse_left)
@@ -252,15 +264,31 @@ dark_mode() = Sys.isapple() && with_pool() do
 end
 
 """
-Draw the parts of the window that macOS draws, like the close button and the
+Draw the parts of the window that the OS draws, like the title bar and the
 window's edge, in dark or light mode. Your app draws everything else, so it
 picks its own colours to match.
 """
 set_dark!(w::AbstractWindow, dark::Bool) = begin
-  (Sys.isapple() && !isempty(w.glfw)) || return w
-  with_pool() do
-    name = nsstring(dark ? "NSAppearanceNameDarkAqua" : "NSAppearanceNameAqua")
-    msg(nswindow(w), "setAppearance:", msg(cls("NSAppearance"), "appearanceNamed:", name))
+  isempty(w.glfw) && return w
+  if Sys.isapple()
+    with_pool() do
+      name = nsstring(dark ? "NSAppearanceNameDarkAqua" : "NSAppearanceNameAqua")
+      msg(nswindow(w), "setAppearance:", msg(cls("NSAppearance"), "appearanceNamed:", name))
+    end
+  elseif Sys.iswindows()
+    win = hwnd(w)
+    if win != C_NULL
+      val = Ref{Cint}(dark ? 1 : 0)
+      # DWMWA_USE_IMMERSIVE_DARK_MODE: 20 on Windows 10 20H1+/11, 19 on earlier Windows 10
+      for attr in (UInt32(20), UInt32(19))
+        try
+          ccall((:DwmSetWindowAttribute, "dwmapi"), Int32, (Ptr{Cvoid}, UInt32, Ptr{Cvoid}, UInt32),
+                win, attr, val, UInt32(sizeof(Cint))) == 0 && break
+        catch
+          break
+        end
+      end
+    end
   end
   w
 end
