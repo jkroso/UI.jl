@@ -1321,7 +1321,8 @@ end
 # scrolling, such as an MX Master, says that it's a trackpad.
 onscroll(v::STLViewer, e::MouseScroll) = begin
   keys = held(e.window)
-  (keys == Keys.cmd || (v.fill && keys == Keys(0))) || return
+  primary = Sys.isapple() ? Keys.cmd : Keys.ctrl
+  (keys == primary || (v.fill && keys == Keys(0))) || return
   zoom!(v, exp(e.delta[2].value / 10), e.window.mouse)
   handled
 end

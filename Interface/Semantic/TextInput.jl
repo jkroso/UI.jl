@@ -190,6 +190,8 @@ end
 
 # The key that goes with A, C, X and V: Cmd on a Mac and Ctrl elsewhere
 const command = Sys.isapple() ? Keys.cmd : Keys.ctrl
+# The key that moves or deletes a word: Opt on a Mac and Ctrl elsewhere
+const word_mod = Sys.isapple() ? Keys.opt : Keys.ctrl
 
 """
 Do what `key` does in a text field. It returns `handled` when the key did
@@ -199,7 +201,8 @@ for, like Enter, Escape and the up and down arrows, go on up to them.
 handle_key!(input::TextInput, key, window) = begin
   shift = Keys.shft in window.keys
   cmd = command in window.keys
-  word = Keys.opt in window.keys
+  word = word_mod in window.keys
+  edge = Sys.isapple() && cmd
   n = length(input.text)
   if cmd && key == Keys.a
     input.anchor = 0
@@ -212,7 +215,7 @@ handle_key!(input::TextInput, key, window) = begin
     # A field holds one line, so the lines of what's pasted are joined with spaces
     type!(input, replace(clipboard(window), r"\r?\n|\r" => " "))
   elseif key == Keys.left
-    if cmd
+    if edge
       move!(input, 0, shift)
     elseif word
       move!(input, word_start(input), shift)
@@ -222,7 +225,7 @@ handle_key!(input::TextInput, key, window) = begin
       move!(input, input.cursor - 1, shift)
     end
   elseif key == Keys.right
-    if cmd
+    if edge
       move!(input, n, shift)
     elseif word
       move!(input, word_end(input), shift)
@@ -239,7 +242,7 @@ handle_key!(input::TextInput, key, window) = begin
     if has_selection(input)
       delete_selection!(input)
     elseif input.cursor > 0
-      cut!(input, cmd ? 0 : word ? word_start(input) : input.cursor - 1, input.cursor)
+      cut!(input, edge ? 0 : word ? word_start(input) : input.cursor - 1, input.cursor)
     else
       # At the start of the field it has nothing to take away, so the node above the field can use it,
       # like a field of addresses that takes away the last address
