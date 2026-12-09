@@ -333,6 +333,137 @@ guard!() = begin
   nothing
 end
 
+# --- the keys that play and stop -------------------------------------------------------
+#
+# A Mac's keyboard has a key with ▶︎⏸ on it (F8 on most), and headphones have a
+# button that does the same. macOS sends such a press to one app: the one that
+# last told macOS it plays something. The Control Centre's Now Playing card
+# shows that app, the name of what it plays, and how far through it is.
+#
+#     listen_keys!(command -> ...)   # command is :toggle, :play or :pause
+#     now_playing!(:playing, title="Holiday", duration=63, position=12, speed=1)
+#
+# `listen_keys!` asks macOS for the presses. The function returns true if it
+# did something, and false if the app has nothing to play now. `now_playing!`
+# tells macOS what the app plays, so that the presses come to it.
+
+const MediaPlayer = "/System/Library/Frameworks/MediaPlayer.framework/MediaPlayer"
+
+# The function that a press goes to, once `listen_keys!` has been called
+const on_key = Ref{Any}(nothing)
+# The object that macOS tells of each press. It's made once and kept as long as the app runs.
+const key_target = Ref{Object}(C_NULL)
+
+# What a handler tells macOS: it did what the key asked, or there's nothing to play, or it went wrong
+const DONE, NOTHING, BROKE = 0, 100, 200
+
+"Run the function that `listen_keys!` was given, for `command`, and say how it went as macOS wants"
+pressed(command::Symbol) = begin
+  f = on_key[]
+  f === nothing && return NOTHING
+  try
+    Base.invokelatest(f, command) ? DONE : NOTHING
+  catch e
+    @error "The $command key went wrong" exception=(e, catch_backtrace())
+    BROKE
+  end
+end
+
+# The app's code runs on the main thread. A press that macOS gives to another thread waits here, and the main thread runs it.
+const later = Symbol[]
+const later_lock = ReentrantLock()
+
+run_later(::Ptr{Cvoid})::Cvoid = begin
+  commands = lock(later_lock) do
+    c = copy(later)
+    empty!(later)
+    c
+  end
+  foreach(pressed, commands)
+  nothing
+end
+
+"`pressed(command)` on the main thread: now if this is it, or soon if it isn't, which is then taken as done"
+answer(command::Symbol) = begin
+  ccall(:pthread_main_np, Cint, ()) == 1 && return pressed(command)
+  lock(() -> push!(later, command), later_lock)
+  ccall(:dispatch_async_f, Cvoid, (Ptr{Cvoid}, Ptr{Cvoid}, Ptr{Cvoid}), cglobal(:_dispatch_main_q), C_NULL,
+        @cfunction(run_later, Cvoid, (Ptr{Cvoid},)))
+  DONE
+end
+
+toggle_pressed(::Object, ::Object, ::Object)::Int = answer(:toggle)
+play_pressed(::Object, ::Object, ::Object)::Int = answer(:play)
+pause_pressed(::Object, ::Object, ::Object)::Int = answer(:pause)
+
+"""
+Call `f(command)` each time the key that plays and stops is pressed, or a
+headphone's button, while macOS thinks this app plays: `command` is `:toggle`
+for the key, and `:play` or `:pause` for a click on the Control Centre's card.
+`f` returns true if it played or stopped something. Call `now_playing!` too,
+or macOS sends the presses to the app that played last.
+"""
+listen_keys!(f) = begin
+  on_key[] = f
+  key_target[] == C_NULL || return nothing
+  Base.Libc.Libdl.dlopen(MediaPlayer)
+  class = cls("UIMediaKeys")
+  if class == C_NULL
+    class = ccall((:objc_allocateClassPair, libobjc), Object, (Object, Cstring, Csize_t), cls("NSObject"), "UIMediaKeys", 0)
+    ccall((:objc_registerClassPair, libobjc), Cvoid, (Object,), class)
+  end
+  # The class outlives this file when the file is loaded again, so give it the functions as they are now.
+  # Each takes the MPRemoteCommandEvent and returns an MPRemoteCommandHandlerStatus, which is an NSInteger.
+  for (name, f) in (("toggle:", @cfunction(toggle_pressed, Int, (Object, Object, Object))),
+                    ("play:", @cfunction(play_pressed, Int, (Object, Object, Object))),
+                    ("pause:", @cfunction(pause_pressed, Int, (Object, Object, Object))))
+    ccall((:class_replaceMethod, libobjc), Object, (Object, Object, Object, Cstring), class, sel(name), f, "q@:@")
+  end
+  key_target[] = msg(msg(class, "alloc"), "init")
+  centre = msg(cls("MPRemoteCommandCenter"), "sharedCommandCenter")
+  for (command, action) in (("togglePlayPauseCommand", "toggle:"), ("playCommand", "play:"), ("pauseCommand", "pause:"))
+    c = msg(centre, command)
+    send(c, "setEnabled:", true)
+    ccall((:objc_msgSend, libobjc), Object, (Object, Object, Object, Object), c, sel("addTarget:action:"), key_target[], sel(action))
+  end
+  nothing
+end
+
+# The numbers that macOS has for each state of an app's playing
+const PLAY_STATES = Dict(:playing => 1, :paused => 2, :stopped => 3)
+
+"""
+Tell macOS what this app plays, so that the key that plays and stops comes to
+it and the Control Centre shows it. `state` is `:playing`, `:paused` or
+`:stopped`. `title` is the name that the Control Centre shows, `duration` and
+`position` are in seconds, and `speed` is 1 for as fast as the file was made.
+`video` says it's a video and not a sound.
+"""
+now_playing!(state::Symbol; title::AbstractString="", duration::Real=0, position::Real=0, speed::Real=1, video::Bool=false) = begin
+  Base.Libc.Libdl.dlopen(MediaPlayer)
+  with_pool() do
+    centre = msg(cls("MPNowPlayingInfoCenter"), "defaultCenter")
+    if state == :stopped
+      ccall((:objc_msgSend, libobjc), Cvoid, (Object, Object, Object), centre, sel("setNowPlayingInfo:"), C_NULL)
+    else
+      info = msg(cls("NSMutableDictionary"), "dictionary")
+      put(key, value) = ccall((:objc_msgSend, libobjc), Cvoid, (Object, Object, Object, Object), info, sel("setObject:forKey:"),
+                              value, constant(MediaPlayer, key))
+      decimal(x) = ccall((:objc_msgSend, libobjc), Object, (Object, Object, Float64), cls("NSNumber"), sel("numberWithDouble:"), Float64(x))
+      isempty(title) || put(:MPMediaItemPropertyTitle, nsstring(String(title)))
+      duration > 0 && put(:MPMediaItemPropertyPlaybackDuration, decimal(duration))
+      put(:MPNowPlayingInfoPropertyElapsedPlaybackTime, decimal(position))
+      # The card moves its time on at this rate between two calls. A file that's stopped doesn't move.
+      put(:MPNowPlayingInfoPropertyPlaybackRate, decimal(state == :playing ? speed : 0))
+      put(:MPNowPlayingInfoPropertyDefaultPlaybackRate, decimal(1))
+      put(:MPNowPlayingInfoPropertyMediaType, number(video ? 2 : 1))   # MPNowPlayingInfoMediaTypeVideo, or Audio
+      msg(centre, "setNowPlayingInfo:", info)
+    end
+    send(centre, "setPlaybackState:", UInt(PLAY_STATES[state]))
+  end
+  nothing
+end
+
 # --- the pictures of a video ---------------------------------------------------------
 
 number(n::Integer) = ccall((:objc_msgSend, libobjc), Object, (Object, Object, Int), cls("NSNumber"), sel("numberWithInteger:"), n)
@@ -667,4 +798,4 @@ loudness(r::Recording) = begin
 end
 
 export Playback, ready, failed, duration, span, playing, play!, pause!, seek!, place!, volume!, speed!, picture_size, watch!, watching, picture, shown!, close!, silence!,
-       sounding, Levels, finished, progress, level, Recording, start!, stop!, recording, elapsed, loudness, microphone, ask_microphone!, can_ask
+       sounding, listen_keys!, now_playing!, Levels, finished, progress, level, Recording, start!, stop!, recording, elapsed, loudness, microphone, ask_microphone!, can_ask

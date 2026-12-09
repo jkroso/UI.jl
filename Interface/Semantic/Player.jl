@@ -8,7 +8,7 @@
 @use "../abstract" SemanticUI WrapMode describe focus theme scale handled sized window_of
 @use "../draw" draw cursor redraw_in! rect ishovered
 @use "../fonts" skia_font
-@use "../media" Playback place_of wanted ready failed duration span playing play! pause! seek! place! speed! picture_size watch! watching picture shown! Levels finished level
+@use "../media" Playback place_of isweb wanted ready failed duration span playing play! pause! seek! place! speed! picture_size watch! watching picture shown! Levels finished level listen_keys! now_playing!
 @use "./Icon" Icon
 @use "./STLViewer" density smooth
 @use Colors: RGBA, @colorant_str
@@ -18,11 +18,11 @@
 #     AudioPlayer("song.mp3")
 #     VideoPlayer("holiday.mov")
 #
-# Each has a round button that plays the file and stops it. Beside the button
-# is a track that shows how far through the file it is. An AudioPlayer's track
-# is a row of bars, a tall bar where the sound is loud. Click the track, or
-# drag along it, to go to that part of the file. A click on the picture of a
-# video plays it and stops it too.
+# Each has a button that plays the file and stops it, and a track that shows
+# how far through the file it is. An AudioPlayer's track is a row of bars, a
+# tall bar where the sound is loud. Click the track, or drag along it, to go to
+# that part of the file. A click on the picture of a video plays it and stops
+# it too.
 #
 # A VideoPlayer can play part of a file:
 #
@@ -43,10 +43,19 @@
 # in white with a dark edge, as a subtitle shows. The app sets `caption` as
 # the video plays, since the player doesn't read subtitles itself.
 #
+# A VideoPlayer lays its controls over the foot of its picture, in white, on a
+# shade that gets darker toward the foot, as X.com has them. The track goes
+# across the whole picture, over a row with the button, the times and the speed
+# button. They show while the mouse is over the player. While the video plays,
+# they go when the mouse has been still for a moment, and they fade in and out.
+# While they're away, a small dark label in the bottom left corner of the
+# picture says how long is left. A stopped video has a play sign in the middle.
+# A file with sound and no pictures has its controls in a bar, as a sound has.
+#
 # A VideoPlayer whose `screen` is true is made to be all that a screen shows,
 # or all of a space that an app keeps for the video. Its picture is as big as
-# the room it's given, with black round it and no border. Its button, its
-# track and its times lie over the foot of the picture. They show while the
+# the room it's given, with black round it. Its controls lie over the foot of
+# the picture too, and they're bigger on a bigger screen. They show while the
 # video is stopped, and for a moment after the mouse moves. While the video
 # plays and the mouse is still, only the picture shows. Its corners are square,
 # or as round as its `corners` says.
@@ -61,19 +70,23 @@
 # stops showing a muted video, it stops, and it plays on when the app shows it
 # again.
 #
-# A small circle hangs off the bottom edge of each player, at the right, while
-# the mouse is over the player or the file plays. It says how fast the file
-# plays: 1× is as fast as it was made. Click it to play at 1½×, then at 2×, then
-# at ½×, then at 1× again. macOS keeps each voice at its own pitch. A sound
-# keeps the speed you give that sound. A video plays at one speed, the speed
-# you last chose on any video: the next video starts there, and a video already
-# open changes to it too. A player whose `screen` is true has nothing under it,
-# so its speed button is the last of its controls, after the times, and it
-# shows while they show.
+# The speed button says how fast the file plays: 1× is as fast as it was made.
+# Click it to play at 1½×, then at 2×, then at ½×, then at 1× again. macOS keeps
+# each voice at its own pitch. A sound keeps the speed you give that sound. A
+# video plays at one speed, the speed you last chose on any video: the next
+# video starts there, and a video already open changes to it too. A video's
+# speed button is the last of its controls, at the right. A sound's is a small
+# circle that hangs off the bottom edge of its player, at the right, while the
+# mouse is over the player or the file plays.
 #
 # Once a click has given a player the keyboard, the space bar plays and stops,
 # ← and → go back and on by 5 seconds, and < and > play slower and faster, by a
 # quarter at a time, from ½× to 2×.
+#
+# The key with ▶︎⏸ on it plays and stops the player that was last played or
+# stopped with a click or a key, in any window, while the app still shows it.
+# macOS sends that key to the app that last played, so the Control Centre's
+# Now Playing card shows the file's name and how far through it is.
 #
 # macOS plays the file, so the players only work on a Mac. One file plays at a
 # time: when a player starts, the one that was playing stops. A muted video is
@@ -109,12 +122,15 @@ end
   autoplay::Bool = false   # it plays as soon as macOS can
   loop::Bool = false       # it starts again at its start each time it gets to its end
   muted::Bool = false      # it plays with no sound, beside the file that plays
-  stirred::Float64 = 0.0   # when the mouse last moved over it. A player that fills a screen shows its controls for a moment after.
+  stirred::Float64 = 0.0   # when the mouse last moved over it. Its controls show for a moment after.
   # What it remembers between frames
   media::Any = nothing
   aim::Any = nothing
   drag::Bool = false
   still::Still = Still()   # the picture that it shows now
+  over::Bool = false       # did the last frame lay its controls over its picture? Not if it has no picture, or shows a sentence.
+  fade::Float64 = 0.0      # how much its controls show over the picture: 0 for not at all, 1 for all
+  faded::Float64 = 0.0     # when `fade` was last worked out
 end
 
 "`AudioPlayer(\"song.mp3\")` plays that file. A path that isn't absolute starts from the folder that Julia is in now."
@@ -170,13 +186,14 @@ at(p::Player) = begin
 end
 
 "Stop the file where it is. `toggle!` plays it on from there."
-pause!(p::Player) = (p.media === nothing || pause!(p.media); p)
+pause!(p::Player) = (p.media === nothing || pause!(p.media); keyed(p) && tell!(p); p)
 
-"Play the file if it's stopped, and stop it if it's playing"
+"Play the file if it's stopped, and stop it if it's playing. The key with ▶︎⏸ on it plays and stops this player after."
 toggle!(p::Player) = begin
   m = media(p)
   ready(m) || return
   playing(m) ? pause!(m) : play!(m)
+  claim!(p)
   nothing
 end
 
@@ -187,7 +204,61 @@ goto!(p::Player, s) = begin
   s = clamp(s, span(m)...)
   seek!(m, s)
   p.aim = (time(), s)
+  keyed(p) && tell!(p)
   nothing
+end
+
+# --- the key that plays and stops ------------------------------------------------------
+#
+# A person who plays a video and turns to another app can stop it with the key
+# that has ▶︎⏸ on it. That key plays and stops the player that a person last
+# played or stopped. A muted video that plays by itself, as a GIF does, never
+# takes the key, since nobody played it.
+
+# The player that the key plays and stops. It's weak, so that a player the app drops goes.
+const key_player = Ref(WeakRef(nothing))
+# What macOS was last told: whether the player plays, and how fast
+const told = Ref((false, 1.0))
+
+"Is `p` the player that the key plays and stops?"
+keyed(p::Player) = key_player[].value === p
+
+"Make `p` the player that the key with ▶︎⏸ on it plays and stops, and tell macOS that the app plays it"
+claim!(p::Player) = begin
+  Sys.isapple() || return
+  key_player[] = WeakRef(p)
+  listen_keys!(key_pressed)
+  tell!(p)
+end
+
+"The name that the Control Centre shows for the file of `p`: its name without its ending. A stream has none."
+title_of(p::Player) = isweb(p.path) ? "" : splitext(basename(p.path))[1]
+
+"Tell macOS whether `p` plays, what its file is called, and how far through the file it is"
+tell!(p::Player) = begin
+  m = p.media
+  (m isa Playback && m.player != C_NULL) || return
+  on = playing(m)
+  told[] = (on, m.speed)
+  from, to = span(m)
+  now_playing!(on ? :playing : :paused, title=title_of(p), duration=to - from, position=at(p) - from, speed=m.speed, video=p isa VideoPlayer)
+end
+
+"""
+What the key does: it plays or stops the player that has the key. It's false,
+and does nothing, when no player has the key or the app no longer shows that
+player. A file that nobody sees would stop again within a second or two.
+"""
+key_pressed(command::Symbol) = begin
+  p = key_player[].value
+  if !(p isa Player && p.media isa Playback && p.media.player != C_NULL && ready(p.media) && time() - p.media.seen < 2)
+    now_playing!(:stopped)
+    return false
+  end
+  playing(p.media) == (command == :toggle ? !playing(p.media) : command == :play) || toggle!(p)
+  tell!(p)
+  redraw_in!(p, 0)
+  true
 end
 
 "How fast the file plays: 1 is as fast as it was made, and 2 is twice as fast"
@@ -235,6 +306,8 @@ sooner while the file loads or goes to a new time.
 """
 tick!(p::Player, wait) = begin
   m = place!(shown!(media(p)))
+  # The file can stop by itself at its end, or when another file starts. macOS should know.
+  keyed(p) && told[] != (playing(m), m.speed) && tell!(p)
   w = window_of(p)
   # The button can come up while the mouse is somewhere else, and then no move tells the player
   p.drag && w !== nothing && !(Keys.mouse_left in w.keys) && (p.drag = false)
@@ -326,44 +399,65 @@ end
 
 describe(v::VideoPlayer) = begin
   t, k = theme(v), scale(theme(v))
+  v.over = false
   Sys.isapple() || return Row(card(t)..., height(56px * k), padding(16px * k, 0px),
                               Text("Video plays on a Mac only", size=sized(12pt, t), color=t.dim))
   m = tick!(v, 1 / 60)
   failed(m) && return unplayable(v, t, "video")
   w, h = picture_size(m)
-  controls = Row(width(grow=GrowType.Grow), height(40px * k), padding(10px * k, 0px), child_gap=10px * k,
-    button(v, t, 26px * k),
-    Box(width(grow=GrowType.Grow), height(6px * k), radius(3px * k), background(t.track)),
-    times(v, t))
-  # A file with sound and no pictures, as an MP4 can be, shows the controls alone
-  ready(m) && (w == 0 || h == 0) && return hung(Column(card(t)..., controls), v, t, 10px * k)
-  if v.screen
-    # The controls are only given their places here. `draw` draws them over the picture, which it draws over all of this.
-    # They're bigger on a big screen
-    g = k * screen_scale(v)
-    f = screen_font(v)
-    strip = Row(width(grow=GrowType.Grow), height(52px * g), padding(18px * g, 0px), child_gap=14px * g,
-      Box(width(30px * g), height(30px * g)),
-      Box(width(grow=GrowType.Grow), height(6px * g)),
-      Box(width(text_width(f, replace("$(clock(span(m)[2])) / $(clock(span(m)[2]))", r"\d" => "0"))), height(30px * g)),
-      Box(width(screen_speed_wide(v)), height(26px * g)))   # the speed button
-    return Column(width(grow=GrowType.Grow),
-      Stack(width(grow=GrowType.Grow), height(v.height), radius(v.corners), background(colorant"black"),
-        Box(width(grow=GrowType.Grow), height(grow=GrowType.Grow)),   # the picture is drawn here
-        Column(width(grow=GrowType.Grow), height(grow=GrowType.Grow), justify=Alignment.End, strip)))
+  # A file with sound and no pictures, as an MP4 can be, has no picture to lay its controls over. They're in a bar.
+  if ready(m) && (w == 0 || h == 0)
+    controls = Row(width(grow=GrowType.Grow), height(40px * k), padding(10px * k, 0px), child_gap=10px * k,
+      button(v, t, 26px * k),
+      Box(width(grow=GrowType.Grow), height(6px * k), radius(3px * k), background(t.track)),
+      times(v, t))
+    return hung(Column(card(t)..., controls), v, t, 10px * k)
   end
-  # A tall narrow video still has room under it for the controls
+  # The controls are only given their places here. `draw` draws them over the picture, which it draws over all of this.
+  v.over = true
+  fade!(v)
+  over = Column(width(grow=GrowType.Grow), height(grow=GrowType.Grow), justify=Alignment.End, control_room(v, m))
+  v.screen && return Column(width(grow=GrowType.Grow),
+    Stack(width(grow=GrowType.Grow), height(v.height), radius(v.corners), background(colorant"black"),
+      Box(width(grow=GrowType.Grow), height(grow=GrowType.Grow)),   # the picture is drawn here
+      over))
+  # A tall narrow video is still wide enough for its controls
   wide = max(240px * k, v.height * (w > 0 && h > 0 ? w / h : 16 / 9))
-  body = Column(width(grow=GrowType.Grow), radius(8px), border(1px, :solid, t.line), background(t.surface),
-    Image(width(grow=GrowType.Grow), aspect=Float64(wide / v.height)),   # the picture is drawn here
-    controls)
-  hung(body, v, t, 10px * k, wide=width(grow=GrowType.Grow, max=wide))
+  Column(width(grow=GrowType.Grow, max=wide),
+    Stack(width(grow=GrowType.Grow), radius(PAGE_CORNERS), background(colorant"black"),
+      Image(width(grow=GrowType.Grow), aspect=Float64(wide / v.height)),   # the picture is drawn here
+      over))
+end
+
+"How round the corners of a video in a page are"
+const PAGE_CORNERS = 8px
+
+"How much bigger a video's controls are than they are in a page: 1, or more on a big screen"
+control_scale(v::VideoPlayer) = v.screen ? screen_scale(v) : 1.0
+
+"""
+Room for the controls that lie over the foot of the picture of `v`: the track
+across the whole picture, over a row with the button, the times and the speed
+button. `draw` draws each control in its room, and `parts` finds each room.
+"""
+control_room(v::VideoPlayer, m) = begin
+  u = 1px * scale(theme(v)) * control_scale(v)
+  grow = GrowType.Grow
+  long = clock(span(m)[2])
+  Column(width(grow=grow), padding(0px, 14u, 6u, 14u),
+    Box(width(grow=grow), height(14u)),   # the track. Its line is in the middle of this, so that a click near it goes to it.
+    Row(width(grow=grow), height(32u), child_gap=14u, align=Alignment.Center,
+      Box(width(22u), height(22u)),   # the button
+      Box(width(text_width(control_font(v), replace("$long / $long", r"\d" => "0"))), height(20u)),   # room for the widest times
+      Box(width(grow=grow), height(22u)),
+      Box(width(control_speed_wide(v)), height(22u))))   # the speed button
 end
 
 """
 Where a frame put the parts of a player: its button, its track, the strip that
-holds them, its picture, or nothing for the picture if it has none, and its
-speed button. It's nothing when the player shows a sentence in place of its parts.
+holds them, its picture, or nothing for the picture if it has none, its speed
+button, and for a video its times. It's nothing when the player shows a
+sentence in place of its parts.
 """
 parts(::AudioPlayer, ui) = begin
   length(ui.children) == 2 || return nothing
@@ -371,29 +465,38 @@ parts(::AudioPlayer, ui) = begin
   length(body.children) == 3 ? (body.children[1], body.children[2], body, nothing, under.children[1]) : nothing
 end
 parts(v::VideoPlayer, ui) = begin
-  if v.screen
-    # The picture, and over it a column with the controls at its foot. The speed button is the last of them.
+  if v.over
+    # The picture, and over it a column with the controls at its foot: the track, over a row with the button, the times and the speed button
     length(ui.children) == 1 || return nothing
     body = ui.children[1]
     (length(body.children) == 2 && length(body.children[2].children) == 1) || return nothing
-    strip = body.children[2].children[1]
-    (strip isa ConcreteRect && length(strip.children) == 4) || return nothing
-    return (strip.children[1], strip.children[2], strip, body.children[1], strip.children[4])
+    picture, room = body.children[1], body.children[2].children[1]
+    (length(room.children) == 2 && length(room.children[2].children) == 4) || return nothing
+    button, words, _, speeds = room.children[2].children
+    return (button, room.children[1], room, picture, speeds, words)
   end
+  # A video with no pictures has a bar of controls, with its speed button hanging under it
   length(ui.children) == 2 || return nothing
   body, under = ui.children
   strip = isempty(body.children) ? nothing : body.children[end]
   (strip isa ConcreteRect && length(strip.children) == 3) || return nothing
-  (strip.children[1], strip.children[2], strip, length(body.children) == 2 ? body.children[1] : nothing, under.children[1])
+  (strip.children[1], strip.children[2], strip, nothing, under.children[1], strip.children[3])
 end
 parts(p::Player) = (r = rect(p); r === nothing ? nothing : parts(p, r))
 
 """
 Where the bottom edge of a player's card was in the last frame, or nothing if
-the player wasn't drawn or shows a sentence. The speed button hangs off this
-edge, so the player reaches a little lower. Put a thing under the card here.
+the player wasn't drawn or shows a sentence. For a video, that's the foot of
+its picture. A sound's speed button hangs off this edge, so the player reaches
+a little lower. Put a thing under the card here.
 """
-card_bottom(p::Player) = (found = parts(p); found === nothing ? nothing : found[3].top + found[3].height)
+card_bottom(p::Player) = begin
+  found = parts(p)
+  found === nothing && return nothing
+  # Controls that lie over the picture end inside it
+  p isa VideoPlayer && p.over && return found[4].top + found[4].height
+  found[3].top + found[3].height
+end
 
 "How many bars fit in the track of an AudioPlayer that's `width` wide"
 bars(a::AudioPlayer, width) = max(1, floor(Int, Float64(width / ((BAR + GAP) * scale(theme(a))))))
@@ -435,33 +538,58 @@ end
 draw(ctx, size, ui::ConcreteRect, v::VideoPlayer) = begin
   found = parts(v, ui)
   found === nothing && return
-  _, track, _, area = found
+  _, track, strip, area = found
   t, k = theme(v), scale(theme(v))
   m = media(v)
-  area === nothing || screen(ctx, ui.children[1], area, v, m)   # the body: the speed button hangs under it
-  if v.screen
-    controls_show(v) || return
-    # The shade behind the controls stops at the round corners of the picture
-    body = ui.children[1]
-    clip = Skia.sk_path_new()
-    Skia.sk_path_add_rounded_rect(clip, Ref(Skia.sk_rect_t(flt(body.left), flt(body.top), flt(body.left + body.width), flt(body.top + body.height))),
-                                  flt(v.corners), flt(v.corners), Skia.SK_PATH_DIRECTION_CW)
-    Skia.sk_canvas_save(ctx)
-    Skia.sk_canvas_clip_path_with_operation(ctx, clip, Skia.SK_CLIP_OP_INTERSECT, true)
-    controls_over(ctx, v, m, found...)
-    Skia.sk_canvas_restore(ctx)
-    Skia.sk_path_delete(clip)
+  if !v.over
+    # A video with no pictures has a track in a bar, as a sound has: the part that has played, and a knob at the end of it
+    full = track.width * played(v)
+    full > 0px && rounded_rectangle(ctx, track.left, track.top, full, track.height, track.height / 2, background=t.accent)
+    r = 6px * k
+    rounded_rectangle(ctx, track.left + full - r, track.top + track.height / 2 - r, 2r, 2r, r, background=t.accent)
     return
   end
-  # The part of the track that has played, and a knob at the end of it, as a Slider has
-  full = track.width * played(v)
-  full > 0px && rounded_rectangle(ctx, track.left, track.top, full, track.height, track.height / 2, background=t.accent)
-  r = 6px * k
-  rounded_rectangle(ctx, track.left + full - r, track.top + track.height / 2 - r, 2r, 2r, r, background=t.accent)
+  body = ui.children[1]
+  # Words like subtitles go up out of the way of the controls while the controls show
+  screen(ctx, body, area, v, m, v.fade * flt(area.top + area.height - strip.top))
+  # The controls, and the shade behind them, stop at the round corners of the picture
+  corners = v.screen ? v.corners : PAGE_CORNERS
+  clip = Skia.sk_path_new()
+  Skia.sk_path_add_rounded_rect(clip, Ref(Skia.sk_rect_t(flt(body.left), flt(body.top), flt(body.left + body.width), flt(body.top + body.height))),
+                                flt(corners), flt(corners), Skia.SK_PATH_DIRECTION_CW)
+  Skia.sk_canvas_save(ctx)
+  Skia.sk_canvas_clip_path_with_operation(ctx, clip, Skia.SK_CLIP_OP_INTERSECT, true)
+  see_through(ctx, 1 - v.fade) do
+    resting(ctx, v, m, found...)
+  end
+  see_through(ctx, v.fade) do
+    controls_over(ctx, v, m, found...)
+  end
+  Skia.sk_canvas_restore(ctx)
+  Skia.sk_path_delete(clip)
+  # A video that's stopped has a play sign in the middle
+  ready(m) && !playing(m) && disc(ctx, flt(area.left + area.width / 2), flt(area.top + area.height / 2), flt(26px * k * control_scale(v)))
 end
 
-"Draw the picture of the video in `area`, as big as fits, with black beside it. A video that's stopped has a play sign over it."
-screen(ctx, ui, area, v::VideoPlayer, m::Playback) = begin
+"Draw what `f` draws, `opacity` of the way from not there to fully there. It draws nothing at 0."
+see_through(f, ctx, opacity) = begin
+  opacity <= 0 && return
+  opacity >= 1 && return (f(); nothing)
+  Skia.sk_canvas_save_layer_alpha(ctx, C_NULL, UInt8(round(255 * opacity)))
+  try
+    f()
+  finally
+    Skia.sk_canvas_restore(ctx)
+  end
+  nothing
+end
+
+"""
+Draw the picture of the video in `area`, as big as fits, with black beside it.
+Its words, like subtitles, are `lift` above the foot of the picture, which is
+room for the controls that are over it.
+"""
+screen(ctx, ui, area, v::VideoPlayer, m::Playback, lift) = begin
   if ready(m)
     if !watching(m)
       # Ask for pictures no bigger than they're shown. A big video costs less that way.
@@ -473,9 +601,9 @@ screen(ctx, ui, area, v::VideoPlayer, m::Playback) = begin
     new == C_NULL || (release!(v.still); v.still.image = new)
   end
   left, top, wide, tall = flt(area.left), flt(area.top), flt(area.width), flt(area.height)
-  # The picture stops inside the player's border and its round corners
-  inset, corners = v.screen ? (0px, v.corners) : (1px, 7px)   # a picture that fills a screen has the corners that the player is given
-  edge = Ref(Skia.sk_rect_t(flt(ui.left + inset), flt(ui.top + inset), flt(ui.left + ui.width - inset), flt(ui.top + ui.height - inset)))
+  # The picture stops at the player's round corners
+  corners = v.screen ? v.corners : PAGE_CORNERS
+  edge = Ref(Skia.sk_rect_t(flt(ui.left), flt(ui.top), flt(ui.left + ui.width), flt(ui.top + ui.height)))
   clip = Skia.sk_path_new()
   Skia.sk_path_add_rounded_rect(clip, edge, flt(corners), flt(corners), Skia.SK_PATH_DIRECTION_CW)
   paint = Skia.sk_paint_new()
@@ -498,66 +626,19 @@ screen(ctx, ui, area, v::VideoPlayer, m::Playback) = begin
     Skia.sk_canvas_draw_image_rect(ctx, image, from, to, Ref(smooth), paint, Skia.SRC_RECT_CONSTRAINT_FAST)
     Skia.sk_canvas_restore(ctx)
   end
-  # Over the controls of a player that fills a screen, while they show
-  captions(ctx, v.caption, left, top, wide, v.screen && controls_show(v) ? tall - flt(40px * scale(theme(v)) * screen_scale(v)) : tall)
-  if ready(m) && !playing(m)
-    # A dark disc with a white triangle that points right
-    cx, cy, r = left + wide / 2, top + tall / 2, flt(26px * scale(theme(v)))
-    Skia.sk_paint_set_color(paint, sk_color(RGBA(0.0, 0.0, 0.0, 0.5)))
-    Skia.sk_canvas_draw_circle(ctx, cx, cy, r, paint)
-    sign = Skia.sk_path_new()
-    Skia.sk_path_move_to(sign, cx - 0.3f0 * r, cy - 0.42f0 * r)
-    Skia.sk_path_line_to(sign, cx + 0.46f0 * r, cy)
-    Skia.sk_path_line_to(sign, cx - 0.3f0 * r, cy + 0.42f0 * r)
-    Skia.sk_path_close(sign)
-    Skia.sk_paint_set_color(paint, sk_color(colorant"white"))
-    Skia.sk_canvas_draw_path(ctx, sign, paint)
-    Skia.sk_path_delete(sign)
-  end
+  captions(ctx, v.caption, left, top, wide, tall - Float32(lift))
   Skia.sk_canvas_restore(ctx)
   Skia.sk_paint_delete(paint)
   Skia.sk_path_delete(clip)
 end
 
-const CONTROLS_STAY = 2.5   # seconds that the controls of a player that fills a screen show for, after the mouse moves
-
-"How much bigger the controls of a player that fills a screen are than a player's in a page: more on a taller screen"
-screen_scale(v::VideoPlayer) = clamp(Float64(v.height / 720px), 1.0, 1.8)
-
-"The font of the times of a player that fills a screen"
-screen_font(v::VideoPlayer) = skia_font(theme(v).family, sized(12pt, theme(v)) * screen_scale(v))
-
-"How wide the speed button of a player that fills a screen is: room for its widest words, 1¾×"
-screen_speed_wide(v::VideoPlayer) = text_width(screen_font(v), "1¾×") + 16px * scale(theme(v)) * screen_scale(v)
-
 """
-True while a VideoPlayer shows its controls. One that fills a screen shows
-them while it's stopped, while its track is dragged, and for a moment after
-the mouse moves. Any other shows them all the time.
+Draw the sign that plays or the sign that stops, as big as a circle of radius
+`r` round `(cx, cy)`: a triangle that points right, or two bars when `stop`.
 """
-controls_show(v::VideoPlayer) =
-  !v.screen || v.drag || time() - v.stirred < CONTROLS_STAY || v.media === nothing || !playing(v.media)
-
-"""
-Draw the controls of a player that fills a screen, over the foot of its
-picture: a shade, the sign that plays or stops, the track with the part that
-has played, the times and the speed button. They're white, since the picture
-under them is any colour. The speed button is white all over at any speed but
-1×, as it's the accent colour in a page.
-"""
-controls_over(ctx, v::VideoPlayer, m, button, track, strip, _, speeds) = begin
-  k = scale(theme(v)) * screen_scale(v)
-  white = sk_color(colorant"white")
-  paint = Skia.sk_paint_new()
-  Skia.sk_paint_set_antialias(paint, true)
-  # A shade behind them, a little taller than the strip
-  Skia.sk_paint_set_color(paint, sk_color(RGBA(0.0, 0.0, 0.0, 0.5)))
-  Skia.sk_canvas_draw_rect(ctx, Ref(Skia.sk_rect_t(flt(strip.left), flt(strip.top - 8px * k), flt(strip.left + strip.width), flt(strip.top + strip.height))), paint)
-  Skia.sk_paint_set_color(paint, white)
-  # Two bars while it plays, and a triangle that points right while it's stopped
-  cx, cy, r = flt(button.left + button.width / 2), flt(button.top + button.height / 2), flt(button.width / 2)
+play_sign(ctx, paint, cx, cy, r, stop) = begin
   sign = Skia.sk_path_new()
-  if playing(m)
+  if stop
     for x in (cx - 0.5f0 * r, cx + 0.12f0 * r)
       Skia.sk_path_add_rect(sign, Ref(Skia.sk_rect_t(x, cy - 0.6f0 * r, x + 0.38f0 * r, cy + 0.6f0 * r)), Skia.SK_PATH_DIRECTION_CW)
     end
@@ -569,42 +650,141 @@ controls_over(ctx, v::VideoPlayer, m, button, track, strip, _, speeds) = begin
   end
   Skia.sk_canvas_draw_path(ctx, sign, paint)
   Skia.sk_path_delete(sign)
+end
+
+"A dark disc of radius `r` round `(cx, cy)`, with the white sign that plays"
+disc(ctx, cx, cy, r) = begin
+  paint = Skia.sk_paint_new()
+  Skia.sk_paint_set_antialias(paint, true)
+  Skia.sk_paint_set_color(paint, sk_color(RGBA(0.0, 0.0, 0.0, 0.5)))
+  Skia.sk_canvas_draw_circle(ctx, cx, cy, r, paint)
+  Skia.sk_paint_set_color(paint, sk_color(colorant"white"))
+  # The triangle is a little right of the middle, so that it looks in the middle
+  play_sign(ctx, paint, cx + 0.06f0 * r, cy, 0.66f0 * r, false)
   Skia.sk_paint_delete(paint)
-  # The track, the part of it that has played, and a knob at the end of that part
-  rounded_rectangle(ctx, track.left, track.top, track.width, track.height, track.height / 2, background=RGBA(1.0, 1.0, 1.0, 0.35))
-  full = track.width * played(v)
-  full > 0px && rounded_rectangle(ctx, track.left, track.top, full, track.height, track.height / 2, background=colorant"white")
-  knob = 6px * k
-  rounded_rectangle(ctx, track.left + full - knob, track.top + track.height / 2 - knob, 2knob, 2knob, knob, background=colorant"white")
-  # The times, at the right
-  words = strip.children[3]
-  f = screen_font(v)
-  size = f.size
-  said = "$(clock(at(v))) / $(clock(span(m)[2]))"
-  ink = Skia.sk_paint_new()
-  Skia.sk_paint_set_antialias(ink, true)
-  Skia.sk_paint_set_color(ink, white)
+end
+
+"Write `said` in `ink` with the font `f`, from `x` at its left, in the middle of a line whose middle is `y`"
+say(ctx, f, said, x, y, ink) = begin
+  paint = Skia.sk_paint_new()
+  Skia.sk_paint_set_antialias(paint, true)
+  Skia.sk_paint_set_color(paint, sk_color(ink))
   s = String(said)
   blob = GC.@preserve s Skia.sk_textblob_make_from_text(pointer(s), Csize_t(ncodeunits(s)), f.raw, Skia.SK_TEXT_ENCODING_UTF8)
-  Skia.sk_canvas_draw_text_blob(ctx, blob, flt(words.left + words.width) - flt(text_width(f, said)), flt(words.top + words.height / 2) + size * 0.36f0, ink)
+  Skia.sk_canvas_draw_text_blob(ctx, blob, flt(x), flt(y) + f.size * 0.36f0, paint)
   Skia.sk_textblob_unref(blob)
-  # The speed button, after the times
+  Skia.sk_paint_delete(paint)
+end
+
+"Fill from `top` to `bottom`, `wide` across from `left`, with black that's clear at the top and `dark` at the foot. It darkens slowly at first."
+shade(ctx, left, top, wide, bottom, dark) = begin
+  points = [Skia.sk_point_t(0f0, flt(top)), Skia.sk_point_t(0f0, flt(bottom))]
+  colours = [sk_color(RGBA(0.0, 0.0, 0.0, a)) for a in (0.0, 0.3dark, dark)]
+  places = Float32[0, 0.5, 1]
+  shader = GC.@preserve points colours places Skia.sk_shader_new_linear_gradient(points, colours, places, Cint(3), Skia.sk_tile_mode_t(0), C_NULL)
+  paint = Skia.sk_paint_new()
+  Skia.sk_paint_set_shader(paint, shader)
+  Skia.sk_canvas_draw_rect(ctx, Ref(Skia.sk_rect_t(flt(left), flt(top), flt(left + wide), flt(bottom))), paint)
+  Skia.sk_paint_delete(paint)
+  Skia.sk_shader_unref(shader)
+end
+
+const CONTROLS_STAY = 2.5   # seconds that a video's controls show for while it plays, after the mouse moves
+const FADE = 0.15           # seconds that they take to show or to go
+
+"How much bigger the controls of a player that fills a screen are than a player's in a page: more on a taller screen"
+screen_scale(v::VideoPlayer) = clamp(Float64(v.height / 720px), 1.0, 1.8)
+
+"The font of the times of a video"
+control_font(v::VideoPlayer) = skia_font(theme(v).family, sized(12pt, theme(v)) * control_scale(v))
+
+"How wide the speed button of a video is: room for its widest words, 1¾×"
+control_speed_wide(v::VideoPlayer) = text_width(control_font(v), "1¾×") + 16px * scale(theme(v)) * control_scale(v)
+
+"""
+True while a VideoPlayer shows its controls over its picture. One that fills a
+screen shows them while it's stopped, while its track is dragged, and for a
+moment after the mouse moves. One in a page shows them while the mouse is over
+it: all the time while it's stopped, and for a moment after the mouse moves
+while it plays. A video with no pictures shows its bar of controls all the time.
+"""
+controls_show(v::VideoPlayer) = begin
+  (v.over || v.screen) || return true
+  v.drag && return true
+  stopped = v.media === nothing || !playing(v.media)
+  moved = time() - v.stirred < CONTROLS_STAY
+  v.screen ? stopped || moved : ishovered(v) && (stopped || moved)
+end
+
+"Take `v.fade` a step toward 1 while the controls show, and toward 0 while they don't. It asks for frames until it gets there."
+fade!(v::VideoPlayer) = begin
+  goal = controls_show(v) ? 1.0 : 0.0
+  now = time()
+  # The first frame shows them as they are. After a long wait with no frames, the fade starts from where it was.
+  step = v.faded == 0 ? 1.0 : clamp(now - v.faded, 0.0, 1 / 30) / FADE
+  v.faded = now
+  v.fade = goal > v.fade ? min(goal, v.fade + step) : max(goal, v.fade - step)
+  v.fade == goal || redraw_in!(v, 1 / 60)
+  nothing
+end
+
+"""
+Draw the controls of a video over the foot of its picture: a shade that
+darkens to the foot of the picture, the sign that plays or stops, the track
+with the part that has played, the times and the speed button. They're white,
+since the picture under them is any colour. The speed button is a ring at 1×,
+and white all over at any other speed.
+"""
+controls_over(ctx, v::VideoPlayer, m, button, track, strip, picture, speeds, words) = begin
+  u = scale(theme(v)) * control_scale(v)
+  white = colorant"white"
+  shade(ctx, picture.left, strip.top - 48px * u, picture.width, picture.top + picture.height, 0.62)
+  paint = Skia.sk_paint_new()
+  Skia.sk_paint_set_antialias(paint, true)
+  Skia.sk_paint_set_color(paint, sk_color(white))
+  play_sign(ctx, paint, flt(button.left + button.width / 2), flt(button.top + button.height / 2), flt(button.width / 2), playing(m))
+  Skia.sk_paint_delete(paint)
+  # The track gets thicker while the mouse is near it, with a knob at the end of the part that has played
+  w = window_of(v)
+  near = v.drag || (w !== nothing && within(track, w.mouse, 2px))
+  thick = (near ? 6px : 4px) * u
+  y = track.top + (track.height - thick) / 2
+  rounded_rectangle(ctx, track.left, y, track.width, thick, thick / 2, background=RGBA(1.0, 1.0, 1.0, 0.35))
+  full = track.width * played(v)
+  full > 0px && rounded_rectangle(ctx, track.left, y, full, thick, thick / 2, background=white)
+  if near
+    knob = 6px * u
+    rounded_rectangle(ctx, track.left + full - knob, y + thick / 2 - knob, 2knob, 2knob, knob, background=white)
+  end
+  f = control_font(v)
+  say(ctx, f, "$(clock(at(v))) / $(clock(span(m)[2]))", words.left, words.top + words.height / 2, white)
   s = speed(v)
   ends = speeds.height / 2   # its ends are round
   if s == 1
-    line = 1.5px * k   # a line round it, inside its edge
+    line = 1.5px * u   # a line round it, inside its edge
     rounded_rectangle(ctx, speeds.left + line / 2, speeds.top + line / 2, speeds.width - line, speeds.height - line, ends - line / 2,
                       color=RGBA(1.0, 1.0, 1.0, 0.7), stroke_width=line)
   else
-    rounded_rectangle(ctx, speeds.left, speeds.top, speeds.width, speeds.height, ends, background=colorant"white")
+    rounded_rectangle(ctx, speeds.left, speeds.top, speeds.width, speeds.height, ends, background=white)
   end
-  Skia.sk_paint_set_color(ink, s == 1 ? white : sk_color(colorant"black"))
   said = speed_label(s)
-  s = String(said)
-  blob = GC.@preserve s Skia.sk_textblob_make_from_text(pointer(s), Csize_t(ncodeunits(s)), f.raw, Skia.SK_TEXT_ENCODING_UTF8)
-  Skia.sk_canvas_draw_text_blob(ctx, blob, flt(speeds.left + speeds.width / 2) - flt(text_width(f, said)) / 2, flt(speeds.top + speeds.height / 2) + size * 0.36f0, ink)
-  Skia.sk_textblob_unref(blob)
-  Skia.sk_paint_delete(ink)
+  say(ctx, f, said, speeds.left + speeds.width / 2 - text_width(f, said) / 2, speeds.top + speeds.height / 2, s == 1 ? white : colorant"black")
+end
+
+"""
+What a video in a page shows while its controls are away: a small dark label
+in the bottom left corner of its picture, which says how long is left. One that
+fills a screen shows only its picture.
+"""
+resting(ctx, v::VideoPlayer, m, button, track, strip, picture, speeds, words) = begin
+  (v.screen || !ready(m)) && return
+  u = scale(theme(v))
+  f = skia_font(theme(v).family, sized(11pt, theme(v)))
+  said = clock(max(0.0, span(m)[2] - at(v)))
+  tall, side = 20px * u, 6px * u
+  x, y = picture.left + 10px * u, picture.top + picture.height - 10px * u - tall
+  rounded_rectangle(ctx, x, y, text_width(f, said) + 2side, tall, 4px * u, background=RGBA(0.0, 0.0, 0.0, 0.6))
+  say(ctx, f, said, x + side, y + tall / 2, colorant"white")
 end
 
 "A line of `words` that's too long for `room` as lines that fit, cut between two words"
@@ -679,11 +859,23 @@ onkey(p::Player, e::KeyPress{Keys.mouse_left}) = begin
   found === nothing && return handled
   button, track, strip, _, speeds = found
   mouse = e.window.mouse
-  if p isa VideoPlayer && p.screen
+  if p isa VideoPlayer && p.over
     # A click while the controls are away brings them back, and plays or stops as a click on the picture does
     hidden = !controls_show(p)
     p.stirred = time()
-    hidden && (toggle!(p); return handled)
+    if hidden
+      toggle!(p)
+    elseif within(button, mouse, 4px)
+      toggle!(p)
+    elseif within(speeds, mouse, 2px)
+      speed!(p, next_speed(speed(p)))
+    elseif within(track, mouse, 4px)
+      p.drag = true
+      scrub!(p, mouse[1], track)
+    elseif !within(strip, mouse)
+      toggle!(p)   # a click on the picture. One between the controls does nothing.
+    end
+    return handled
   end
   if within(button, mouse, 4px)
     toggle!(p)
@@ -703,8 +895,8 @@ end
 
 # A drag is the player's, so the nodes above don't act on it too
 onmouse(p::Player, e::MouseMove) = begin
-  # The controls of a player that fills a screen come back when the mouse moves
-  p isa VideoPlayer && p.screen && (p.stirred = time(); redraw_in!(p, 0))
+  # Controls over a picture come back when the mouse moves, and the track gets thicker as the mouse comes to it
+  p isa VideoPlayer && p.over && (p.stirred = time(); redraw_in!(p, 0))
   (p.drag && Keys.mouse_left in e.window.keys) || (p.drag = false; return nothing)
   found = parts(p)
   found === nothing || scrub!(p, e.position[1], found[2])

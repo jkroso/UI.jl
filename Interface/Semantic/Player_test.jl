@@ -1,6 +1,6 @@
 @use Test: @test
 @use "github.com/jkroso/Prospects.jl" @def
-@use "github.com/jkroso/MiniFB.jl" Window Keys
+@use "github.com/jkroso/MiniFB.jl" Window Keys KeyPress KeyRelease onkey
 @use "github.com/jkroso/Font.jl/units" px
 @use "../abstract" SemanticUI describe
 @use "../Geometric"...
@@ -10,7 +10,8 @@
 @use "../objc" libobjc sel
 @use "../media" => Media
 @use Skia
-@use "./Player" AudioPlayer VideoPlayer clock parts toggle! pause! speed speed! next_speed stepped speed_label controls_show screen_scale caption_lines has_picture
+@use "./Player" AudioPlayer VideoPlayer clock parts toggle! pause! speed speed! next_speed stepped speed_label controls_show screen_scale caption_lines has_picture card_bottom key_player CONTROLS_STAY
+@use "../draw" ishovered
 @use "../fonts" skia_font
 
 # A length of time, as a player shows it
@@ -38,8 +39,8 @@ let v = VideoPlayer("http://127.0.0.1:8700/a/index.m3u8", length=90)
   @test v.path == "http://127.0.0.1:8700/a/index.m3u8" && v.length == 90
 end
 
-# A player in a page always shows its controls. One that fills a screen is bigger on a taller screen, up to a point.
-@test controls_show(VideoPlayer(path="a.mp4")) && !VideoPlayer(path="a.mp4").screen
+# A video that fills a screen has bigger controls on a taller screen, up to a point
+@test !VideoPlayer(path="a.mp4").screen
 @test screen_scale(VideoPlayer(path="a.mp4", height=600px)) == 1 && screen_scale(VideoPlayer(path="a.mp4", height=1080px)) == 1.5
 @test screen_scale(VideoPlayer(path="a.mp4", height=2000px)) == 1.8
 # A subtitle that's too long for the picture is cut between two words
@@ -74,6 +75,15 @@ until(f) = begin
     loop(0.02)
   end
   f()
+end
+
+"Press the mouse's button and let it go where the mouse is, with no move before it"
+press_here!(w) = begin
+  w.keys |= Keys.mouse_left
+  onkey(w, KeyPress{Keys.mouse_left}(0, w))
+  w.keys ⊻= Keys.mouse_left
+  onkey(w, KeyRelease{Keys.mouse_left}(0, w))
+  frame(w)
 end
 
 "The middle of a rectangle that a frame laid out"
@@ -245,8 +255,8 @@ if Sys.which("ffmpeg") !== nothing
     # macOS says how big the turned video shows, and the player turns each picture to match
     @test picture_size(t.media) == (90, 160) && t.media.turn in (90, 270)
     button, track, strip, picture = parts(v)
-    # The player is as wide as a picture 180px tall, and its border takes a little of that
-    @test rect(v).width ≈ 320px && 178px < picture.height <= 180px
+    # The player is as wide as a picture 180px tall, and the picture fills it
+    @test rect(v).width ≈ 320px && picture.height == 180px
     # A click on the picture plays the video, and a second click stops it
     click!(w, middle(picture))
     @test playing(v.media)
@@ -256,9 +266,9 @@ if Sys.which("ffmpeg") !== nothing
     # A click near the end of the track goes there
     click!(w, (track.left + track.width * 0.75, track.top + track.height / 2))
     @test until(() -> shown() && abs(position(v.media) - 1.5) < 0.1)
-    # A video's speed button hangs off the bottom edge of its controls too, and < and > change its speed
+    # A video's speed button is the last of its controls, at the right of the row under the track, and < and > change its speed
     speeds = parts(v)[5]
-    @test speeds.top < strip.top + strip.height < speeds.top + speeds.height && speeds.left + speeds.width < strip.left + strip.width
+    @test track.top + track.height <= speeds.top && speeds.left + speeds.width <= strip.left + strip.width
     click!(w, middle(speeds))
     @test speed(v) == 1.5
     type!(w, "<")
@@ -269,7 +279,7 @@ if Sys.which("ffmpeg") !== nothing
     @test speed(later) == 1.25
     speed!(v, 1)
     @test speed(t) == 1 && speed(later) == 1
-    # The turned video is tall and narrow. The speed button hangs under its controls, so its track keeps its length.
+    # The turned video is tall and narrow, but wide enough for its controls
     @test rect(t).width ≈ 240px && parts(t)[2].width > 40px
   end
 
@@ -337,16 +347,110 @@ if Sys.which("ffmpeg") !== nothing
     @test !playing(gif)
     # The picture fills the player, which has round corners
     @test rect(gif).height == 90px && parts(gif)[4].height == 90px
-    # Nothing hangs under it, so its speed button is the last of its controls, after the times. A click on it changes the speed.
+    # Nothing hangs under it. Its track goes across the picture, and its speed button is at the right of the row under the track.
+    # A click on it changes the speed.
     _, track, strip, _, speeds = parts(gif)
-    @test track.left + track.width < speeds.left && speeds.left + speeds.width <= strip.left + strip.width
-    @test strip.top <= speeds.top && speeds.top + speeds.height <= strip.top + strip.height
+    @test track.top + track.height <= speeds.top && speeds.left + speeds.width <= strip.left + strip.width
+    @test strip.top <= track.top && speeds.top + speeds.height <= strip.top + strip.height
     click!(w, middle(speeds))
     @test speed(gif) == 1.5 && !playing(gif)
     click!(w, middle(speeds))
     @test speed(gif) == 2
     speed!(gif, 1)
   end
+  # --- controls over the picture ---
+  #
+  # A video lays its controls over the foot of its picture, as X.com has them. They show while the mouse is over the player.
+  let v = VideoPlayer(flat, height=180px)
+    w = Window(Shelf(v), size=(500px, 700px))
+    shown() = (frame(w); true)
+    @test until(() -> shown() && has_picture(v))
+    volume!(v.media, 0)
+    let
+      button, track, strip, picture, speeds, words = parts(v)
+      # The picture fills the player: there's no border and nothing under it. A thing that goes under the player goes under the picture.
+      @test v.over && rect(v).height == picture.height == 180px && rect(v).width ≈ 320px
+      @test card_bottom(v) == picture.top + picture.height == rect(v).top + rect(v).height
+      # Each control is inside the picture, and the times are left of the speed button
+      for c in (track, strip, speeds, words)
+        @test picture.left <= c.left && c.left + c.width <= picture.left + picture.width + 0.01px
+        @test picture.top <= c.top && c.top + c.height <= picture.top + picture.height + 0.01px
+      end
+      @test words.left + words.width <= speeds.left
+      # The track goes across the picture, over a row with the button, then the times
+      @test track.top + track.height <= button.top && track.width > picture.width - 30px && button.left < words.left
+      # With the mouse away, the controls go. With it over the player, they show.
+      move!(w, (495px, 695px)); frame(w)
+      @test !controls_show(v)
+      move!(w, middle(picture)); frame(w)
+      @test ishovered(v) && controls_show(v)
+      # They fade in over some frames
+      @test until(() -> shown() && v.fade == 1)
+      # While it plays, they go once the mouse has been still for a moment
+      move!(w, middle(track))
+      toggle!(v)
+      @test controls_show(v)
+      v.stirred = time() - CONTROLS_STAY - 0.1
+      @test !controls_show(v)
+      @test until(() -> shown() && v.fade == 0)
+      # A click while they're away, with no move before it, brings them back and stops it, as a click on the picture does.
+      # It doesn't go along the track that's under the mouse.
+      was = position(v.media)
+      press_here!(w)
+      @test !playing(v) && controls_show(v) && abs(position(v.media) - was) < 0.2
+      # A click on the speed button changes the speed
+      click!(w, middle(speeds))
+      @test speed(v) == 1.5
+      speed!(v, 1)
+      # A click on the track goes to that part of the video
+      click!(w, (track.left + track.width * 0.75, track.top + track.height / 2))
+      @test until(() -> shown() && abs(position(v.media) - 1.5) < 0.1) && !playing(v)
+      # A click on the picture above the controls plays it, and a second one stops it
+      click!(w, (picture.left + picture.width / 2, picture.top + 20px))
+      @test playing(v)
+      click!(w, (picture.left + picture.width / 2, picture.top + 20px))
+      @test !playing(v)
+      # A click on the times does nothing
+      click!(w, middle(words))
+      @test !playing(v) && abs(position(v.media) - 1.5) < 0.1
+    end
+  end
+
+  # --- the key with ▶︎⏸ on it ---
+  #
+  # macOS calls a method of the object that `listen_keys!` gave it. A test calls the method as macOS does.
+  key(name) = ccall((:objc_msgSend, libobjc), Int, (Ptr{Cvoid}, Ptr{Cvoid}, Ptr{Cvoid}), Media.key_target[], sel(name), C_NULL)
+  let v = VideoPlayer(flat, height=90px, loop=true), other = VideoPlayer(flat, height=90px),
+      gif = VideoPlayer(flat, height=90px, autoplay=true, loop=true, muted=true)
+    w = Window(Shelf(v, other, gif), size=(500px, 400px))
+    shown() = (frame(w); true)
+    @test until(() -> shown() && ready(v) && ready(other) && playing(gif))
+    foreach(p -> volume!(p.media, 0), (v, other))
+    # Playing a video gives it the key. The muted video that plays by itself doesn't take it.
+    toggle!(v)
+    @test key_player[].value === v && Media.key_target[] != C_NULL
+    # The key stops it, and plays it again
+    @test key("toggle:") == 0 && !playing(v)
+    @test key("toggle:") == 0 && playing(v)
+    # The Control Centre's buttons play and stop it too. Play leaves a video that plays as it is.
+    @test key("play:") == 0 && playing(v)
+    @test key("pause:") == 0 && !playing(v)
+    @test key("pause:") == 0 && !playing(v)
+    # Stopping another video with a click gives the key to that one
+    toggle!(other); toggle!(other)
+    @test key_player[].value === other
+    @test key("toggle:") == 0 && playing(other) && !playing(v)
+    pause!(other)
+    # A player that the app stopped showing doesn't play again: the key does nothing
+    loop(2.1)
+    @test key("toggle:") == 100 && !playing(other)
+    frame(w)
+    @test key("toggle:") == 0 && playing(other)
+    pause!(other)
+    pause!(gif)
+    Media.now_playing!(:stopped)
+  end
+
   # A player that isn't shown hasn't asked macOS for its file
   let v = VideoPlayer(flat)
     @test !ready(v) && !failed(v) && !playing(v) && !has_picture(v)
