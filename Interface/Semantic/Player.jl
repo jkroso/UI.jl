@@ -8,7 +8,7 @@
 @use "../abstract" SemanticUI WrapMode describe focus theme scale handled sized window_of
 @use "../draw" draw cursor redraw_in! rect ishovered
 @use "../fonts" skia_font
-@use "../media" Playback place_of isweb wanted ready failed duration span playing play! pause! seek! place! speed! picture_size watch! watching picture shown! Levels finished level listen_keys! now_playing!
+@use "../media" Playback place_of isweb wanted ready failed duration span playing play! pause! seek! place! speed! volume volume! picture_size watch! watching picture shown! Levels finished level listen_keys! let_go_keys! taking_keys now_playing!
 @use "./Icon" Icon
 @use "./STLViewer" density smooth
 @use Colors: RGBA, @colorant_str
@@ -45,8 +45,8 @@
 #
 # A VideoPlayer lays its controls over the foot of its picture, in white, on a
 # shade that gets darker toward the foot, as X.com has them. The track goes
-# across the whole picture, over a row with the button, the times and the speed
-# button. They show while the mouse is over the player. While the video plays,
+# across the whole picture, over a row with the button, the times, the sound
+# button and the speed button. They show while the mouse is over the player. While the video plays,
 # they go when the mouse has been still for a moment, and they fade in and out.
 # While they're away, a small dark label in the bottom left corner of the
 # picture says how long is left. A stopped video has a play sign in the middle.
@@ -79,14 +79,25 @@
 # circle that hangs off the bottom edge of its player, at the right, while the
 # mouse is over the player or the file plays.
 #
+# The sound button, a speaker, mutes a video, and a second click turns its sound
+# on again. While the mouse is on it, a slider shows above it, and a click or a
+# drag on the slider says how loud. Every video has one volume, as it has one
+# speed: mute one, and they're all muted. A muted video's speaker has a cross,
+# and a video that plays as a GIF, with no sound, has no sound button.
+#
 # Once a click has given a player the keyboard, the space bar plays and stops,
 # ← and → go back and on by 5 seconds, and < and > play slower and faster, by a
-# quarter at a time, from ½× to 2×.
+# quarter at a time, from ½× to 2×. M mutes a video, and ↑ and ↓ make it louder
+# and quieter, by a tenth at a time.
 #
-# The key with ▶︎⏸ on it plays and stops the player that was last played or
-# stopped with a click or a key, in any window, while the app still shows it.
-# macOS sends that key to the app that last played, so the Control Centre's
-# Now Playing card shows the file's name and how far through it is.
+# The key with ▶︎⏸ on it plays and stops the player that was last played with a
+# click or a key, in any window. macOS sends that key to the app that last
+# played, so the Control Centre's Now Playing card shows the file's name and
+# how far through it is. The key is the other apps' too, like Music's. So the
+# app gives it back when the player has played to its end, or when the app no
+# longer shows it, and macOS sends the next press to the app that played
+# before. A stop doesn't take the key from another app, and nor does a video
+# that plays with no sound.
 #
 # macOS plays the file, so the players only work on a Mac. One file plays at a
 # time: when a player starts, the one that was playing stops. A muted video is
@@ -129,6 +140,9 @@ end
   drag::Bool = false
   still::Still = Still()   # the picture that it shows now
   over::Bool = false       # did the last frame lay its controls over its picture? Not if it has no picture, or shows a sentence.
+  dial::Bool = false       # does the volume slider show over the picture? It does while the mouse is on the sound button or on the slider.
+  sliding::Bool = false    # is the mouse dragging along the volume slider?
+  heard::Any = nothing     # the volume of every video, as this player last gave it to its file
   fade::Float64 = 0.0      # how much its controls show over the picture: 0 for not at all, 1 for all
   faded::Float64 = 0.0     # when `fade` was last worked out
 end
@@ -146,13 +160,46 @@ media(p::AudioPlayer) = (p.media === nothing && (p.media = Playback(p.path)); p.
 # The speed every video plays at. 1 is as fast as the file was made. A sound keeps its own speed.
 const video_speed = Ref(1.0)
 
+# How loud every video plays, from 0 to 1, and whether a person muted them. Each video plays as loud as the last one that a person changed.
+const video_sound = Ref((1.0, false))
+
 media(p::VideoPlayer) = begin
   p.media === nothing && (p.media = Playback(p.path, from=p.from, to=p.to, length=p.length, loop=p.loop, muted=p.muted, autoplay=p.autoplay))
   m = p.media::Playback
-  # It plays at the speed last chosen, even when that choice was on another video
+  # It plays at the speed last chosen, even when that choice was on another video, and as loud
   m.speed == video_speed[] || speed!(m, video_speed[])
+  p.heard == video_sound[] || hear!(p)
   m
 end
+
+"Give the file of `v` the volume of every video. A video that plays as a GIF has no sound to give it."
+hear!(v::VideoPlayer) = begin
+  (v.muted || !(v.media isa Playback)) && return nothing
+  v.heard = video_sound[]
+  loud, off = video_sound[]
+  volume!(v.media, off ? 0.0 : loud)
+  nothing
+end
+
+"How loud every video plays, from 0 for silent to 1 for as loud as its file. A muted video keeps the volume it had, for when its sound comes back on."
+volume(v::VideoPlayer) = video_sound[][1]
+
+"Does `v` play with no sound? A person muted every video, or it plays as a GIF does."
+muted(v::VideoPlayer) = v.muted || video_sound[][2]
+
+"""
+Play every video `x` as loud as its file: 1 for as loud, 0.5 for half as loud.
+It turns their sound on if it was muted. A volume of about 0 mutes them, and
+they keep the volume they had, for when their sound comes back on.
+"""
+volume!(v::VideoPlayer, x::Real) = begin
+  x = clamp(Float64(x), 0.0, 1.0)
+  video_sound[] = x < 0.02 ? (video_sound[][1], true) : (x, false)
+  hear!(v)
+end
+
+"Mute every video, or turn their sound back on when `on` is false"
+mute!(v::VideoPlayer, on::Bool=true) = (video_sound[] = (video_sound[][1], on); hear!(v))
 
 "Has macOS read enough of the file to play it? A player that hasn't been shown yet hasn't asked macOS for its file."
 ready(p::Player) = p.media !== nothing && ready(p.media)
@@ -188,12 +235,20 @@ end
 "Stop the file where it is. `toggle!` plays it on from there."
 pause!(p::Player) = (p.media === nothing || pause!(p.media); keyed(p) && tell!(p); p)
 
-"Play the file if it's stopped, and stop it if it's playing. The key with ▶︎⏸ on it plays and stops this player after."
+"""
+Play the file if it's stopped, and stop it if it's playing. Once it plays,
+the key with ▶︎⏸ on it plays and stops this player, unless it plays as a GIF
+does, with no sound. A stop leaves the key where it is.
+"""
 toggle!(p::Player) = begin
   m = media(p)
   ready(m) || return
-  playing(m) ? pause!(m) : play!(m)
-  claim!(p)
+  if playing(m)
+    pause!(p)
+  else
+    play!(m)
+    (p isa VideoPlayer && p.muted) || claim!(p)
+  end
   nothing
 end
 
@@ -212,23 +267,37 @@ end
 #
 # A person who plays a video and turns to another app can stop it with the key
 # that has ▶︎⏸ on it. That key plays and stops the player that a person last
-# played or stopped. A muted video that plays by itself, as a GIF does, never
-# takes the key, since nobody played it.
+# played. A muted video that plays by itself, as a GIF does, never takes the
+# key, since it makes no sound. The app gives the key back to the other apps,
+# like Music, once that player has played to its end or the app no longer
+# shows it.
 
 # The player that the key plays and stops. It's weak, so that a player the app drops goes.
 const key_player = Ref(WeakRef(nothing))
 # What macOS was last told: whether the player plays, and how fast
 const told = Ref((false, 1.0))
 
-"Is `p` the player that the key plays and stops?"
-keyed(p::Player) = key_player[].value === p
+"Is `p` the player that the key plays and stops? None is, once the app has given the key back."
+keyed(p::Player) = key_player[].value === p && taking_keys()
 
 "Make `p` the player that the key with ▶︎⏸ on it plays and stops, and tell macOS that the app plays it"
 claim!(p::Player) = begin
   Sys.isapple() || return
   key_player[] = WeakRef(p)
-  listen_keys!(key_pressed)
+  listen_keys!(key_pressed, holds=key_held)
   tell!(p)
+end
+
+"""
+Has the player that has the key still something for the key to do? Not once
+the app has stopped showing it: a file that nobody sees would stop again within
+a second or two. Not once it has played to its end either.
+"""
+key_held() = begin
+  p = key_player[].value
+  p isa Player || return false
+  m = p.media
+  m isa Playback && m.player != C_NULL && ready(m) && time() - m.seen < 2 && !(!playing(m) && position(m) >= span(m)[2] - 0.05)
 end
 
 "The name that the Control Centre shows for the file of `p`: its name without its ending. A stream has none."
@@ -245,16 +314,13 @@ tell!(p::Player) = begin
 end
 
 """
-What the key does: it plays or stops the player that has the key. It's false,
-and does nothing, when no player has the key or the app no longer shows that
-player. A file that nobody sees would stop again within a second or two.
+What the key does: it plays or stops the player that has the key. When that
+player has nothing left for the key to do, as `key_held` says, it's false, and
+the app gives the key back to the other apps.
 """
 key_pressed(command::Symbol) = begin
   p = key_player[].value
-  if !(p isa Player && p.media isa Playback && p.media.player != C_NULL && ready(p.media) && time() - p.media.seen < 2)
-    now_playing!(:stopped)
-    return false
-  end
+  key_held() || (let_go_keys!(); return false)
   playing(p.media) == (command == :toggle ? !playing(p.media) : command == :play) || toggle!(p)
   tell!(p)
   redraw_in!(p, 0)
@@ -311,6 +377,7 @@ tick!(p::Player, wait) = begin
   w = window_of(p)
   # The button can come up while the mouse is somewhere else, and then no move tells the player
   p.drag && w !== nothing && !(Keys.mouse_left in w.keys) && (p.drag = false)
+  p isa VideoPlayer && p.sliding && w !== nothing && !(Keys.mouse_left in w.keys) && (p.sliding = false)
   if !(ready(m) || failed(m)) || p.aim !== nothing
     redraw_in!(p, 1 / 30)
   elseif wanted(m) !== nothing
@@ -437,27 +504,30 @@ control_scale(v::VideoPlayer) = v.screen ? screen_scale(v) : 1.0
 
 """
 Room for the controls that lie over the foot of the picture of `v`: the track
-across the whole picture, over a row with the button, the times and the speed
-button. `draw` draws each control in its room, and `parts` finds each room.
+across the whole picture, over a row with the button, the times, the sound
+button and the speed button. A video that plays as a GIF has no sound button.
+`draw` draws each control in its room, and `parts` finds each room.
 """
 control_room(v::VideoPlayer, m) = begin
   u = 1px * scale(theme(v)) * control_scale(v)
   grow = GrowType.Grow
   long = clock(span(m)[2])
+  row = Any[Box(width(22u), height(22u)),   # the button
+            Box(width(text_width(control_font(v), replace("$long / $long", r"\d" => "0"))), height(20u)),   # room for the widest times
+            Box(width(grow=grow), height(22u))]
+  v.muted || push!(row, Box(width(22u), height(22u)))   # the sound button
+  push!(row, Box(width(control_speed_wide(v)), height(22u)))   # the speed button
   Column(width(grow=grow), padding(0px, 14u, 6u, 14u),
     Box(width(grow=grow), height(14u)),   # the track. Its line is in the middle of this, so that a click near it goes to it.
-    Row(width(grow=grow), height(32u), child_gap=14u, align=Alignment.Center,
-      Box(width(22u), height(22u)),   # the button
-      Box(width(text_width(control_font(v), replace("$long / $long", r"\d" => "0"))), height(20u)),   # room for the widest times
-      Box(width(grow=grow), height(22u)),
-      Box(width(control_speed_wide(v)), height(22u))))   # the speed button
+    Row(width(grow=grow), height(32u), child_gap=14u, align=Alignment.Center, row...))
 end
 
 """
 Where a frame put the parts of a player: its button, its track, the strip that
 holds them, its picture, or nothing for the picture if it has none, its speed
-button, and for a video its times. It's nothing when the player shows a
-sentence in place of its parts.
+button, and for a video its times and its sound button, or nothing for the
+sound button if it has none. It's nothing when the player shows a sentence in
+place of its parts.
 """
 parts(::AudioPlayer, ui) = begin
   length(ui.children) == 2 || return nothing
@@ -471,16 +541,17 @@ parts(v::VideoPlayer, ui) = begin
     body = ui.children[1]
     (length(body.children) == 2 && length(body.children[2].children) == 1) || return nothing
     picture, room = body.children[1], body.children[2].children[1]
-    (length(room.children) == 2 && length(room.children[2].children) == 4) || return nothing
-    button, words, _, speeds = room.children[2].children
-    return (button, room.children[1], room, picture, speeds, words)
+    (length(room.children) == 2 && length(room.children[2].children) in (4, 5)) || return nothing
+    row = room.children[2].children
+    button, words, speeds = row[1], row[2], row[end]
+    return (button, room.children[1], room, picture, speeds, words, length(row) == 5 ? row[4] : nothing)
   end
   # A video with no pictures has a bar of controls, with its speed button hanging under it
   length(ui.children) == 2 || return nothing
   body, under = ui.children
   strip = isempty(body.children) ? nothing : body.children[end]
   (strip isa ConcreteRect && length(strip.children) == 3) || return nothing
-  (strip.children[1], strip.children[2], strip, nothing, under.children[1], strip.children[3])
+  (strip.children[1], strip.children[2], strip, nothing, under.children[1], strip.children[3], nothing)
 end
 parts(p::Player) = (r = rect(p); r === nothing ? nothing : parts(p, r))
 
@@ -710,7 +781,7 @@ while it plays. A video with no pictures shows its bar of controls all the time.
 """
 controls_show(v::VideoPlayer) = begin
   (v.over || v.screen) || return true
-  v.drag && return true
+  (v.drag || v.sliding) && return true
   stopped = v.media === nothing || !playing(v.media)
   moved = time() - v.stirred < CONTROLS_STAY
   v.screen ? stopped || moved : ishovered(v) && (stopped || moved)
@@ -731,11 +802,12 @@ end
 """
 Draw the controls of a video over the foot of its picture: a shade that
 darkens to the foot of the picture, the sign that plays or stops, the track
-with the part that has played, the times and the speed button. They're white,
-since the picture under them is any colour. The speed button is a ring at 1×,
-and white all over at any other speed.
+with the part that has played, the times, the sound button and the speed
+button. They're white, since the picture under them is any colour. The speed
+button is a ring at 1×, and white all over at any other speed. While the mouse
+is on the sound button, the volume slider shows above it.
 """
-controls_over(ctx, v::VideoPlayer, m, button, track, strip, picture, speeds, words) = begin
+controls_over(ctx, v::VideoPlayer, m, button, track, strip, picture, speeds, words, sound) = begin
   u = scale(theme(v)) * control_scale(v)
   white = colorant"white"
   shade(ctx, picture.left, strip.top - 48px * u, picture.width, picture.top + picture.height, 0.62)
@@ -746,7 +818,7 @@ controls_over(ctx, v::VideoPlayer, m, button, track, strip, picture, speeds, wor
   Skia.sk_paint_delete(paint)
   # The track gets thicker while the mouse is near it, with a knob at the end of the part that has played
   w = window_of(v)
-  near = v.drag || (w !== nothing && within(track, w.mouse, 2px))
+  near = v.drag || (w !== nothing && !(v.dial && sound !== nothing) && within(track, w.mouse, 2px))
   thick = (near ? 6px : 4px) * u
   y = track.top + (track.height - thick) / 2
   rounded_rectangle(ctx, track.left, y, track.width, thick, thick / 2, background=RGBA(1.0, 1.0, 1.0, 0.35))
@@ -769,6 +841,84 @@ controls_over(ctx, v::VideoPlayer, m, button, track, strip, picture, speeds, wor
   end
   said = speed_label(s)
   say(ctx, f, said, speeds.left + speeds.width / 2 - text_width(f, said) / 2, speeds.top + speeds.height / 2, s == 1 ? white : colorant"black")
+  sound === nothing && return
+  speaker(ctx, flt(sound.left + sound.width / 2), flt(sound.top + sound.height / 2), flt(sound.width / 2), volume(v), muted(v))
+  v.dial && slider(ctx, v, slider_room(v, sound, picture))
+end
+
+"""
+Draw a white speaker, as big as a circle of radius `r` round `(cx, cy)`. A
+muted one has a cross in front of it. Any other has one wave in front of it
+for a quiet sound and two for a loud one, as `loud` says, from 0 to 1.
+"""
+speaker(ctx, cx, cy, r, loud, off) = begin
+  paint = Skia.sk_paint_new()
+  Skia.sk_paint_set_antialias(paint, true)
+  Skia.sk_paint_set_color(paint, sk_color(colorant"white"))
+  # The box and the cone, a little left of the middle, which leaves room for the waves at the right
+  body = Skia.sk_path_new()
+  points = ((-0.8f0, -0.26f0), (-0.42f0, -0.26f0), (-0.04f0, -0.64f0), (-0.04f0, 0.64f0), (-0.42f0, 0.26f0), (-0.8f0, 0.26f0))
+  Skia.sk_path_move_to(body, cx + points[1][1] * r, cy + points[1][2] * r)
+  for (x, y) in points[2:end]
+    Skia.sk_path_line_to(body, cx + x * r, cy + y * r)
+  end
+  Skia.sk_path_close(body)
+  Skia.sk_canvas_draw_path(ctx, body, paint)
+  Skia.sk_path_delete(body)
+  Skia.sk_paint_set_style(paint, Skia.SK_PAINT_STYLE_STROKE)
+  Skia.sk_paint_set_stroke_width(paint, 0.13f0 * r)
+  Skia.sk_paint_set_stroke_cap(paint, Skia.SK_STROKE_CAP_ROUND)
+  lines = Skia.sk_path_new()
+  if off
+    for (y0, y1) in ((-0.3f0, 0.3f0), (0.3f0, -0.3f0))
+      Skia.sk_path_move_to(lines, cx + 0.24f0 * r, cy + y0 * r)
+      Skia.sk_path_line_to(lines, cx + 0.84f0 * r, cy + y1 * r)
+    end
+  else
+    for (reach, shows) in ((0.36f0, true), (0.72f0, loud >= 0.5))
+      shows || continue
+      oval = Ref(Skia.sk_rect_t(cx - 0.04f0 * r - reach * r, cy - reach * r, cx - 0.04f0 * r + reach * r, cy + reach * r))
+      Skia.sk_path_arc_to_with_oval(lines, oval, -45f0, 90f0, true)
+    end
+  end
+  Skia.sk_canvas_draw_path(ctx, lines, paint)
+  Skia.sk_path_delete(lines)
+  Skia.sk_paint_delete(paint)
+end
+
+"""
+Where the volume slider of `v` shows: an upright dark pill over the picture,
+above the sound button `sound` and the track. It's shorter over a short picture.
+"""
+slider_room(v::VideoPlayer, sound, picture) = begin
+  u = 1px * scale(theme(v)) * control_scale(v)
+  wide, bottom = 28u, sound.top - 20u   # the track's line is about 12u over the button
+  tall = clamp(bottom - picture.top - 8u, 48u, 100u)
+  (left=sound.left + sound.width / 2 - wide / 2, top=bottom - tall, width=wide, height=tall)
+end
+
+"The top and the foot of the track in the volume slider at `room`: loudest at its top, and silent at its foot"
+slider_ends(v::VideoPlayer, room) = (pad = 14px * scale(theme(v)) * control_scale(v); (room.top + pad, room.top + room.height - pad))
+
+"Draw the volume slider of `v` at `room`: a dark pill, with a white track that's filled from its foot as far as the volume. A muted video's is empty."
+slider(ctx, v::VideoPlayer, room) = begin
+  u = scale(theme(v)) * control_scale(v)
+  rounded_rectangle(ctx, room.left, room.top, room.width, room.height, room.width / 2, background=RGBA(0.0, 0.0, 0.0, 0.6))
+  top, foot = slider_ends(v, room)
+  thick = 4px * u
+  x = room.left + (room.width - thick) / 2
+  rounded_rectangle(ctx, x, top, thick, foot - top, thick / 2, background=RGBA(1.0, 1.0, 1.0, 0.35))
+  level = muted(v) ? 0.0 : volume(v)
+  full = (foot - top) * level
+  full > 0px && rounded_rectangle(ctx, x, foot - full, thick, full, thick / 2, background=colorant"white")
+  knob = 6px * u
+  rounded_rectangle(ctx, x + thick / 2 - knob, foot - full - knob, 2knob, 2knob, knob, background=colorant"white")
+end
+
+"Set the volume from how far up the slider `y` is"
+slide!(v::VideoPlayer, y, sound, picture) = begin
+  top, foot = slider_ends(v, slider_room(v, sound, picture))
+  volume!(v, (foot - y) / (foot - top))
 end
 
 """
@@ -776,7 +926,7 @@ What a video in a page shows while its controls are away: a small dark label
 in the bottom left corner of its picture, which says how long is left. One that
 fills a screen shows only its picture.
 """
-resting(ctx, v::VideoPlayer, m, button, track, strip, picture, speeds, words) = begin
+resting(ctx, v::VideoPlayer, m, button, track, strip, picture, speeds, words, sound) = begin
   (v.screen || !ready(m)) && return
   u = scale(theme(v))
   f = skia_font(theme(v).family, sized(11pt, theme(v)))
@@ -857,14 +1007,20 @@ onkey(p::Player, e::KeyPress{Keys.mouse_left}) = begin
   focus(p)
   found = parts(p)
   found === nothing && return handled
-  button, track, strip, _, speeds = found
+  button, track, strip, picture, speeds = found
   mouse = e.window.mouse
   if p isa VideoPlayer && p.over
+    sound = found[7]
     # A click while the controls are away brings them back, and plays or stops as a click on the picture does
     hidden = !controls_show(p)
     p.stirred = time()
     if hidden
       toggle!(p)
+    elseif sound !== nothing && p.dial && within(slider_room(p, sound, picture), mouse, 2px)
+      p.sliding = true
+      slide!(p, mouse[2], sound, picture)
+    elseif sound !== nothing && within(sound, mouse, 4px)
+      mute!(p, !muted(p))
     elseif within(button, mouse, 4px)
       toggle!(p)
     elseif within(speeds, mouse, 2px)
@@ -896,19 +1052,60 @@ end
 # A drag is the player's, so the nodes above don't act on it too
 onmouse(p::Player, e::MouseMove) = begin
   # Controls over a picture come back when the mouse moves, and the track gets thicker as the mouse comes to it
-  p isa VideoPlayer && p.over && (p.stirred = time(); redraw_in!(p, 0))
+  if p isa VideoPlayer && p.over
+    p.stirred = time()
+    redraw_in!(p, 0)
+    dial!(p, e.position)
+    if p.sliding
+      Keys.mouse_left in e.window.keys || (p.sliding = false; return nothing)
+      found = parts(p)
+      found === nothing || found[7] === nothing || slide!(p, e.position[2], found[7], found[4])
+      return handled
+    end
+  end
   (p.drag && Keys.mouse_left in e.window.keys) || (p.drag = false; return nothing)
   found = parts(p)
   found === nothing || scrub!(p, e.position[1], found[2])
   handled
 end
 
+"""
+Show the volume slider while the mouse is on the sound button, and keep it while
+the mouse is on the slider or goes up to it. It goes when the mouse goes
+anywhere else.
+"""
+dial!(v::VideoPlayer, mouse) = begin
+  found = parts(v)
+  (found === nothing || found[7] === nothing) && return (v.dial = false)
+  sound = found[7]
+  room = slider_room(v, sound, found[4])
+  up = (left=room.left, top=room.top, width=room.width, height=sound.top + sound.height - room.top)
+  v.dial = v.sliding || within(sound, mouse, 4px) || (v.dial && within(up, mouse, 8px))
+end
+
 onkey(p::Player, ::KeyPress{Keys.space}) = (toggle!(p); handled)
 onkey(p::Player, ::KeyPress{Keys.left}) = (goto!(p, at(p) - 5); handled)
 onkey(p::Player, ::KeyPress{Keys.right}) = (goto!(p, at(p) + 5); handled)
 
-# < and > as the keyboard types them, so that they're the keys with < and > on them on any keyboard
+# ↑ and ↓ make every video louder and quieter, and show the slider for a moment
+onkey(v::VideoPlayer, ::KeyPress{Keys.up}) = louder!(v, 0.1)
+onkey(v::VideoPlayer, ::KeyPress{Keys.down}) = louder!(v, -0.1)
+louder!(v::VideoPlayer, by) = begin
+  v.muted && return nothing
+  volume!(v, (muted(v) ? 0.0 : volume(v)) + by)
+  v.dial = v.over
+  v.stirred = time()
+  redraw_in!(v, 0)
+  handled
+end
+
+# < and > as the keyboard types them, so that they're the keys with < and > on them on any keyboard. M as it types it too.
 ontype(p::Player, e::Typed) = begin
+  if e.char in ('m', 'M') && p isa VideoPlayer && !p.muted
+    mute!(p, !muted(p))
+    redraw_in!(p, 0)
+    return handled
+  end
   e.char in ('<', '>') || return nothing
   speed!(p, stepped(speed(p), e.char == '>' ? 1 : -1))
   handled

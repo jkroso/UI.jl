@@ -7,10 +7,10 @@
 @use "../draw" frame rect
 @use "../testing"...
 @use "../media" Playback Levels ready failed duration span playing volume! picture_size finished progress level sounding silence!
-@use "../objc" libobjc sel
+@use "../objc" libobjc sel msg cls
 @use "../media" => Media
 @use Skia
-@use "./Player" AudioPlayer VideoPlayer clock parts toggle! pause! speed speed! next_speed stepped speed_label controls_show screen_scale caption_lines has_picture card_bottom key_player CONTROLS_STAY
+@use "./Player" AudioPlayer VideoPlayer clock parts toggle! pause! speed speed! next_speed stepped speed_label controls_show screen_scale caption_lines has_picture card_bottom key_player CONTROLS_STAY volume muted mute! media slider_room slider_ends
 @use "../draw" ishovered
 @use "../fonts" skia_font
 
@@ -75,6 +75,17 @@ until(f) = begin
     loop(0.02)
   end
   f()
+end
+
+"Press the mouse's button at `from`, drag it to `to`, and let it go there"
+drag!(w, from, to) = begin
+  move!(w, from)
+  w.keys |= Keys.mouse_left
+  onkey(w, KeyPress{Keys.mouse_left}(0, w))
+  move!(w, to)
+  w.keys ⊻= Keys.mouse_left
+  onkey(w, KeyRelease{Keys.mouse_left}(0, w))
+  frame(w)
 end
 
 "Press the mouse's button and let it go where the mouse is, with no move before it"
@@ -351,6 +362,8 @@ if Sys.which("ffmpeg") !== nothing
     # A click on it changes the speed.
     _, track, strip, _, speeds = parts(gif)
     @test track.top + track.height <= speeds.top && speeds.left + speeds.width <= strip.left + strip.width
+    # It has no sound to turn up or down, so it has no sound button
+    @test parts(gif)[7] === nothing
     @test strip.top <= track.top && speeds.top + speeds.height <= strip.top + strip.height
     click!(w, middle(speeds))
     @test speed(gif) == 1.5 && !playing(gif)
@@ -413,6 +426,47 @@ if Sys.which("ffmpeg") !== nothing
       # A click on the times does nothing
       click!(w, middle(words))
       @test !playing(v) && abs(position(v.media) - 1.5) < 0.1
+
+      # The sound button is between the times and the speed button
+      sound = parts(v)[7]
+      @test sound !== nothing && words.left + words.width <= sound.left && sound.left + sound.width <= speeds.left
+      @test volume(v) == 1 && !muted(v)
+      # A click on it mutes the video, and a second click turns its sound back on
+      click!(w, middle(sound))
+      @test muted(v) && volume(v.media) == 0 && !playing(v)
+      # Every video is muted: one made later starts with no sound
+      later = VideoPlayer(flat, height=90px)
+      @test muted(later) && volume(media(later)) == 0
+      click!(w, middle(sound))
+      @test !muted(v) && volume(v.media) == 1
+      # While the mouse is on the sound button, the slider shows above it, over the picture
+      @test v.dial
+      room = slider_room(v, sound, picture)
+      top, foot = slider_ends(v, room)
+      @test picture.top <= room.top && room.top + room.height <= sound.top
+      # A click a quarter of the way up the slider plays every video a quarter as loud
+      click!(w, (room.left + room.width / 2, foot - (foot - top) / 4))
+      @test v.dial && isapprox(volume(v), 0.25, atol=0.02) && isapprox(volume(v.media), 0.25, atol=0.02) && !playing(v)
+      @test isapprox(volume(media(later)), 0.25, atol=0.02)
+      # A drag down to its foot mutes them, and they keep the volume they had for when their sound comes back on
+      drag!(w, (room.left + room.width / 2, foot - (foot - top) / 4), (room.left + room.width / 2, foot + 30px))
+      @test muted(v) && volume(v.media) == 0 && isapprox(volume(v), 0.25, atol=0.03)
+      # The mouse on the picture puts the slider away
+      move!(w, middle(picture))
+      @test !v.dial
+      # Once a click has given the video the keyboard, M mutes it and turns its sound back on. ↑ and ↓ go a tenth at a time.
+      type!(w, "m")
+      @test !muted(v) && isapprox(volume(v.media), 0.25, atol=0.03)
+      type!(w, "m")
+      @test muted(v)
+      press!(w, Keys.up)
+      @test !muted(v) && isapprox(volume(v), 0.1, atol=0.001) && v.dial
+      press!(w, Keys.up); press!(w, Keys.up)
+      @test isapprox(volume(v.media), 0.3, atol=0.001)
+      press!(w, Keys.down)
+      @test isapprox(volume(v), 0.2, atol=0.001)
+      volume!(v, 1)
+      @test volume(v) == 1 && !muted(v) && volume(media(later)) == 1
     end
   end
 
@@ -426,9 +480,13 @@ if Sys.which("ffmpeg") !== nothing
     shown() = (frame(w); true)
     @test until(() -> shown() && ready(v) && ready(other) && playing(gif))
     foreach(p -> volume!(p.media, 0), (v, other))
-    # Playing a video gives it the key. The muted video that plays by itself doesn't take it.
+    Media.let_go_keys!()
+    # The muted video that plays by itself doesn't take the key, and nor does a click that plays it: it makes no sound
+    toggle!(gif); toggle!(gif)
+    @test playing(gif) && !Media.taking_keys()
+    # Playing a video gives it the key
     toggle!(v)
-    @test key_player[].value === v && Media.key_target[] != C_NULL
+    @test key_player[].value === v && Media.key_target[] != C_NULL && Media.taking_keys()
     # The key stops it, and plays it again
     @test key("toggle:") == 0 && !playing(v)
     @test key("toggle:") == 0 && playing(v)
@@ -436,19 +494,33 @@ if Sys.which("ffmpeg") !== nothing
     @test key("play:") == 0 && playing(v)
     @test key("pause:") == 0 && !playing(v)
     @test key("pause:") == 0 && !playing(v)
-    # Stopping another video with a click gives the key to that one
+    # Playing another video gives the key to that one, and stopping it leaves the key there
     toggle!(other); toggle!(other)
     @test key_player[].value === other
     @test key("toggle:") == 0 && playing(other) && !playing(v)
     pause!(other)
-    # A player that the app stopped showing doesn't play again: the key does nothing
+    # Once the app stops showing the player, the app gives the key back to the other apps, like Music.
+    # It no longer answers the key, and it tells macOS that it plays nothing.
     loop(2.1)
+    Media.check_keys!()
+    centre = msg(cls("MPNowPlayingInfoCenter"), "defaultCenter")
+    state() = ccall((:objc_msgSend, libobjc), UInt, (Ptr{Cvoid}, Ptr{Cvoid}), centre, sel("playbackState"))
+    answers() = ccall((:objc_msgSend, libobjc), Bool, (Ptr{Cvoid}, Ptr{Cvoid}), msg(Media.command_centre(), "togglePlayPauseCommand"), sel("isEnabled"))
+    @test !Media.taking_keys() && state() == 3 && !answers()
     @test key("toggle:") == 100 && !playing(other)
+    # Showing it again doesn't take the key back. Playing it does.
     frame(w)
-    @test key("toggle:") == 0 && playing(other)
-    pause!(other)
+    Media.check_keys!()
+    @test key("toggle:") == 100 && !playing(other)
+    toggle!(other)
+    @test Media.taking_keys() && answers() && state() == 1
+    @test key("toggle:") == 0 && !playing(other)
+    # Once it has played to its end, the app gives the key back too
+    toggle!(other)
+    @test until(() -> shown() && !playing(other))
+    Media.check_keys!()
+    @test !Media.taking_keys() && state() == 3
     pause!(gif)
-    Media.now_playing!(:stopped)
   end
 
   # A player that isn't shown hasn't asked macOS for its file

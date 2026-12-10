@@ -274,6 +274,9 @@ volume!(p::Playback, v) = begin
   p
 end
 
+"How loud macOS plays it now: 1 is the file as it is, and 0 is silent"
+volume(p::Playback) = p.player == C_NULL ? 0.0 : Float64(ccall((:objc_msgSend, libobjc), Float32, (Object, Object), p.player, sel("volume")))
+
 # --- a sound stops when its player goes ---------------------------------------------
 #
 # A player calls `shown!` each time it's described, which is in each frame
@@ -340,12 +343,18 @@ end
 # last told macOS it plays something. The Control Centre's Now Playing card
 # shows that app, the name of what it plays, and how far through it is.
 #
-#     listen_keys!(command -> ...)   # command is :toggle, :play or :pause
+#     listen_keys!(command -> ..., holds=() -> ...)   # command is :toggle, :play or :pause
 #     now_playing!(:playing, title="Holiday", duration=63, position=12, speed=1)
 #
 # `listen_keys!` asks macOS for the presses. The function returns true if it
 # did something, and false if the app has nothing to play now. `now_playing!`
 # tells macOS what the app plays, so that the presses come to it.
+#
+# Other apps play things too, like Music and Spotify, and the key is theirs as
+# much as this app's. So once a second `holds()` is asked whether the app still
+# has something for the key to play or stop. When it hasn't, `let_go_keys!`
+# gives the key back: macOS then sends the next press to the app that played
+# before this one. The app takes the key again when it plays something again.
 
 const MediaPlayer = "/System/Library/Frameworks/MediaPlayer.framework/MediaPlayer"
 
@@ -353,6 +362,12 @@ const MediaPlayer = "/System/Library/Frameworks/MediaPlayer.framework/MediaPlaye
 const on_key = Ref{Any}(nothing)
 # The object that macOS tells of each press. It's made once and kept as long as the app runs.
 const key_target = Ref{Object}(C_NULL)
+# Does macOS send the presses to this app now?
+const listening = Ref(false)
+# Whether the app still has something for the key to play or stop, as `listen_keys!` was told to ask
+const key_holds = Ref{Any}(() -> true)
+# The timer that asks it once a second, while the app has the key
+const key_timer = Ref{Object}(C_NULL)
 
 # What a handler tells macOS: it did what the key asked, or there's nothing to play, or it went wrong
 const DONE, NOTHING, BROKE = 0, 100, 200
@@ -360,7 +375,7 @@ const DONE, NOTHING, BROKE = 0, 100, 200
 "Run the function that `listen_keys!` was given, for `command`, and say how it went as macOS wants"
 pressed(command::Symbol) = begin
   f = on_key[]
-  f === nothing && return NOTHING
+  (f === nothing || !listening[]) && return NOTHING
   try
     Base.invokelatest(f, command) ? DONE : NOTHING
   catch e
@@ -402,10 +417,34 @@ headphone's button, while macOS thinks this app plays: `command` is `:toggle`
 for the key, and `:play` or `:pause` for a click on the Control Centre's card.
 `f` returns true if it played or stopped something. Call `now_playing!` too,
 or macOS sends the presses to the app that played last.
+
+Once a second, while the app has the key, `holds()` says whether the app still
+has something for the key to play or stop. When it says false, the app gives
+the key back to the other apps, as `let_go_keys!` does.
 """
-listen_keys!(f) = begin
+listen_keys!(f; holds=() -> true) = begin
   on_key[] = f
-  key_target[] == C_NULL || return nothing
+  key_holds[] = holds
+  key_target[] == C_NULL && make_key_target!()
+  if !listening[]
+    for (command, action) in KEY_COMMANDS
+      c = msg(command_centre(), command)
+      send(c, "setEnabled:", true)
+      ccall((:objc_msgSend, libobjc), Cvoid, (Object, Object, Object, Object), c, sel("addTarget:action:"), key_target[], sel(action))
+    end
+    listening[] = true
+  end
+  watch_keys!()
+  nothing
+end
+
+# The commands of macOS that the app answers, and the method of `key_target` that each calls
+const KEY_COMMANDS = (("togglePlayPauseCommand", "toggle:"), ("playCommand", "play:"), ("pauseCommand", "pause:"))
+
+command_centre() = (Base.Libc.Libdl.dlopen(MediaPlayer); msg(cls("MPRemoteCommandCenter"), "sharedCommandCenter"))
+
+"Make the object that macOS tells of each press"
+make_key_target!() = begin
   Base.Libc.Libdl.dlopen(MediaPlayer)
   class = cls("UIMediaKeys")
   if class == C_NULL
@@ -420,12 +459,59 @@ listen_keys!(f) = begin
     ccall((:class_replaceMethod, libobjc), Object, (Object, Object, Object, Cstring), class, sel(name), f, "q@:@")
   end
   key_target[] = msg(msg(class, "alloc"), "init")
-  centre = msg(cls("MPRemoteCommandCenter"), "sharedCommandCenter")
-  for (command, action) in (("togglePlayPauseCommand", "toggle:"), ("playCommand", "play:"), ("pauseCommand", "pause:"))
-    c = msg(centre, command)
-    send(c, "setEnabled:", true)
-    ccall((:objc_msgSend, libobjc), Object, (Object, Object, Object, Object), c, sel("addTarget:action:"), key_target[], sel(action))
+end
+
+"""
+Give the key that plays and stops back to the other apps. The app no longer
+answers it, and tells macOS that it plays nothing, so macOS sends the next
+press to the app that played before. `listen_keys!` takes it again.
+"""
+let_go_keys!() = begin
+  listening[] || return nothing
+  listening[] = false
+  for (command, _) in KEY_COMMANDS
+    c = msg(command_centre(), command)
+    ccall((:objc_msgSend, libobjc), Cvoid, (Object, Object, Object), c, sel("removeTarget:"), key_target[])
+    send(c, "setEnabled:", false)
   end
+  now_playing!(:stopped)
+  nothing
+end
+
+"Has this app the key that plays and stops now?"
+taking_keys() = listening[]
+
+"Give the key back if the app has nothing left for it to play or stop. The timer runs this once a second."
+check_keys!() = begin
+  listening[] || return nothing
+  still = try
+    Base.invokelatest(key_holds[])
+  catch e
+    @error "Asking whether the app still plays something went wrong" exception=(e, catch_backtrace())
+    false
+  end
+  still || let_go_keys!()
+  nothing
+end
+
+key_tick(::Object, ::Object)::Cvoid = begin
+  check_keys!()
+  if !listening[] && key_timer[] != C_NULL
+    ccall((:CFRunLoopTimerInvalidate, CoreFoundation), Cvoid, (Object,), key_timer[])
+    ccall((:CFRelease, CoreFoundation), Cvoid, (Object,), key_timer[])
+    key_timer[] = C_NULL
+  end
+  nothing
+end
+
+"Start the timer that runs `check_keys!` once a second, if it isn't running"
+watch_keys!() = begin
+  key_timer[] == C_NULL || return
+  now = ccall((:CFAbsoluteTimeGetCurrent, CoreFoundation), Float64, ())
+  key_timer[] = ccall((:CFRunLoopTimerCreate, CoreFoundation), Object, (Object, Float64, Float64, UInt, Int, Ptr{Cvoid}, Object),
+                      C_NULL, now + 1, 1.0, 0, 0, @cfunction(key_tick, Cvoid, (Object, Object)), C_NULL)
+  ccall((:CFRunLoopAddTimer, CoreFoundation), Cvoid, (Object, Object, Object),
+        ccall((:CFRunLoopGetMain, CoreFoundation), Object, ()), key_timer[], constant(CoreFoundation, :kCFRunLoopCommonModes))
   nothing
 end
 
@@ -798,4 +884,4 @@ loudness(r::Recording) = begin
 end
 
 export Playback, ready, failed, duration, span, playing, play!, pause!, seek!, place!, volume!, speed!, picture_size, watch!, watching, picture, shown!, close!, silence!,
-       sounding, listen_keys!, now_playing!, Levels, finished, progress, level, Recording, start!, stop!, recording, elapsed, loudness, microphone, ask_microphone!, can_ask
+       sounding, listen_keys!, let_go_keys!, taking_keys, now_playing!, Levels, finished, progress, level, Recording, start!, stop!, recording, elapsed, loudness, microphone, ask_microphone!, can_ask
