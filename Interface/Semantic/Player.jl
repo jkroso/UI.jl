@@ -5,10 +5,10 @@
 @use "github.com/jkroso/Font.jl" ["units" px pt]
 @use "../Geometric"...
 @use "../Specific"... text_width
-@use "../abstract" SemanticUI WrapMode describe focus theme scale handled sized window_of
+@use "../abstract" SemanticUI WrapMode describe focus theme scale handled sized window_of carry!
 @use "../draw" draw cursor redraw_in! rect ishovered
 @use "../fonts" skia_font
-@use "../media" Playback place_of isweb wanted ready failed duration span playing play! pause! seek! place! speed! volume volume! picture_size watch! watching picture shown! Levels finished level listen_keys! let_go_keys! taking_keys now_playing!
+@use "../media" Drawn carry_on! Playback place_of isweb wanted ready failed duration span playing play! pause! seek! place! speed! volume volume! picture_size watch! watching picture shown! Levels finished level listen_keys! let_go_keys! taking_keys now_playing!
 @use "./Icon" Icon
 @use "./STLViewer" density smooth
 @use Colors: RGBA, @colorant_str
@@ -38,6 +38,15 @@
 #
 # `length` is how long the stream is, in seconds. macOS can't say that while
 # the stream is still being made, and the track needs it.
+#
+# A VideoPlayer can play pictures that the app draws, in place of a file:
+#
+#     VideoPlayer(source=Drawn(960, 540, 12) do ctx, left, top, wide, high, seconds
+#       ...
+#     end)
+#
+# See `Drawn` in media.jl. Such a player makes no sound, so it has no sound
+# button.
 #
 # A VideoPlayer shows the words of its `caption` over the foot of its picture,
 # in white with a dark edge, as a subtitle shows. The app sets `caption` as
@@ -133,6 +142,7 @@ end
   autoplay::Bool = false   # it plays as soon as macOS can
   loop::Bool = false       # it starts again at its start each time it gets to its end
   muted::Bool = false      # it plays with no sound, beside the file that plays
+  source::Any = nothing    # a Drawn, for a player of pictures that the app draws. It has no file then, and no sound.
   stirred::Float64 = 0.0   # when the mouse last moved over it. Its controls show for a moment after.
   # What it remembers between frames
   media::Any = nothing
@@ -164,8 +174,13 @@ const video_speed = Ref(1.0)
 const video_sound = Ref((1.0, false))
 
 media(p::VideoPlayer) = begin
-  p.media === nothing && (p.media = Playback(p.path, from=p.from, to=p.to, length=p.length, loop=p.loop, muted=p.muted, autoplay=p.autoplay))
-  m = p.media::Playback
+  if p.source isa Drawn
+    # Pictures that the app draws make no sound, so the player has no sound button and never takes the ▶︎⏸ key
+    p.media === p.source || (p.media = p.source; p.muted = true; p.source.loop = p.loop; p.autoplay && play!(p.source))
+  elseif p.media === nothing
+    p.media = Playback(p.path, from=p.from, to=p.to, length=p.length, loop=p.loop, muted=p.muted, autoplay=p.autoplay)
+  end
+  m = p.media::Union{Playback,Drawn}
   # It plays at the speed last chosen, even when that choice was on another video, and as loud
   m.speed == video_speed[] || speed!(m, video_speed[])
   p.heard == video_sound[] || hear!(p)
@@ -213,7 +228,7 @@ Has the player a picture of its video to show? It has none until macOS has read
 the start of the file, and it shows black meanwhile. So an app can show a
 picture of its own over it until then, like the first frame of the video.
 """
-has_picture(v::VideoPlayer) = v.still.image != C_NULL
+has_picture(v::VideoPlayer) = v.source isa Drawn || v.still.image != C_NULL
 
 """
 How far through the file it is, in seconds. After a click on the track it's the
@@ -340,7 +355,7 @@ that speed, and a video already open changes to it too. A sound keeps its own sp
 speed!(p::VideoPlayer, s) = begin
   s > 0 || error("A file plays at a speed above 0. $s isn't one.")
   video_speed[] = Float64(s)
-  p.media isa Playback && speed!(p.media, video_speed[])
+  p.media === nothing || speed!(p.media, video_speed[])
   nothing
 end
 
@@ -495,6 +510,9 @@ describe(v::VideoPlayer) = begin
       Image(width(grow=GrowType.Grow), aspect=Float64(wide / v.height)),   # the picture is drawn here
       over))
 end
+
+# A player of pictures that the app draws anew carries on at the time where the one before was
+carry!(new::VideoPlayer, old::VideoPlayer) = (new.source isa Drawn && old.source isa Drawn && carry_on!(new.source, old.source); nothing)
 
 "How round the corners of a video in a page are"
 const PAGE_CORNERS = 8px
@@ -671,20 +689,9 @@ screen(ctx, ui, area, v::VideoPlayer, m::Playback, lift) = begin
     new = picture(m)
     new == C_NULL || (release!(v.still); v.still.image = new)
   end
-  left, top, wide, tall = flt(area.left), flt(area.top), flt(area.width), flt(area.height)
-  # The picture stops at the player's round corners
-  corners = v.screen ? v.corners : PAGE_CORNERS
-  edge = Ref(Skia.sk_rect_t(flt(ui.left), flt(ui.top), flt(ui.left + ui.width), flt(ui.top + ui.height)))
-  clip = Skia.sk_path_new()
-  Skia.sk_path_add_rounded_rect(clip, edge, flt(corners), flt(corners), Skia.SK_PATH_DIRECTION_CW)
-  paint = Skia.sk_paint_new()
-  Skia.sk_paint_set_antialias(paint, true)
-  Skia.sk_canvas_save(ctx)
-  Skia.sk_canvas_clip_path_with_operation(ctx, clip, Skia.SK_CLIP_OP_INTERSECT, true)
-  Skia.sk_paint_set_color(paint, sk_color(colorant"black"))
-  Skia.sk_canvas_draw_rect(ctx, Ref(Skia.sk_rect_t(left, top, left + wide, top + tall)), paint)
-  image = v.still.image
-  if image != C_NULL
+  framed(ctx, ui, area, v, lift) do paint, left, top, wide, tall
+    image = v.still.image
+    image == C_NULL && return
     w, h = Float32(Skia.sk_image_get_width(image)), Float32(Skia.sk_image_get_height(image))
     # A picture that the file says to turn is drawn round the middle of the screen, turned
     sideways = m.turn in (90, 270)
@@ -697,6 +704,41 @@ screen(ctx, ui, area, v::VideoPlayer, m::Playback, lift) = begin
     Skia.sk_canvas_draw_image_rect(ctx, image, from, to, Ref(smooth), paint, Skia.SRC_RECT_CONSTRAINT_FAST)
     Skia.sk_canvas_restore(ctx)
   end
+end
+
+# Pictures that the app draws: the app draws the picture of this moment, as big as fits
+screen(ctx, ui, area, v::VideoPlayer, m::Drawn, lift) =
+  framed(ctx, ui, area, v, lift) do paint, left, top, wide, tall
+    (m.width > 0 && m.height > 0) || return
+    fit = min(wide / m.width, tall / m.height)
+    w, h = m.width * fit, m.height * fit
+    Skia.sk_canvas_save(ctx)
+    try
+      Base.invokelatest(m.paint, ctx, left + (wide - w) / 2, top + (tall - h) / 2, w, h, position(m))
+    finally
+      Skia.sk_canvas_restore(ctx)
+    end
+  end
+
+"""
+Draw black in `area`, then what `f(paint, left, top, wide, tall)` draws there,
+then the words of `v`, like subtitles. All of it stops at the player's round
+corners.
+"""
+framed(f, ctx, ui, area, v::VideoPlayer, lift) = begin
+  left, top, wide, tall = flt(area.left), flt(area.top), flt(area.width), flt(area.height)
+  # The picture stops at the player's round corners
+  corners = v.screen ? v.corners : PAGE_CORNERS
+  edge = Ref(Skia.sk_rect_t(flt(ui.left), flt(ui.top), flt(ui.left + ui.width), flt(ui.top + ui.height)))
+  clip = Skia.sk_path_new()
+  Skia.sk_path_add_rounded_rect(clip, edge, flt(corners), flt(corners), Skia.SK_PATH_DIRECTION_CW)
+  paint = Skia.sk_paint_new()
+  Skia.sk_paint_set_antialias(paint, true)
+  Skia.sk_canvas_save(ctx)
+  Skia.sk_canvas_clip_path_with_operation(ctx, clip, Skia.SK_CLIP_OP_INTERSECT, true)
+  Skia.sk_paint_set_color(paint, sk_color(colorant"black"))
+  Skia.sk_canvas_draw_rect(ctx, Ref(Skia.sk_rect_t(left, top, left + wide, top + tall)), paint)
+  f(paint, left, top, wide, tall)
   captions(ctx, v.caption, left, top, wide, tall - Float32(lift))
   Skia.sk_canvas_restore(ctx)
   Skia.sk_paint_delete(paint)

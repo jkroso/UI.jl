@@ -883,5 +883,70 @@ loudness(r::Recording) = begin
   clamp((db + 50) / 50, 0.0, 1.0)
 end
 
-export Playback, ready, failed, duration, span, playing, play!, pause!, seek!, place!, volume!, speed!, picture_size, watch!, watching, picture, shown!, close!, silence!,
+# --- pictures that an app draws ------------------------------------------------------------
+#
+# A VideoPlayer can play pictures that an app draws, in place of a file:
+#
+#     VideoPlayer(source=Drawn(960, 540, 12) do ctx, left, top, wide, high, seconds
+#       ...   # draw the picture of that moment on the Skia canvas `ctx`, in that rectangle
+#     end)
+#
+# A Drawn is 960 by 540 here, and 12 seconds long. It keeps the time itself, by
+# the clock, so it plays, stops, goes to a time and changes speed as a file
+# does. It makes no sound.
+
+"Pictures that an app draws for each moment, which a VideoPlayer plays as it plays a file"
+mutable struct Drawn
+  paint::Any         # (ctx, left, top, wide, high, seconds) draws the picture of the moment `seconds` in that rectangle
+  width::Float64
+  height::Float64
+  long::Float64      # how long it is, in seconds
+  place::Float64     # where it was when it last started or stopped, in seconds from its start
+  since::Float64     # when it started to play, by `time()`, or 0 while it's stopped
+  speed::Float64
+  loop::Bool
+  seen::Float64      # when a player last showed it
+end
+
+Drawn(paint, width::Real, height::Real, long::Real; loop::Bool=false) = Drawn(paint, width, height, long, 0.0, 0.0, 1.0, loop, 0.0)
+
+ready(::Drawn) = true
+failed(::Drawn) = false
+wanted(::Drawn) = nothing
+watching(::Drawn) = true
+watch!(d::Drawn, width::Integer=0, height::Integer=0) = d
+picture(::Drawn) = C_NULL
+volume(::Drawn) = 0.0
+volume!(d::Drawn, v) = d
+close!(d::Drawn) = pause!(d)
+duration(d::Drawn) = d.long
+span(d::Drawn) = (0.0, d.long)
+picture_size(d::Drawn) = (round(Int, d.width), round(Int, d.height))
+playing(d::Drawn) = d.since > 0
+Base.position(d::Drawn) = clamp(d.since > 0 ? d.place + (time() - d.since) * d.speed : d.place, 0.0, d.long)
+pause!(d::Drawn) = (d.place = position(d); d.since = 0.0; d)
+"Play on from where it is, or from its start when it's at its end"
+play!(d::Drawn) = begin
+  d.place = position(d)
+  d.place >= d.long - 0.001 && (d.place = 0.0)
+  d.since = time()
+  d
+end
+seek!(d::Drawn, s) = (d.place = clamp(Float64(s), 0.0, d.long); d.since > 0 && (d.since = time()); d)
+speed!(d::Drawn, s::Real) = (d.place = position(d); d.since > 0 && (d.since = time()); d.speed = Float64(s); d)
+shown!(d::Drawn) = (d.seen = time(); d)
+"Stop it at its end, or take it back to its start if it loops"
+place!(d::Drawn) = begin
+  (d.since > 0 && position(d) >= d.long) || return d
+  d.loop ? seek!(d, 0.0) : pause!(d)
+end
+"Take the time, the speed and whether it plays from `old`, so that pictures drawn anew carry on where the ones before were"
+carry_on!(d::Drawn, old::Drawn) = begin
+  d.speed = old.speed
+  d.place = min(position(old), d.long)
+  d.since = old.since > 0 ? time() : 0.0
+  d
+end
+
+export Drawn, carry_on!, Playback, ready, failed, duration, span, playing, play!, pause!, seek!, place!, volume!, speed!, picture_size, watch!, watching, picture, shown!, close!, silence!,
        sounding, listen_keys!, let_go_keys!, taking_keys, now_playing!, Levels, finished, progress, level, Recording, start!, stop!, recording, elapsed, loudness, microphone, ask_microphone!, can_ask

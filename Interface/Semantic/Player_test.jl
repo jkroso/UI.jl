@@ -19,6 +19,57 @@
 @test clock(187.9) == "3:07"
 @test clock(3787) == "1:03:07"
 
+# Pictures that the app draws play as a file does. The Drawn keeps the time by the clock.
+let seen = Any[], d = Media.Drawn((ctx, left, top, wide, high, at) -> push!(seen, (left, top, wide, high, at)), 320, 180, 2)
+  @test ready(d) && !failed(d) && duration(d) == 2 && span(d) == (0.0, 2.0) && picture_size(d) == (320, 180)
+  @test !playing(d) && position(d) == 0
+  Media.seek!(d, 1.5)
+  @test position(d) == 1.5
+  Media.seek!(d, 9)
+  @test position(d) == 2
+  # At its end, a play starts it again from its start
+  Media.play!(d)
+  @test playing(d) && position(d) < 0.5
+  Media.speed!(d, 2)
+  d.since -= 0.25
+  @test 0.5 <= position(d) < 0.9
+  Media.pause!(d)
+  @test !playing(d) && 0.5 <= position(d) < 0.9
+  # It stops at its end by itself, or goes back to its start when it loops
+  Media.seek!(d, 1.99); Media.play!(d); d.since -= 1
+  @test !playing(Media.place!(d)) && position(d) == 2
+  d.loop = true
+  Media.seek!(d, 1.99); Media.play!(d); d.since -= 1
+  @test playing(Media.place!(d)) && position(d) < 0.5
+  Media.pause!(d); Media.seek!(d, 0.5); d.loop = false; d.speed = 1.0
+
+  v = VideoPlayer(source=d, height=180px)
+  w = Window(v, size=(400px, 300px))
+  frame(w)
+  # The player has the shape of the pictures, and the app draws the picture of the Drawn's moment in all of it
+  @test has_picture(v) && v.over && muted(v)
+  body = rect(v).children[1]
+  @test abs(body.width / body.height - 16 / 9) < 0.02
+  left, top, wide, high, at = last(seen)
+  @test abs(wide - body.width.value) < 1 && abs(high - body.height.value) < 1 && at == 0.5
+  # A click on the picture plays it and a second click stops it, and the track goes to a time
+  click!(w, (body.left + body.width / 2, body.top + body.height / 3))
+  @test playing(d)
+  click!(w, (body.left + body.width / 2, body.top + body.height / 3))
+  @test !playing(d)
+  frame(w)
+  track = parts(v)[2]
+  click!(w, (track.left + track.width * 0.75, track.top + track.height / 2))
+  @test abs(position(d) - 1.5) < 0.1
+  # Pictures drawn anew carry on where these were
+  d2 = Media.Drawn((a...) -> nothing, 320, 180, 4)
+  Media.play!(d)
+  v2 = VideoPlayer(source=d2)
+  Base.invokelatest(getfield(parentmodule(typeof(v)), :carry!), v2, v)
+  @test playing(d2) && abs(position(d2) - position(d)) < 0.1
+  Media.pause!(d); Media.pause!(d2)
+end
+
 # A click on the speed button goes from 1× to 1.5×, 2×, 0.5× and back to 1×. A speed that < or > gave goes to the next one up.
 @test next_speed(1) == 1.5 && next_speed(1.5) == 2 && next_speed(2) == 0.5 && next_speed(0.5) == 1
 @test next_speed(0.75) == 1 && next_speed(1.25) == 1.5 && next_speed(1.75) == 2
