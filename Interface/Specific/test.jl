@@ -73,6 +73,19 @@ const centred = Column(width(400px), height(300px), justify=Alignment.Center, Bo
 const ended = Row(width(400px), height(50px), justify=Alignment.End, Box(width(100px), height(10px)))
 @test describe(ended, (400px, 50px)).children[1].left == 300px
 
+# Something that's only a little smaller than its space is still centred, or put at the end,
+# and by the same amount wherever its parent is in the window
+for at in px.(0:0.1:2), gap in px.(0.5:0.5:4), (align, moved) in ((Alignment.Center, gap / 2), (Alignment.End, gap))
+  inside = Box(width(20px), height(20px))
+  side = 20px + gap
+  for parent in (Row(width(side), height(side), align, justify=align, inside), Column(width(side), height(side), align, justify=align, inside),
+                 Box(width(side), height(side), align, inside), Stack(width(side), height(side), align, inside))
+    outer = describe(Box(width(100px), height(100px), padding(at), parent), (100px, 100px)).children[1]
+    @test outer.children[1].top - outer.top ≈ moved
+    @test outer.children[1].left - outer.left ≈ moved
+  end
+end
+
 # Growing elements start at their content size, so a spacer doesn't squeeze its neighbours
 const header = Row(width(300px), child_gap=10px,
                    Box(width(80px)), Box(width(grow=GrowType.Grow)), Box(padding(10px), Text("Github", wrap=WrapMode.none)))

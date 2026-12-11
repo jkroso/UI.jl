@@ -6,7 +6,7 @@
 @use "../image" image_aspect
 @use GeometryBasics: Vec2, Vec
 @use Colors...
-@use "github.com/jkroso/MiniFB.jl"... int
+@use "github.com/jkroso/MiniFB.jl"...
 @use "github.com/jkroso/MiniFB.jl/skia" font_metrics SkiaFont
 @use Skia
 
@@ -587,13 +587,10 @@ translate!(_, child) = nothing
 function position!(::Text, ui::ConcreteText) end
 
 "Where content of size `content` starts inside `space` that begins at `start`"
-place(start, space, content, a::Alignment) = begin
-  offset = a == Alignment.Center ? (space - content)/2 :
-           a == Alignment.End    ? space - content :
-                                   0px
-  # Snap tiny offsets so rounding doesn't leave hairline gaps at the edge
-  isapprox(int(start), int(start + offset), atol=1) ? start : start + offset
-end
+place(start, space, content, a::Alignment) =
+  a == Alignment.Center ? start + (space - content)/2 :
+  a == Alignment.End    ? start + space - content :
+                          start
 
 "The top left corner of a container's content area"
 content_origin((;padding, border)::Container, ui::ConcreteRect) =
