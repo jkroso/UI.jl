@@ -31,11 +31,14 @@ lines(l, level=:log) = [text for (lv, text) in l.scripts.log if lv == level]
   lines_of = split(m.code, '\n')
   # Each line keeps its place, so an error names the right line
   @test length(lines_of) == 15
-  @test occursin("const THREE = __lm_i(0);", lines_of[1]) && occursin("const {a: a, b: c} = __lm_i(1);", lines_of[1]) && occursin("const d = __lm_i(2).default;", lines_of[1])
+  # A name that's imported is set again each time the module that it's from changes it
+  @test occursin("const THREE = __lm_i(0);", lines_of[1]) &&
+        occursin("let a, c; __lm_i.s(1, __m => { try { a = __m[\"a\"]; } catch {} try { c = __m[\"b\"]; } catch {} });", lines_of[1]) &&
+        occursin("let d; __lm_i.s(2, __m => { try { d = __m.default; } catch {} });", lines_of[1])
   @test occursin("\"A\": () => A", lines_of[1]) && occursin("\"default\": () => main", lines_of[1]) && occursin("\"Q\": () => __lm_i(5)[\"q\"]", lines_of[1]) &&
         occursin("__lm_x.star(__lm_i(4))", lines_of[1])
   @test strip(lines_of[5]) == "const pattern = /['\"`{]/g, words = `a \${ {b: 1}.b } c`;" && strip(lines_of[6]) == "x.import(1); obj.export = 3"
-  @test strip(lines_of[7]) == "const A = 1, B = { k: [1, 2] }, C = 3;" && strip(lines_of[8]) == "function f() { return __lm_import('./lazy.js') }"
+  @test strip(lines_of[7]) == "const A = 1, B = { k: [1, 2] }, C = 3;__lm_x.n();" && strip(lines_of[8]) == "function f() { return __lm_import('./lazy.js') }"
   @test strip(lines_of[10]) == "function main() {}" && isempty(strip(lines_of[11])) && strip(lines_of[14]) == "console.log(__lm_meta.url)"
 end
 
