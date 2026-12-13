@@ -1,5 +1,5 @@
 @use Test: @test
-@use "github.com/jkroso/MiniFB.jl" Window Keys KeyPress KeyRelease onkey onscroll
+@use "github.com/jkroso/MiniFB.jl" Window Keys KeyPress KeyRelease MouseMove onkey onmouse onscroll
 @use "github.com/jkroso/Font.jl/units" px
 @use GeometryBasics: Vec2
 @use "../Geometric"...
@@ -182,7 +182,7 @@ let v = STLViewer(joinpath(dir, "box.stl")),
   @test p.pixels[(ph ÷ 2) * pw + pw ÷ 2] >> 24 == 0xff
   @test p.pixels[1] == p.pixels[end] == 0
 
-  # A drag to the right turns the model, half a degree for each px, and a drag down tilts it
+  # A drag to the right turns the model, a quarter of a degree for each px, and a drag down tilts it
   turn, tilt, was = v.turn, v.tilt, copy(p.pixels)
   at = move!(w, v)
   w.keys |= Keys.mouse_left
@@ -190,13 +190,13 @@ let v = STLViewer(joinpath(dir, "box.stl")),
   move!(w, (at[1] + 40px, at[2] + 20px))
   w.keys ⊻= Keys.mouse_left
   onkey(w, KeyRelease{Keys.mouse_left}(0, w))
-  @test v.turn ≈ turn + 20
-  @test v.tilt ≈ tilt + 10
+  @test v.turn ≈ turn + 10
+  @test v.tilt ≈ tilt + 5
   # ... and the picture changes with it
   @test v.picture.pixels != was
   # The mouse doesn't turn it once the button is up
   move!(w, (at[1], at[2]))
-  @test v.turn ≈ turn + 20
+  @test v.turn ≈ turn + 10
 
   # Scrolling makes it bigger only while ⌘ is held
   move!(w, v)
@@ -425,7 +425,7 @@ let v = STLViewer(joinpath(dir, "box.glb")), w = Window(Box(width(400px), v), si
   move!(w, (at[1] + 60px, at[2] - 30px))
   w.keys ⊻= Keys.mouse_left
   onkey(w, KeyRelease{Keys.mouse_left}(0, w))
-  @test v.turn ≈ 35 + 30 && v.tilt ≈ 22 - 15
+  @test v.turn ≈ 35 + 15 && v.tilt ≈ 22 - 7.5
   @test all(isapprox.(stl.place(v, area, v.pivot), from, atol=0.01))
   under = stl.from_middle(area, w.mouse)
   part = stl.point(v, area, under)
@@ -463,7 +463,7 @@ let v = STLViewer(joinpath(dir, "box.glb")), w = Window(Box(width(400px), v), si
     w.keys ⊻= Keys.mouse_left
     onkey(w, KeyRelease{Keys.mouse_left}(0, w))
   end
-  @test v.turn ≈ turn + 10
+  @test v.turn ≈ turn + 5
   turn, shift = v.turn, v.shift
   w.keys |= Keys.mouse_middle
   onkey(w, KeyPress{Keys.mouse_middle}(0, w))
@@ -492,6 +492,136 @@ let v = STLViewer(joinpath(dir, "box.glb")), w = Window(Box(width(400px), v), si
   click!(w, v)
   click!(w, v)
   @test v.shift == (0.0, 0.0)
+end
+
+# A drag that lets go while the mouse still moves leaves the model going on, as fast as the drag's last moves
+# went. A drag that turns it keeps turning it, and one that moves it across the view keeps moving it. The coast
+# slows, and stops by itself. A press stops it at once, and so does code that moves the model.
+let v = STLViewer(joinpath(dir, "box.glb")), w = Window(Box(width(400px), v), size=(440px, 440px))
+  frame(w)
+  at = move!(w, v)
+  area = rect(v).children[1]
+  "Drag with `button`, 10 px right each 30 ms, three times, and let go at once"
+  fling!(button) = begin
+    move!(w, at)
+    w.keys |= button
+    onkey(w, KeyPress{button}(0, w))
+    for i in 1:3
+      sleep(0.03)
+      w.mouse = Vec2{px}(at[1] + 10px * i, at[2])
+      onmouse(w, MouseMove(w.mouse, w))
+    end
+    w.keys ⊻= button
+    onkey(w, KeyRelease{button}(0, w))
+  end
+  turn = v.turn
+  fling!(Keys.mouse_left)
+  @test v.turn ≈ turn + 7.5
+  @test !v.pans && v.coast[1] > 0 && v.coast[2] == 0
+  sleep(0.05)
+  frame(w)
+  @test v.turn > turn + 7.5
+  # A press stops it, and a release with no move between doesn't start it again
+  w.keys |= Keys.mouse_left
+  onkey(w, KeyPress{Keys.mouse_left}(0, w))
+  @test v.coast == (0.0, 0.0)
+  w.keys ⊻= Keys.mouse_left
+  onkey(w, KeyRelease{Keys.mouse_left}(0, w))
+  turned = v.turn
+  frame(w)
+  @test v.coast == (0.0, 0.0) && v.turn == turned
+  # A drag with the middle button moves the model across the view, and it glides on the same way. So does one with ⇧.
+  for drag in (() -> fling!(Keys.mouse_middle), () -> holding(() -> fling!(Keys.mouse_left), w, (Keys.shft,)))
+    drag()
+    @test v.pans && v.coast[1] > 0 && v.coast[2] == 0
+    turn, was = v.turn, stl.place(v, area, v.pivot)
+    sleep(0.05)
+    frame(w)
+    @test v.turn == turn && stl.place(v, area, v.pivot)[1] > was[1] + 1
+    click!(w, v)
+  end
+
+  # No frame is drawn from here on, so these times can be made up. They're small, so that they add up exactly.
+  # The speed is how far the drag's last moves went over the time that they took: here 8 px right and 4 px down
+  # for each 10 ms, which turn the model 2° and tilt it 1°. The window takes in moves a few at once, between
+  # frames, so a few have one time.
+  stl.reset!(v)
+  v.pans = false
+  t = 1000.0
+  v.moves = [(t, 0.0, 0.0)]
+  foreach(_ -> stl.moved_by!(v, t + 0.03, 8.0, 4.0), 1:3)
+  foreach(_ -> stl.moved_by!(v, t + 0.06, 8.0, 4.0), 1:3)
+  stl.let_go!(v, t + 0.07)
+  @test all(isapprox.(v.coast, (800.0, 400.0)))
+  @test isempty(v.moves)
+  # After `SLOW` seconds it's 1/e as fast, and has gone (1 - 1/e) as far as its first speed goes in that time.
+  # It goes as far in two frames as in one frame that takes as long as both.
+  turn, tilt = v.turn, v.tilt
+  stl.coast!(v, t + 0.07 + stl.SLOW / 2)
+  stl.coast!(v, t + 0.07 + stl.SLOW)
+  @test v.turn ≈ mod(turn + stl.TURN * 800 * stl.SLOW * (1 - exp(-1)), 360)
+  @test v.tilt ≈ tilt + stl.TURN * 400 * stl.SLOW * (1 - exp(-1))
+  @test all(isapprox.(v.coast, (800.0, 400.0) ./ ℯ))
+  # It stops by itself
+  stl.coast!(v, t + 10)
+  @test v.coast == (0.0, 0.0)
+
+  # Only the last 0.1 s of the drag count: it went at 400 px a second, then at 1600
+  t = 1000.0
+  v.moves = [(t, 0.0, 0.0)]
+  foreach(k -> stl.moved_by!(v, t + k / 100, k <= 20 ? 4.0 : 16.0, 0.0), 1:30)
+  stl.let_go!(v, t + 0.305)
+  @test all(isapprox.(v.coast, (1600.0, 0.0)))
+  v.coast = (0.0, 0.0)
+
+  # At the top it can tilt no further, so it only turns
+  t = 1000.0
+  v.moves = [(t, 0.0, 0.0), (t + 0.05, 20.0, 120.0)]
+  stl.let_go!(v, t + 0.05)
+  stl.coast!(v, t + 0.5)
+  @test v.tilt == 90 && v.coast[2] == 0 && v.coast[1] > 0
+  # Code that turns the model stops it, as a button that shows it from one side does
+  v.turn = 0.0
+  stl.coast!(v, t + 0.6)
+  @test v.coast == (0.0, 0.0) && v.turn == 0
+
+  # A flick goes no faster than `FASTEST`
+  t = 1000.0
+  v.moves = [(t, 0.0, 0.0), (t + 0.03, 200.0, 0.0)]
+  stl.let_go!(v, t + 0.03)
+  @test v.coast[1] ≈ stl.FASTEST
+  v.coast = (0.0, 0.0)
+  # A drag whose mouse was still before it let go doesn't leave it coasting, and nor does one too short to time
+  v.moves = [(t, 0.0, 0.0), (t + 0.05, 20.0, 0.0)]
+  stl.let_go!(v, t + 0.05 + 2stl.STILL)
+  @test v.coast == (0.0, 0.0)
+  v.moves = [(t, 0.0, 0.0), (t + stl.SHORTEST / 2, 20.0, 0.0)]
+  stl.let_go!(v, t + stl.SHORTEST / 2)
+  @test v.coast == (0.0, 0.0)
+
+  # A coast across the view moves the part that was pressed as a drag does, and doesn't turn the model
+  stl.reset!(v)
+  v.pivot = stl.point(v, area, (0.0, 0.0))
+  v.pans = true
+  t = 1000.0
+  v.moves = [(t, 0.0, 0.0)]
+  foreach(k -> stl.moved_by!(v, t + k / 100, 2.0, -1.0), 1:5)
+  stl.let_go!(v, t + 0.05)
+  @test all(isapprox.(v.coast, (200.0, -100.0)))
+  turn, was = v.turn, stl.place(v, area, v.pivot)
+  stl.coast!(v, t + 0.05 + stl.SLOW)
+  went = stl.place(v, area, v.pivot) .- was
+  @test all(isapprox.(went, (200.0, -100.0) .* (stl.SLOW * (1 - exp(-1))), atol=0.01))
+  @test v.turn == turn
+  # Code that moves the model stops it
+  v.shift = (0.0, 0.0)
+  stl.coast!(v, t + 0.05 + 2stl.SLOW)
+  @test v.coast == (0.0, 0.0) && v.shift == (0.0, 0.0)
+  # At the edge of the ball round the model it can go no further, so it stops there
+  v.moves = [(t, 0.0, 0.0), (t + 0.03, 200.0, 0.0)]
+  stl.let_go!(v, t + 0.03)
+  stl.coast!(v, t + 1.03)
+  @test v.coast == (0.0, 0.0)
 end
 
 # A material can have a picture that's wrapped round the model. This square

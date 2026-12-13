@@ -1,5 +1,5 @@
 @use "github.com/jkroso/Prospects.jl" @def
-@use "github.com/jkroso/MiniFB.jl" Keys KeyPress MouseMove onkey onmouse onscroll flt
+@use "github.com/jkroso/MiniFB.jl" Keys KeyPress KeyRelease MouseMove onkey onmouse onscroll flt
 @use Skia
 @use "github.com/jkroso/Font.jl" ["units" px pt]
 @use "../Geometric"...
@@ -27,11 +27,13 @@
 # round its middle. A viewer made with a turn, a tilt or a zoom of its own
 # keeps them.
 #
-# Drag to turn the model. Hold ⌘ and scroll to make it bigger or smaller. It
-# grows towards the mouse, so you can go close to one part of it, and a drag
-# then turns it round that part. Hold ⇧ and drag, or drag with the middle
-# button, to move the model across the view. Click it twice to see it as it
-# was at first.
+# Drag to turn the model. Let go while the mouse still moves and the model
+# keeps turning, slower and slower, as a globe does when you spin it. A press
+# stops it. Hold ⌘ and scroll to make it bigger or smaller. It grows towards
+# the mouse, so you can go close to one part of it, and a drag then turns it
+# round that part. Hold ⇧ and drag, or drag with the middle button, to move
+# the model across the view. Let go while the mouse still moves and it glides
+# on, in the same way. Click it twice to see it as it was at first.
 #
 # Code can make a model too, as the bytes of a .glb file, and give it to a
 # viewer with `show!(viewer, bytes)`. Give it a newer model the same way, and
@@ -1307,6 +1309,11 @@ const SMALLEST, BIGGEST = 0.4, 60.0
   grab::Any = nothing                 # where the mouse was on the last move of a drag
   pivot::Vec = (0f0, 0f0, 0f0)        # the point of the model that a drag turns it round
   clicked::Float64 = 0.0              # when it was last clicked, to tell a double click
+  moves::Vector{NTuple{3,Float64}} = NTuple{3,Float64}[]   # the last moves of a drag: when each was, and how many px right and down the mouse went
+  pans::Bool = false                  # the drag moves the model across the view, and doesn't turn it
+  coast::NTuple{2,Float64} = (0.0, 0.0)   # px a second, right and down, that a drag still goes on at after it let go of the model
+  coasted::Float64 = 0.0              # when the coast last moved the model
+  coasted_to::Any = nothing           # where the coast left the model, so that code which moves it stops the coast
   picture::Picture = Picture()
 end
 
@@ -1387,6 +1394,9 @@ end
 
 draw(ctx, size, ui::ConcreteRect, v::STLViewer) = begin
   v.model isa Mesh || return
+  # A model that a drag let go of still moves. Its move is a step in the drawing, since a frame
+  # can use the layout from before and leave `describe` out.
+  coast!(v, time())
   t = theme(v)
   mesh = turning(v) ? v.rough : v.model
   area = ui.children[1]
@@ -1590,22 +1600,43 @@ onkey(v::STLViewer, e::KeyPress{Keys.mouse_left}) = begin
   now - v.clicked < 0.4 && v.home !== nothing && reset!(v)
   v.clicked = now
   v.grab = e.window.mouse
+  # A press stops the model, as a hand stops a globe
+  v.coast = (0.0, 0.0)
   # A drag from here turns the model round the part that was pressed
   area = stage(v)
   area === nothing || (v.pivot = point(v, area, from_middle(area, e.window.mouse)))
+  # The drag is timed from when the press has been dealt with
+  v.pans = held(e.window) == Keys.shft
+  v.moves = [(time(), 0.0, 0.0)]
   handled
 end
 
 # The middle button only moves the model, so it needn't find the part that it was pressed on
-onkey(v::STLViewer, e::KeyPress{Keys.mouse_middle}) = (focus(v); v.grab = e.window.mouse; v.clicked = 0.0; handled)
+onkey(v::STLViewer, e::KeyPress{Keys.mouse_middle}) = begin
+  focus(v)
+  v.grab = e.window.mouse
+  v.clicked = 0.0
+  v.coast = (0.0, 0.0)
+  v.pans = true
+  v.moves = [(time(), 0.0, 0.0)]
+  handled
+end
+
+# A drag that's let go of while the mouse still moves leaves the model moving.
+# The release goes on to the nodes above, as it did before the model coasted.
+onkey(v::STLViewer, ::KeyRelease{Keys.mouse_left}) = (let_go!(v, time()); nothing)
+onkey(v::STLViewer, ::KeyRelease{Keys.mouse_middle}) = (let_go!(v, time()); nothing)
 
 const MODIFIERS = Keys.cmd | Keys.shft | Keys.opt | Keys.ctrl
 "The modifier keys that are down in the window `w`, and no other keys or buttons"
 held(w) = w.keys & MODIFIERS
 
-# A drag turns the model: half a degree for each px. Up and down tilt it, as far as the top and the underside.
+const TURN = 0.25   # degrees that a drag turns the model for each px that the mouse moves
+
+# A drag turns the model: a quarter of a degree for each px. Up and down tilt it, as far as the top and the underside.
 # With ⇧ held, or with the middle button, a drag moves the model across the view, as far as the mouse moves.
 onmouse(v::STLViewer, e::MouseMove) = begin
+  now = time()   # before the model turns, since turning takes time too
   left, middle = Keys.mouse_left in e.window.keys, Keys.mouse_middle in e.window.keys
   ((left || middle) && v.grab !== nothing) || (v.grab = nothing; return)
   dx, dy = (e.position[1] - v.grab[1]).value, (e.position[2] - v.grab[2]).value
@@ -1613,8 +1644,99 @@ onmouse(v::STLViewer, e::MouseMove) = begin
   (dx == 0 && dy == 0) && return handled
   # A click that moved isn't half of a double click
   v.clicked = 0.0
-  middle || held(e.window) == Keys.shft ? pan!(v, (dx, dy)) : turn!(v, dx / 2, dy / 2, v.pivot)
+  pans = middle || held(e.window) == Keys.shft
+  # A drag that changes from turning the model to moving it, or back, is timed again from here
+  pans == v.pans || (v.pans = pans; v.moves = [(now, 0.0, 0.0)])
+  pans ? pan!(v, (dx, dy)) : turn!(v, TURN * dx, TURN * dy, v.pivot)
+  moved_by!(v, now, dx, dy)
   handled   # the drag is the viewer's, so the nodes above don't act on it too
+end
+
+# --- the coast after a drag -----------------------------------------------------
+#
+# A drag that lets go of the model while the mouse still moves leaves it going
+# on as fast as the mouse moved it: a drag that turns it keeps turning it round
+# the part that was pressed, and one that moves it across the view keeps moving
+# it. The coast slows the way a thing that rubs slows: it loses the same share
+# of its speed in each moment, so it slows fast at first and then gently. A
+# press stops it, and so does code that moves the model itself, as a button
+# that shows it from the top does.
+#
+# The speed is the mouse's, in px a second, so a turn and a move across the
+# view slow alike. The window takes in the mouse's moves between frames, a few
+# at once, so the time that each move is noted at is the time of its frame. The
+# speed is how far the last moves went over the time since the move before
+# them, which is in an earlier frame. That holds however long the frames take.
+
+const RECENT = 0.1      # seconds of the drag's last moves that tell how fast it went when it was let go
+const SHORTEST = 0.02   # seconds: a drag that took less than this can't tell how fast it went, so it gives no coast
+const STILL = 0.06      # seconds that the mouse can be still before it lets go, and still leave the model coasting
+const SLOW = 0.3        # seconds in which the coast loses two thirds of its speed (it's 1/e as fast after them)
+const FASTEST = 2880.0  # px a second: the fastest coast. It turns the model 720° a second.
+const STOPPED = 16.0    # px a second: a coast slower than this stops. It turns the model 4° a second.
+
+"Note that a drag moved the mouse `dx` px right and `dy` px down at `now`"
+moved_by!(v::STLViewer, now, dx, dy) = begin
+  push!(v.moves, (now, dx, dy))
+  # The move before the last `RECENT` seconds is kept too: the time of the moves is counted from it
+  while length(v.moves) > 2 && now - v.moves[2][1] > RECENT
+    popfirst!(v.moves)
+  end
+  v
+end
+
+"What a coast changes: how the model is turned, or for one that moves it across the view, where its middle shows"
+pose(v::STLViewer) = v.pans ? v.shift : (v.turn, v.tilt)
+
+"Let go of the model at `now`. If the mouse still moved, the model goes on as fast as the drag's last moves moved it."
+let_go!(v::STLViewer, now) = begin
+  moves, v.moves = v.moves, NTuple{3,Float64}[]
+  length(moves) >= 2 && now - moves[end][1] <= STILL || return v
+  # The moves of the last `RECENT` seconds, and the one before them, from which their time is counted
+  from = something(findlast(m -> now - m[1] > RECENT, moves), 1)
+  took = moves[end][1] - moves[from][1]
+  took >= SHORTEST || return v
+  speed = (sum(m -> m[2], moves[from+1:end]), sum(m -> m[3], moves[from+1:end])) ./ took
+  fast = hypot(speed...)
+  fast < STOPPED && return v
+  fast > FASTEST && (speed = speed .* (FASTEST / fast))
+  v.coast, v.coasted, v.coasted_to = speed, now, pose(v)
+  redraw_in!(v, 0)
+  v
+end
+
+"Move the model on as far as its coast takes it from when it last moved until `now`, and slow the coast as it goes"
+coast!(v::STLViewer, now) = begin
+  v.coast == (0.0, 0.0) && return v
+  # Code moved the model itself, so the coast stops
+  pose(v) == v.coasted_to || (v.coast = (0.0, 0.0); return v)
+  dt = max(now - v.coasted, 0.0)
+  v.coasted = now
+  # How much of its speed the coast keeps, and how far it goes meanwhile. It's the same however long the frames take.
+  keep = exp(-dt / SLOW)
+  dx, dy = v.coast .* (SLOW * (1 - keep))
+  speed = v.coast .* keep
+  if v.pans
+    area = stage(v)
+    was = area === nothing ? nothing : place(v, area, v.pivot)
+    pan!(v, (dx, dy))
+    # At the edge of the ball round the model it can go no further, so it stops
+    if was !== nothing
+      went = place(v, area, v.pivot) .- was
+      hypot(went...) < hypot(dx, dy) / 2 && (speed = (0.0, 0.0))
+    end
+  else
+    turn!(v, TURN * dx, TURN * dy, v.pivot)
+    # At the top or the underside, the model can tilt no further, so it only turns
+    abs(v.tilt) >= 90 && sign(speed[2]) == sign(v.tilt) && (speed = (speed[1], 0.0))
+  end
+  if hypot(speed...) < STOPPED
+    v.coast = (0.0, 0.0)
+  else
+    v.coast, v.coasted_to = speed, pose(v)
+    redraw_in!(v, 1 / 60)
+  end
+  v
 end
 
 # Scrolling with ⌘ held makes the model bigger or smaller. Without ⌘ it scrolls the page that the viewer is on.
