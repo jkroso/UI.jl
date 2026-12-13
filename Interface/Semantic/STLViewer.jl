@@ -1,6 +1,8 @@
 @use "github.com/jkroso/Prospects.jl" @def
 @use "github.com/jkroso/MiniFB.jl" Keys KeyPress KeyRelease MouseMove onkey onmouse onscroll flt
+@use "github.com/jkroso/MiniFB.jl/skia" gpus srgb
 @use Skia
+@use GLFW
 @use "github.com/jkroso/Font.jl" ["units" px pt]
 @use "../Geometric"...
 @use "../Specific"...
@@ -9,6 +11,7 @@
 @use Colors: Colorant, RGB, @colorant_str
 @use "./ThreeMF" => ThreeMF
 @use "./GLTF" => GLTF
+@use "./STLGL" => STLGL
 
 # An STL file holds the surface of a solid as a list of triangles. It's the
 # file that a 3D printer's program reads. The viewer shows the solid with light
@@ -29,11 +32,12 @@
 #
 # Drag to turn the model. Let go while the mouse still moves and the model
 # keeps turning, slower and slower, as a globe does when you spin it. A press
-# stops it. Hold ⌘ and scroll to make it bigger or smaller. It grows towards
-# the mouse, so you can go close to one part of it, and a drag then turns it
-# round that part. Hold ⇧ and drag, or drag with the middle button, to move
-# the model across the view. Let go while the mouse still moves and it glides
-# on, in the same way. Click it twice to see it as it was at first.
+# stops it. Hold ⌘ and scroll to go nearer or farther. You go towards the
+# part under the mouse, as a camera does, so the nearest parts grow most, and
+# you can go in among the parts. A drag then turns the model round the part.
+# Hold ⇧ and drag, or drag with the middle button, to move the model across
+# the view. Let go while the mouse still moves and it glides on, in the same
+# way. Click it twice to see it as it was at first.
 #
 # Code can make a model too, as the bytes of a .glb file, and give it to a
 # viewer with `show!(viewer, bytes)`. Give it a newer model the same way, and
@@ -56,8 +60,8 @@
 const Vec = NTuple{3,Float32}
 const UV = NTuple{2,Float32}
 
-dot(a::Vec, b::Vec) = a[1] * b[1] + a[2] * b[2] + a[3] * b[3]
-cross(a::Vec, b::Vec) = (a[2] * b[3] - a[3] * b[2], a[3] * b[1] - a[1] * b[3], a[1] * b[2] - a[2] * b[1])
+dot(a::NTuple{3,Real}, b::NTuple{3,Real}) = a[1] * b[1] + a[2] * b[2] + a[3] * b[3]
+cross(a::NTuple{3,Real}, b::NTuple{3,Real}) = (a[2] * b[3] - a[3] * b[2], a[3] * b[1] - a[1] * b[3], a[1] * b[2] - a[2] * b[1])
 unit(a::Vec) = a ./ sqrt(dot(a, a))
 
 # --- what a surface is made of -------------------------------------------------
@@ -433,7 +437,7 @@ seen_from(eye::Vec, gaze::Vec, fov, middle::Vec, reach) = begin
   turn = mod(atand(gaze[1], gaze[2]), 360)
   tilt = asind(clamp(-gaze[3], -1f0, 1f0))
   far = dot(middle .- eye, gaze) / reach
-  zoom = fov > 0 && far > 0 ? clamp(EYE / (FIT * sqrt(EYE^2 - 1) * 2far * tan(fov / 2)), SMALLEST, BIGGEST) : 1.0
+  zoom = fov > 0 && far > 0 ? clamp(HOME * tand(FOV / 2) / (far * tan(fov / 2)), SMALLEST, BIGGEST) : 1.0
   Float64.((turn, tilt, zoom))
 end
 
@@ -587,9 +591,20 @@ end
 # The model is drawn a triangle at a time into a grid of pixels. A second grid
 # holds how near the eye each pixel's surface is, so a triangle only shows
 # where nothing nearer has been drawn. Skia then draws the grid as an image.
+#
+# The eye sees as a camera does. Its view is FOV degrees across its short
+# side, whatever the zoom, so a part that's nearer the eye looks bigger than
+# one that's farther. To make the model bigger, the eye goes nearer it. It can
+# go in among the parts. A triangle that's partly behind the eye is cut where
+# it's NEAR in front of the eye, and only the part in front is drawn.
 
-const EYE = 4f0                                      # how far the eye is from the middle of the model, whose ball has radius 1
+const FOV = 75.0                                     # degrees, across the view's short side, as tscircuit's 3D view sees from its bottom to its top
 const FIT = 0.48                                     # the ball round the model is this much of the view's short side wide, from its middle, at a zoom of 1
+const HOME = sqrt(1 + (1 / (2FIT * tand(FOV / 2)))^2)   # how far the eye is from the model's middle at a zoom of 1, where its ball has radius 1
+const NEAR = 1f-3                                    # how far in front of the eye the nearest part that's drawn is
+
+"How many px wide a length of 1 shows, 1 away from the eye, in a view whose short side is `short` px"
+lens(short) = short / 2 / tand(FOV / 2)
 const KEY_LIGHT = unit((-0.45f0, 0.6f0, 0.66f0))     # from above the eye, to its left
 const FILL_LIGHT = unit((0.7f0, -0.25f0, 0.4f0))     # a weaker one from the right, so the shaded side isn't flat
 
@@ -623,6 +638,60 @@ sight(turn, tilt) = begin
   (right, ct .* up .+ st .* back, st .* up .- ct .* back)
 end
 
+"""
+The eye that's turned by `turn` and tilted by `tilt`, `far` from the plane
+through the model's middle that faces it, and looking at the point `aim` of that
+plane: its three axes and where it is, all in the model's space.
+"""
+eye_at(turn, tilt, far, aim::Vec=(0f0, 0f0, 0f0)) = begin
+  right, up, near = sight(turn, tilt)
+  (right, up, near, aim .+ near .* Float32(far))
+end
+
+"""
+Where each corner of the triangle `a`, `b`, `c` shows in the picture, and 1 ÷
+how far it is in front of the `eye`. The sums are in 64 bits. A triangle far
+wider than the view takes thousands of steps across a row, and in 32 bits
+those add up to an error that puts a sheet in front of another one 2 mm
+nearer the eye, on a model 70 m wide.
+"""
+@inline function placed(a::Vec, b::Vec, c::Vec, (right, up, near, eye)::NTuple{4,Vec}, focal::Float32, cx::Float32, cy::Float32)
+  ez, ex, ey = Float64(dot(near, eye)), Float64(dot(right, eye)), Float64(dot(up, eye))
+  ia, ib, ic = 1 / (ez - dot(near, a)), 1 / (ez - dot(near, b)), 1 / (ez - dot(near, c))
+  (ia, ib, ic, cx + focal * (dot(right, a) - ex) * ia, cy - focal * (dot(up, a) - ey) * ia, cx + focal * (dot(right, b) - ex) * ib,
+   cy - focal * (dot(up, b) - ey) * ib, cx + focal * (dot(right, c) - ex) * ic, cy - focal * (dot(up, c) - ey) * ic)
+end
+
+"How far in front of the `eye` the point `p` is, along the way it looks"
+@inline ahead(p::Vec, (_, _, near, eye)::NTuple{4,Vec}) = dot(near, eye) - dot(near, p)
+
+"""
+The part of the triangle `a`, `b`, `c` that's at least NEAR in front of the
+`eye`, as one triangle or two. Call `f` with the corners of each. A triangle
+that's all in front of that is one piece, and one that's all behind it is none.
+"""
+@inline function pieces(f, a::Vec, b::Vec, c::Vec, eye::NTuple{4,Vec})
+  za, zb, zc = ahead(a, eye), ahead(b, eye), ahead(c, eye)
+  za >= NEAR && zb >= NEAR && zc >= NEAR && return (f(a, b, c); nothing)
+  za < NEAR && zb < NEAR && zc < NEAR && return nothing
+  # Turn the triangle so that `a` is the corner that's alone on its side of the cut. Then the side
+  # from `a` to `b` and the side from `a` to `c` each cross it once.
+  if (zb >= NEAR) == (zc >= NEAR)
+  elseif (za >= NEAR) == (zc >= NEAR)
+    a, b, c, za, zb, zc = b, c, a, zb, zc, za
+  else
+    a, b, c, za, zb, zc = c, a, b, zc, za, zb
+  end
+  ab, ac = a .+ (b .- a) .* ((NEAR - za) / (zb - za)), a .+ (c .- a) .* ((NEAR - za) / (zc - za))
+  if za >= NEAR
+    f(a, ab, ac)
+  else
+    f(ab, b, c)
+    f(ab, c, ac)
+  end
+  nothing
+end
+
 "0xAARRGGBB for a colour with light of strength `light` on it"
 lit(colour::Vec, light) = begin
   channel(x) = round(UInt32, 255 * clamp(x * light, 0f0, 1f0))
@@ -636,58 +705,59 @@ length of 1 is when it's 1 away from the eye. Pixels with no model on them are
 left clear.
 """
 function render!(pixels::Vector{UInt32}, depth::Vector{Float32}, w::Int, h::Int, mesh::Mesh,
-                 (right, up, near)::NTuple{3,Vec}, focal::Float32, cx::Float32, cy::Float32, colour::Vec)
+                 eye::NTuple{4,Vec}, focal::Float32, cx::Float32, cy::Float32, colour::Vec)
   fill!(pixels, 0x00000000)
   fill!(depth, 0f0)
   corners, normals = mesh.corners, mesh.normals
+  right, up, near, at = eye
   # The lights keep their places beside the eye, so here they're put in the model's space
   towards(light) = right .* light[1] .+ up .* light[2] .+ near .* light[3]
   key, soft = towards(KEY_LIGHT), towards(FILL_LIGHT)
   @inbounds for t in eachindex(normals)
     a, b, c = corners[3t-2], corners[3t-1], corners[3t]
-    # 1 ÷ how far each corner is from the eye, then where it is in the picture. The sums from here on are in 64
-    # bits. A triangle far wider than the view takes thousands of steps across a row, and in 32 bits those add
-    # up to an error that puts a sheet in front of another one 2 mm nearer the eye, on a model 70 m wide.
-    ia, ib, ic = 1 / Float64(EYE - dot(near, a)), 1 / Float64(EYE - dot(near, b)), 1 / Float64(EYE - dot(near, c))
-    ax, ay = cx + focal * dot(right, a) * ia, cy - focal * dot(up, a) * ia
-    bx, by = cx + focal * dot(right, b) * ib, cy - focal * dot(up, b) * ib
-    qx, qy = cx + focal * dot(right, c) * ic, cy - focal * dot(up, c) * ic
-    # The pixels whose middles are in the box round the triangle
-    x0, x1 = max(0, ceil(Int, min(ax, bx, qx) - 0.5f0)), min(w - 1, floor(Int, max(ax, bx, qx) - 0.5f0))
-    y0, y1 = max(0, ceil(Int, min(ay, by, qy) - 0.5f0)), min(h - 1, floor(Int, max(ay, by, qy) - 0.5f0))
-    (x0 > x1 || y0 > y1) && continue
-    area = (bx - ax) * (qy - ay) - (qx - ax) * (by - ay)
-    area == 0 && continue
     # The light on the face. A face is lit on the side that the eye sees, whichever way the file says it points.
     n = normals[t]
-    facing = dot(n, near) * EYE - dot(n, a)
-    n = facing < 0 ? .-n : n
+    n = dot(n, at .- a) < 0 ? .-n : n
     shade = lit(colour, 0.3f0 + 0.62f0 * max(0f0, dot(n, key)) + 0.16f0 * max(0f0, dot(n, soft)))
-    # How much of each corner a pixel has: three weights that add up to 1. Each
-    # changes by a fixed step from a pixel to the next one, and so does the depth.
-    k = 1 / area
-    ua, va = (by - qy) * k, (qx - bx) * k
-    ub, vb = (qy - ay) * k, (ax - qx) * k
-    x, y = x0 + 0.5f0, y0 + 0.5f0
-    wa = ((bx - x) * (qy - y) - (qx - x) * (by - y)) * k
-    wb = ((qx - x) * (ay - y) - (ax - x) * (qy - y)) * k
-    d = wa * ia + wb * ib + (1 - wa - wb) * ic
-    ud, vd = ua * (ia - ic) + ub * (ib - ic), va * (ia - ic) + vb * (ib - ic)
-    for row in y0:y1
-      pa, pb, pd = wa, wb, d
-      i = row * w + x0
-      for _ in x0:x1
-        i += 1
-        if pa >= 0 && pb >= 0 && pa + pb <= 1 && pd > depth[i]
-          depth[i] = pd
-          pixels[i] = shade
-        end
-        pa += ua; pb += ub; pd += ud
-      end
-      wa += va; wb += vb; d += vd
+    pieces(a, b, c, eye) do p, q, r
+      paint!(pixels, depth, w, h, shade, placed(p, q, r, eye, focal, cx, cy)...)
     end
   end
   pixels
+end
+
+"Put `shade` at each pixel whose middle is in the triangle whose corners show at `(ax, ay)`, `(bx, by)` and `(qx, qy)`, where it's nearer the eye than what's there"
+@inline function paint!(pixels, depth, w, h, shade, ia, ib, ic, ax, ay, bx, by, qx, qy)
+  # The pixels whose middles are in the box round the triangle
+  x0, x1 = max(0, ceil(Int, min(ax, bx, qx) - 0.5f0)), min(w - 1, floor(Int, max(ax, bx, qx) - 0.5f0))
+  y0, y1 = max(0, ceil(Int, min(ay, by, qy) - 0.5f0)), min(h - 1, floor(Int, max(ay, by, qy) - 0.5f0))
+  (x0 > x1 || y0 > y1) && return
+  area = (bx - ax) * (qy - ay) - (qx - ax) * (by - ay)
+  area == 0 && return
+  # How much of each corner a pixel has: three weights that add up to 1. Each
+  # changes by a fixed step from a pixel to the next one, and so does the depth.
+  k = 1 / area
+  ua, va = (by - qy) * k, (qx - bx) * k
+  ub, vb = (qy - ay) * k, (ax - qx) * k
+  x, y = x0 + 0.5f0, y0 + 0.5f0
+  wa = ((bx - x) * (qy - y) - (qx - x) * (by - y)) * k
+  wb = ((qx - x) * (ay - y) - (ax - x) * (qy - y)) * k
+  d = wa * ia + wb * ib + (1 - wa - wb) * ic
+  ud, vd = ua * (ia - ic) + ub * (ib - ic), va * (ia - ic) + vb * (ib - ic)
+  @inbounds for row in y0:y1
+    pa, pb, pd = wa, wb, d
+    i = row * w + x0
+    for _ in x0:x1
+      i += 1
+      if pa >= 0 && pb >= 0 && pa + pb <= 1 && pd > depth[i]
+        depth[i] = pd
+        pixels[i] = shade
+      end
+      pa += ua; pb += ub; pd += ud
+    end
+    wa += va; wb += vb; d += vd
+  end
+  nothing
 end
 
 # --- the picture of a model with materials -------------------------------------
@@ -709,17 +779,23 @@ end
 # the sky shows behind the model, and it takes the studio's place: the model is
 # lit by the sky and the Sun, and reflects them.
 
-"Where the corners of triangle `t` show in the picture, and 1 ÷ how far each is from the eye. In 64 bits, as in `render!`."
-@inline function placed(corners::Vector{Vec}, t, (right, up, near)::NTuple{3,Vec}, focal::Float32, cx::Float32, cy::Float32)
-  @inbounds a, b, c = corners[3t-2], corners[3t-1], corners[3t]
-  ia, ib, ic = 1 / Float64(EYE - dot(near, a)), 1 / Float64(EYE - dot(near, b)), 1 / Float64(EYE - dot(near, c))
-  (ia, ib, ic, cx + focal * dot(right, a) * ia, cy - focal * dot(up, a) * ia, cx + focal * dot(right, b) * ib,
-   cy - focal * dot(up, b) * ib, cx + focal * dot(right, c) * ic, cy - focal * dot(up, c) * ic)
-end
+"Where the corners of triangle `t` show in the picture, and 1 ÷ how far each is in front of the eye"
+@inline placed(corners::Vector{Vec}, t, eye::NTuple{4,Vec}, focal::Float32, cx::Float32, cy::Float32) =
+  @inbounds placed(corners[3t-2], corners[3t-1], corners[3t], eye, focal, cx, cy)
+
+"Is any corner of triangle `t` less than NEAR in front of the eye? Then only a part of it is drawn."
+@inline cut(corners::Vector{Vec}, t, eye::NTuple{4,Vec}) =
+  @inbounds ahead(corners[3t-2], eye) < NEAR || ahead(corners[3t-1], eye) < NEAR || ahead(corners[3t], eye) < NEAR
 
 "How much the depth of triangle `t` changes from a pixel to the next one: across, and down"
-slope(corners::Vector{Vec}, t, sight, focal::Float32, cx::Float32, cy::Float32) = begin
-  ia, ib, ic, ax, ay, bx, by, qx, qy = placed(corners, t, sight, focal, cx, cy)
+slope(corners::Vector{Vec}, t, eye, focal::Float32, cx::Float32, cy::Float32) = begin
+  ia, ib, ic, ax, ay, bx, by, qx, qy = placed(corners, t, eye, focal, cx, cy)
+  if cut(corners, t, eye)
+    # The part in front of the eye lies in the same plane, so its depth changes as much
+    got = Ref((ia, ib, ic, ax, ay, bx, by, qx, qy))
+    pieces((p, q, r) -> (got[] = placed(p, q, r, eye, focal, cx, cy)), corners[3t-2], corners[3t-1], corners[3t], eye)
+    ia, ib, ic, ax, ay, bx, by, qx, qy = got[]
+  end
   k = 1 / ((bx - ax) * (qy - ay) - (qx - ax) * (by - ay))
   isfinite(k) || return (Inf, Inf)
   ((by - qy) * k * (ia - ic) + (qy - ay) * k * (ib - ic), (qx - bx) * k * (ia - ic) + (ax - qx) * k * (ib - ic))
@@ -740,13 +816,22 @@ a box or round raised letters, neither one runs onto the other, which would
 draw a dark line along the edge.
 """
 function see!(which::Vector{Int32}, depth::Vector{Float32}, w::Int, h::Int, mesh::Mesh,
-              sight::NTuple{3,Vec}, focal::Float32, cx::Float32, cy::Float32)
+              sight::NTuple{4,Vec}, focal::Float32, cx::Float32, cy::Float32)
   fill!(which, Int32(0))
   fill!(depth, 0f0)
   corners, normals = mesh.corners, mesh.normals
-  eye = sight[3] .* EYE
+  eye = sight[4]
   thin = Int32[]
   @inbounds for t in eachindex(normals)
+    if cut(corners, t, sight)
+      # Only the part in front of the eye. It's close, so it's far from thinner than a pixel.
+      pieces(corners[3t-2], corners[3t-1], corners[3t], sight) do p, q, r
+        ia, ib, ic, ax, ay, bx, by, qx, qy = placed(p, q, r, sight, focal, cx, cy)
+        area = (bx - ax) * (qy - ay) - (qx - ax) * (by - ay)
+        area == 0 || cover!(which, depth, w, h, t, ia, ib, ic, ax, ay, bx, by, qx, qy, area, nothing)
+      end
+      continue
+    end
     ia, ib, ic, ax, ay, bx, by, qx, qy = placed(corners, t, sight, focal, cx, cy)
     area = (bx - ax) * (qy - ay) - (qx - ax) * (by - ay)
     area == 0 && continue
@@ -1025,7 +1110,7 @@ it doesn't grow with the model: it only turns as the model turns. Its colour is
 worked out at every fourth pixel each way, and the pixels between get a mix,
 since a sky has no fine detail and there are many pixels.
 """
-function behind!(pixels::Vector{UInt32}, which::Vector{Int32}, w::Int, h::Int, sky::Sky, (right, up, near)::NTuple{3,Vec})
+function behind!(pixels::Vector{UInt32}, which::Vector{Int32}, w::Int, h::Int, sky::Sky, (right, up, near)::NTuple{4,Vec})
   step = 4
   across, down = cld(w, step) + 1, cld(h, step) + 1
   slope = Float32(tand(SKY_VIEW / 2) / (h / 2))   # how far a ray leans for each pixel from the middle of the view
@@ -1063,9 +1148,9 @@ Work out the light at each pixel in `rows` that `see!` found a triangle for.
 `around` is what's round the model: a studio, or the sky of its file.
 """
 function shade!(pixels::Vector{UInt32}, which::Vector{Int32}, w::Int, rows::UnitRange{Int}, mesh::Mesh, look::Look, around,
-                (right, up, near)::NTuple{3,Vec}, focal::Float32, cx::Float32, cy::Float32)
+                (right, up, near, eye)::NTuple{4,Vec}, focal::Float32, cx::Float32, cy::Float32)
   corners = mesh.corners
-  eye = near .* EYE
+  ez, ex, ey = dot(near, eye), dot(right, eye), dot(up, eye)
   towards(l) = right .* l[1] .+ up .* l[2] .+ near .* l[3]
   lamp, weak = towards(KEY_LIGHT), towards(FILL_LIGHT)
   curved, placed, tinted = !isempty(look.normals), !isempty(look.places), !isempty(look.tints)
@@ -1075,6 +1160,12 @@ function shade!(pixels::Vector{UInt32}, which::Vector{Int32}, w::Int, rows::Unit
   a = b = c = na = nb = nc = flat = ta = tb = tc = along = down = none
   ua = ub = uc = (0f0, 0f0)
   ia = ib = ic = ax = ay = bx = by = qx = qy = k = spread = 0f0
+  # For a triangle that's partly behind the eye: its sides from its first corner, and the way it faces, all in 64
+  # bits, since a long thin triangle's sides point almost the same way. And how big it is.
+  cut = false
+  e1 = e2 = facing = (0.0, 0.0, 0.0)
+  inside = 0.0
+  big = det = 0f0
   m = look.materials[1]
   @inbounds for row in rows, col in 0:w-1
     i = row * w + col + 1
@@ -1083,10 +1174,18 @@ function shade!(pixels::Vector{UInt32}, which::Vector{Int32}, w::Int, rows::Unit
     if t != before
       before = t
       a, b, c = corners[3t-2], corners[3t-1], corners[3t]
-      ia, ib, ic = 1 / (EYE - dot(near, a)), 1 / (EYE - dot(near, b)), 1 / (EYE - dot(near, c))
-      ax, ay = cx + focal * dot(right, a) * ia, cy - focal * dot(up, a) * ia
-      bx, by = cx + focal * dot(right, b) * ib, cy - focal * dot(up, b) * ib
-      qx, qy = cx + focal * dot(right, c) * ic, cy - focal * dot(up, c) * ic
+      ia, ib, ic = 1 / (ez - dot(near, a)), 1 / (ez - dot(near, b)), 1 / (ez - dot(near, c))
+      ax, ay = cx + focal * (dot(right, a) - ex) * ia, cy - focal * (dot(up, a) - ey) * ia
+      bx, by = cx + focal * (dot(right, b) - ex) * ib, cy - focal * (dot(up, b) - ey) * ib
+      qx, qy = cx + focal * (dot(right, c) - ex) * ic, cy - focal * (dot(up, c) - ey) * ic
+      # A corner behind the eye shows nowhere. Then a pixel's share of each corner is found on the triangle itself.
+      cut = min(ez - dot(near, a), ez - dot(near, b), ez - dot(near, c)) < NEAR
+      if cut
+        e1, e2 = Float64.(b) .- a, Float64.(c) .- a
+        facing = cross(e1, e2)
+        inside = 1 / dot(facing, facing)
+        big = Float32(sqrt(dot(facing, facing)))
+      end
       area = (bx - ax) * (qy - ay) - (qx - ax) * (by - ay)
       # `see!` finds a triangle in 64 bits. One that's only a line in the view can have no area here, in 32. Then
       # its last corner stands for all of it.
@@ -1094,7 +1193,7 @@ function shade!(pixels::Vector{UInt32}, which::Vector{Int32}, w::Int, rows::Unit
       isfinite(k) || (k = 0f0)
       # A face is lit on the side that the eye sees, whichever way the file says it points
       flat = mesh.normals[t]
-      dot(flat, near) * EYE - dot(flat, a) < 0 && (flat = .-flat)
+      dot(flat, eye .- a) < 0 && (flat = .-flat)
       na = nb = nc = flat
       curved && ((na, nb, nc) = (side(look.normals[3t-2], flat), side(look.normals[3t-1], flat), side(look.normals[3t], flat)))
       m = look.materials[look.made_of[t]]
@@ -1123,6 +1222,23 @@ function shade!(pixels::Vector{UInt32}, which::Vector{Int32}, w::Int, rows::Unit
     # Beside a triangle that's thinner than a pixel the shares can run past any number. Then its last corner stands for it.
     isfinite(s) || ((pa, pb, pc, s) = (0f0, 0f0, ic, 1 / ic))
     la, lb, lc = pa * s, pb * s, pc * s
+    if cut
+      # Where the pixel's line of sight meets the triangle, and how much of each corner that point has
+      ray = Float64.(right) .* ((x - cx) / focal) .+ Float64.(up) .* ((cy - y) / focal) .- near
+      toward = dot(facing, ray)
+      off = abs(toward) > 1e-12 ? ray .* (dot(facing, Float64.(a) .- eye) / toward) .+ eye .- a : (0.0, 0.0, 0.0)
+      lb, lc = Float32(clamp(dot(cross(off, e2), facing) * inside, 0, 1)), Float32(clamp(dot(cross(e1, off), facing) * inside, 0, 1))
+      lb + lc > 1 && ((lb, lc) = (lb, lc) ./ (lb + lc))
+      la = 1 - lb - lc
+      hit = a .+ (b .- a) .* lb .+ (c .- a) .* lc
+      # How much of a picture shows across the pixel, which is as wide on the triangle as it's far from the eye
+      if placed
+        far = max(dot(near, eye .- hit), NEAR)
+        slant = max(abs(dot(flat, unit(eye .- hit, near))), 0.05f0)
+        spread = det != 0 && big > 0 ? log2(abs(det) / big * far * far / (focal * focal * slant)) / 2 : -100f0
+        isfinite(spread) || (spread = -100f0)
+      end
+    end
     at = a .* la .+ b .* lb .+ c .* lc
     n = unit(na .* la .+ nb .* lb .+ nc .* lc, flat)
     colour, metal, rough, glow, shade = m.colour, m.metal, m.rough, m.glow, 1f0
@@ -1291,8 +1407,8 @@ const SMALLEST, BIGGEST = 0.4, 60.0
   path::String = ""
   turn::Float64 = 35.0                # degrees round the model's upright axis
   tilt::Float64 = 22.0                # degrees the eye is above the model. At 90 it looks straight down.
-  zoom::Float64 = 1.0                 # 1 fits the whole model in the view however it's turned
-  shift::NTuple{2,Float64} = (0.0, 0.0)   # how many px right of the view's middle, and below it, the middle of the model shows
+  zoom::Float64 = 1.0                 # the eye is HOME ÷ zoom from `focus`. At 1, with `focus` the model's middle, the whole model fits in the view however it's turned.
+  focus::Vec = (0f0, 0f0, 0f0)        # the point of the model that the eye looks at, which shows in the middle of the view
   height::px = 340px                  # of the view. The viewer is as wide as it's given room for.
   color::Colorant = colorant"rgb(132,160,196)"
   fill::Bool = false                  # it takes all the room that it's given and has no frame, for when it's all that a window shows
@@ -1307,7 +1423,8 @@ const SMALLEST, BIGGEST = 0.4, 60.0
   home::Any = nothing                 # the turn, tilt and zoom it was made with, which two clicks put back
   read::Float64 = -1.0                # when the file had last changed, the last time it was read
   grab::Any = nothing                 # where the mouse was on the last move of a drag
-  pivot::Vec = (0f0, 0f0, 0f0)        # the point of the model that a drag turns it round
+  pivot::Vec = (0f0, 0f0, 0f0)        # the point of the model that a drag turns it round, or moves across the view
+  anchor::Any = nothing               # where the mouse was at the last zoom, how the model was turned and how big, and the part under the mouse
   clicked::Float64 = 0.0              # when it was last clicked, to tell a double click
   moves::Vector{NTuple{3,Float64}} = NTuple{3,Float64}[]   # the last moves of a drag: when each was, and how many px right and down the mouse went
   pans::Bool = false                  # the drag moves the model across the view, and doesn't turn it
@@ -1315,6 +1432,111 @@ const SMALLEST, BIGGEST = 0.4, 60.0
   coasted::Float64 = 0.0              # when the coast last moved the model
   coasted_to::Any = nothing           # where the coast left the model, so that code which moves it stops the coast
   picture::Picture = Picture()
+  drawers::IdDict{Any,STLGL.Drawer} = IdDict{Any,STLGL.Drawer}()   # GPU drawers per OpenGL context
+  kept::Bool = false                  # true once finalizer is registered to free GPU drawers
+  last_gl::Any = nothing              # (ctx, drawer, turn, tilt, zoom, focus, w, h) for GPU depth picking
+  on_gpu::Bool = false                # true when drawing on the graphics card (full res while orbiting)
+end
+
+# --- OpenGL context & GPU drawer lifecycle -------------------------------------
+
+const CGL = "/System/Library/Frameworks/OpenGL.framework/OpenGL"
+current_context() = Sys.isapple() ? ccall((:CGLGetCurrentContext, CGL), Ptr{Cvoid}, ()) : C_NULL
+use_context(c) = Sys.isapple() ? ccall((:CGLSetCurrentContext, CGL), Int32, (Ptr{Cvoid},), c) : Int32(0)
+
+"Run `f` with the OpenGL context `c` as the current one, then restore the previous one"
+within(f, c) = begin
+  was = current_context()
+  was == c || use_context(c)
+  try
+    f()
+  finally
+    was == c || use_context(was)
+  end
+end
+
+const GL_GONE = Tuple{Any,STLGL.Drawer}[]
+const GL_GOING = Threads.SpinLock()
+const GL_BIGGEST = 8192
+
+gone!(v::STLViewer) = (lock(GL_GOING); for (k, d) in v.drawers; push!(GL_GONE, (k, d)) end; unlock(GL_GOING))
+alive(key) = key === :own || any(g -> g === key, values(gpus))
+
+sweep!(key) = begin
+  lock(GL_GOING)
+  mine = [d for (k, d) in GL_GONE if k === key]
+  filter!(((k, _),) -> k !== key && alive(k), GL_GONE)
+  unlock(GL_GOING)
+  foreach(STLGL.free!, mine)
+end
+
+drawer!(v::STLViewer, key) = begin
+  filter!(((k, _),) -> alive(k), v.drawers)
+  v.kept || (finalizer(gone!, v); v.kept = true)
+  get!(STLGL.Drawer, v.drawers, key)
+end
+
+"How the window of canvas `ctx` draws on the graphics card, or nothing when it draws with the CPU"
+gpu_of(ctx) = begin
+  surface = Skia.sk_canvas_get_surface(ctx)
+  surface == C_NULL && return nothing
+  for g in values(gpus); g.surface == surface && return g end
+  nothing
+end
+
+"Draw `v`'s model into the window's OpenGL context and wrap the FBO as a zero-copy Skia GPU image"
+on_card(v::STLViewer, g, t, w::Int, h::Int, detail::Real) = begin
+  ctx = current_context()
+  sweep!(g)
+  d = drawer!(v, g)
+  mesh = v.model::Mesh
+  look = mesh.look
+  colour = look === nothing ? convert(RGB{Float32}, v.color) : RGB{Float32}(0, 0, 0)
+  lit = lit_nodes(v.lit, look)
+  lit_ids = lit === nothing ? nothing : findall(lit)
+  accent = convert(RGB{Float32}, t.accent)
+  edge = max(1, round(Int, GLOW_LINE * detail))
+  of = (mesh, v.turn, v.tilt, v.zoom, v.focus, colour, v.lamps, w, h, lit_ids, accent, edge)
+  changed = d.of != of || d.size != (w, h)
+  if changed
+    focal = Float32(lens(min(w, h)))
+    eye = eye_of(v)
+    STLGL.render!(d, w, h, mesh, eye, focal, (colour.r, colour.g, colour.b), v.lamps,
+                  KEY_LIGHT, FILL_LIGHT, SKY_VIEW, lit_ids, (accent.r, accent.g, accent.b), edge, of)
+    Skia.gr_direct_context_reset(g.context)
+  end
+  v.last_gl = (ctx, d, v.turn, v.tilt, v.zoom, v.focus, w, h)
+  info = Ref(Skia.gr_gl_framebufferinfo_t(d.one, 0x8058, false))   # 0x8058 is GL_RGBA8
+  target = Skia.gr_backendrendertarget_new_gl(Cint(w), Cint(h), Cint(0), Cint(0), info)
+  surface = Skia.sk_surface_new_backend_render_target(g.context, target, Skia.GR_SURFACE_ORIGIN_BOTTOM_LEFT,
+                                                       Skia.SK_COLOR_TYPE_RGBA_8888, srgb[], C_NULL)
+  if surface == C_NULL
+    surface = Skia.sk_surface_new_backend_render_target(g.context, target, Skia.GR_SURFACE_ORIGIN_BOTTOM_LEFT,
+                                                         Skia.SK_COLOR_TYPE_RGBA_8888, C_NULL, C_NULL)
+  end
+  image = surface == C_NULL ? C_NULL : Skia.sk_surface_make_image_snapshot(surface)
+  surface == C_NULL || Skia.sk_surface_unref(surface)
+  Skia.gr_backendrendertarget_delete(target)
+  image
+end
+
+blit!(ctx, ui::ConcreteRect, area, v::STLViewer, w::Int, h::Int, image, glow=C_NULL) = begin
+  from = Ref(Skia.sk_rect_t(0f0, 0f0, Float32(w), Float32(h)))
+  to = Ref(Skia.sk_rect_t(flt(area.left), flt(area.top), flt(area.left + area.width), flt(area.top + area.height)))
+  inset, corner = v.fill ? (0px, 0px) : (1px, 7px)
+  edge = Ref(Skia.sk_rect_t(flt(ui.left + inset), flt(ui.top + inset), flt(ui.left + ui.width - inset), flt(ui.top + ui.height - inset)))
+  clip = Skia.sk_path_new()
+  Skia.sk_path_add_rounded_rect(clip, edge, flt(corner), flt(corner), Skia.SK_PATH_DIRECTION_CW)
+  paint = Skia.sk_paint_new()
+  Skia.sk_paint_set_antialias(paint, true)
+  Skia.sk_canvas_save(ctx)
+  Skia.sk_canvas_clip_path_with_operation(ctx, clip, Skia.SK_CLIP_OP_INTERSECT, true)
+  Skia.sk_canvas_draw_image_rect(ctx, image, from, to, Ref(smooth), paint, Skia.SRC_RECT_CONSTRAINT_FAST)
+  glow == C_NULL || Skia.sk_canvas_draw_image_rect(ctx, glow, from, to, Ref(smooth), paint, Skia.SRC_RECT_CONSTRAINT_FAST)
+  Skia.sk_canvas_restore(ctx)
+  Skia.sk_paint_delete(paint)
+  Skia.sk_path_delete(clip)
+  nothing
 end
 
 "`STLViewer(\"part.stl\")` shows the model in that file. A path that isn't absolute starts from the folder that Julia is in now."
@@ -1327,7 +1549,7 @@ load!(v::STLViewer) = begin
   v.model !== nothing && changed == v.read && return v.model
   v.read = changed
   v.model = read_model(v.path)
-  v.rough = v.model isa Mesh && triangles(v.model) > MOST ? rough(v.model) : nothing
+  v.rough = nothing
   v.model
 end
 
@@ -1342,8 +1564,8 @@ aren't read again, so that takes little time.
 show!(v::STLViewer, bytes::Vector{UInt8}) = begin
   v.given = true
   v.model = read_gltf(bytes, v.model)
-  v.rough = v.model isa Mesh && triangles(v.model) > MOST ? rough(v.model) : nothing
-  # A model with materials is drawn with fewer pixels for a moment, so one that changes with each step of a drag keeps up
+  v.rough = nothing
+  # A model with materials is drawn with fewer pixels for a moment on CPU, so one that changes with each step of a drag keeps up
   moved!(v)
 end
 
@@ -1351,10 +1573,10 @@ const SETTLE = 0.2   # seconds after a model last moved until it's drawn in full
 
 "Did the model move a moment ago?"
 moving(v::STLViewer) = time() - v.moved < SETTLE
-"Is a big model still moving? Its rougher copy is drawn while it is."
-turning(v::STLViewer) = v.rough !== nothing && moving(v)
-"Is a model with materials still moving? It's drawn with fewer pixels while it is, since each pixel takes more work."
-sketched(v::STLViewer) = v.model isa Mesh && v.model.look !== nothing && moving(v)
+"Is a big model still moving on CPU? Its rougher copy is drawn while it is."
+turning(v::STLViewer) = !v.on_gpu && v.model isa Mesh && triangles(v.model) > MOST && moving(v)
+"Is a model with materials still moving on CPU? It's drawn with fewer pixels while it is, since each pixel takes more work."
+sketched(v::STLViewer) = !v.on_gpu && v.model isa Mesh && v.model.look !== nothing && moving(v)
 
 # The most pixels that a model with materials is drawn with: when it's still, and while it moves
 const FINE, QUICK = 4_000_000, 600_000
@@ -1376,7 +1598,7 @@ describe(v::STLViewer) = begin
   if v.home === nothing
     # A file with a camera starts as the camera sees it, unless the viewer was made with a view of its own
     model isa Mesh && model.seen !== nothing && (v.turn, v.tilt, v.zoom) == (35.0, 22.0, 1.0) && ((v.turn, v.tilt, v.zoom) = model.seen)
-    v.home = (v.turn, v.tilt, v.zoom, v.shift)
+    v.home = (v.turn, v.tilt, v.zoom, v.focus)
   end
   # A model that has just stopped needs one more frame, to draw it in full
   (turning(v) || sketched(v)) && redraw_in!(v, SETTLE / 2)
@@ -1398,11 +1620,37 @@ draw(ctx, size, ui::ConcreteRect, v::STLViewer) = begin
   # can use the layout from before and leave `describe` out.
   coast!(v, time())
   t = theme(v)
-  mesh = turning(v) ? v.rough : v.model
   area = ui.children[1]
+  k = density(ctx)
+  g = gpu_of(ctx)
+  if g !== nothing
+    gw = min(round(Int, area.width.value * k), GL_BIGGEST)
+    gh = min(round(Int, area.height.value * k), GL_BIGGEST)
+    (gw < 1 || gh < 1) && return
+    image = try
+      on_card(v, g, t, gw, gh, k)
+    catch err
+      @warn "STLViewer GPU render failed, falling back to CPU" exception=(err, catch_backtrace())
+      C_NULL
+    end
+    if image != C_NULL
+      v.on_gpu = true
+      blit!(ctx, ui, area, v, gw, gh, image)
+      Skia.sk_image_unref(image)
+      return
+    end
+  end
+  v.on_gpu = false
+  v.last_gl = nothing
+  mesh = if turning(v)
+    v.rough === nothing && (v.rough = rough(v.model))
+    v.rough
+  else
+    v.model
+  end
   # Four samples across each px on a screen with 2 pixels to the px, so that
   # the model's edges are smooth. Never fewer than 2, for a canvas like a PDF's.
-  detail = clamp(2density(ctx), 2, 4)
+  detail = clamp(2k, 2, 4)
   look = mesh.look
   look === nothing || (detail = min(detail, sqrt((sketched(v) ? QUICK : FINE) / max(1, area.width.value * area.height.value))))
   w, h = round(Int, area.width.value * detail), round(Int, area.height.value * detail)
@@ -1410,15 +1658,15 @@ draw(ctx, size, ui::ConcreteRect, v::STLViewer) = begin
   p = v.picture
   # A model with materials has its own colours
   colour = look === nothing ? convert(RGB{Float32}, v.color) : RGB{Float32}(0, 0, 0)
-  of = (mesh, v.turn, v.tilt, v.zoom, v.shift, colour, v.lamps, w, h)
-  focal = Float32(FIT * min(w, h) * v.zoom) * sqrt(EYE^2 - 1)
-  cx, cy = Float32(w / 2 + v.shift[1] * detail), Float32(h / 2 + v.shift[2] * detail)
+  of = (mesh, v.turn, v.tilt, v.zoom, v.focus, colour, v.lamps, w, h)
+  focal, cx, cy = Float32(lens(min(w, h))), Float32(w / 2), Float32(h / 2)
+  eye = eye_of(v)
   if p.of != of
     length(p.pixels) == w * h || (p.pixels = Vector{UInt32}(undef, w * h); p.depth = Vector{Float32}(undef, w * h))
     if look === nothing
-      render!(p.pixels, p.depth, w, h, mesh, sight(v.turn, v.tilt), focal, cx, cy, (colour.r, colour.g, colour.b))
+      render!(p.pixels, p.depth, w, h, mesh, eye, focal, cx, cy, (colour.r, colour.g, colour.b))
     else
-      render!(p, w, h, mesh, look, sight(v.turn, v.tilt), focal, cx, cy; lamps=v.lamps, caster=v.model)
+      render!(p, w, h, mesh, look, eye, focal, cx, cy; lamps=v.lamps, caster=v.model)
     end
     release!(p)
     info = Ref(Skia.sk_image_info_t(C_NULL, Skia.SK_COLOR_TYPE_BGRA_8888, Skia.SK_ALPHA_TYPE_PREMUL, w, h))
@@ -1440,35 +1688,23 @@ draw(ctx, size, ui::ConcreteRect, v::STLViewer) = begin
     glow_of = (p.of, findall(lit), accent)
     if p.glow_of != glow_of
       unlit!(p)
-      behind = alone(lit_part(mesh, lit), w, h, sight(v.turn, v.tilt), focal, cx, cy)
+      behind = alone(lit_part(mesh, lit), w, h, eye, focal, cx, cy)
       glow!(p, w, h, glow(p.which, behind, w, h, lit, look.from, accent, max(1, round(Int, GLOW_LINE * detail))))
       p.glow_of = glow_of
     end
   end
-  from = Ref(Skia.sk_rect_t(0f0, 0f0, Float32(w), Float32(h)))
-  to = Ref(Skia.sk_rect_t(flt(area.left), flt(area.top), flt(area.left + area.width), flt(area.top + area.height)))
-  # A model that's bigger than the view stops inside the viewer's border and its round corners
-  inset, corner = v.fill ? (0px, 0px) : (1px, 7px)
-  edge = Ref(Skia.sk_rect_t(flt(ui.left + inset), flt(ui.top + inset), flt(ui.left + ui.width - inset), flt(ui.top + ui.height - inset)))
-  clip = Skia.sk_path_new()
-  Skia.sk_path_add_rounded_rect(clip, edge, flt(corner), flt(corner), Skia.SK_PATH_DIRECTION_CW)
-  paint = Skia.sk_paint_new()
-  Skia.sk_paint_set_antialias(paint, true)
-  Skia.sk_canvas_save(ctx)
-  Skia.sk_canvas_clip_path_with_operation(ctx, clip, Skia.SK_CLIP_OP_INTERSECT, true)
-  Skia.sk_canvas_draw_image_rect(ctx, p.image, from, to, Ref(smooth), paint, Skia.SRC_RECT_CONSTRAINT_FAST)
-  p.glow == C_NULL || Skia.sk_canvas_draw_image_rect(ctx, p.glow, from, to, Ref(smooth), paint, Skia.SRC_RECT_CONSTRAINT_FAST)
-  Skia.sk_canvas_restore(ctx)
-  Skia.sk_paint_delete(paint)
-  Skia.sk_path_delete(clip)
+  blit!(ctx, ui, area, v, w, h, p.image, p.glow)
 end
 
 # --- where a point of the model shows ------------------------------------------
 #
-# The model's middle shows `shift` px from the middle of the view. When the
-# model grows, the shift changes so that the part under the mouse stays there.
-# When it turns, the shift changes so that the part it turns round stays where
-# it is. When it's moved across the view, the shift is all that changes.
+# The eye looks at the point `focus` of the model, which shows in the middle of
+# the view, and it's HOME ÷ `zoom` away from it. When the model grows, the eye
+# goes towards the part under the mouse, so that part stays under the mouse.
+# When the model turns, the eye goes round the part that it turns round, as far
+# from it as it was, so that part stays where it shows. When the model is moved
+# across the view, the eye moves across, so the part that was pressed stays
+# under the mouse.
 
 "The part of the viewer that shows the model, or nothing before the viewer is first drawn"
 stage(v::STLViewer) = (r = rect(v); r === nothing || isempty(r.children) ? nothing : r.children[1])
@@ -1476,14 +1712,30 @@ stage(v::STLViewer) = (r = rect(v); r === nothing || isempty(r.children) ? nothi
 "How many px from the middle of the view the point `at` of a window is: right of it, and below it"
 from_middle(area, at) = ((at[1] - area.left - area.width / 2).value, (at[2] - area.top - area.height / 2).value)
 
-"How many px wide a length of 1 shows in the view `area`, for a point that's 1 away from the eye"
-focal(v::STLViewer, area) = FIT * min(area.width.value, area.height.value) * v.zoom * sqrt(EYE^2 - 1)
+"How many px the view `area` is across its short side"
+breadth(area) = min(area.width.value, area.height.value)
+
+"The eye of `v`: its three axes and where it is, all in the model's space"
+eye_of(v::STLViewer) = begin
+  right, up, near = sight(v.turn, v.tilt)
+  (right, up, near, v.focus .+ near .* Float32(HOME / v.zoom))
+end
 
 "How many px from the middle of the view the point `p` of the model shows"
 place(v::STLViewer, area, p::Vec) = begin
-  right, up, near = sight(v.turn, v.tilt)
-  k = focal(v, area) / (EYE - dot(near, p))
-  (v.shift[1] + k * dot(right, p), v.shift[2] - k * dot(up, p))
+  right, up, near, eye = eye_of(v)
+  k = lens(breadth(area)) / Float64(dot(near, eye .- p))
+  (k * dot(right, p .- eye), -k * dot(up, p .- eye))
+end
+
+"""
+Put the eye at `eye`, with the axes of `v`. The point it looks at is as far in
+front of it as `zoom` says.
+"""
+put_eye!(v::STLViewer, eye::Vec) = begin
+  _, _, near = sight(v.turn, v.tilt)
+  v.focus = eye .- near .* Float32(HOME / v.zoom)
+  v
 end
 
 """
@@ -1493,9 +1745,10 @@ right, bottom and left something else covers. The model fits in the rest,
 with `margin` px round it. A model that isn't read yet fits its ball.
 
 A zoom of 1 fits the ball round the model, which is far bigger than a flat
-model. So this goes by the corners themselves: where each shows is a fixed
-amount times the zoom, plus the shift, so the zoom and shift that fit them
-come out exactly.
+model. So this goes by the corners themselves. A corner shows in the room
+while the eye is on the right side of two flat walls that the corner gives,
+one for each side of the room, across and up. So the nearest place for the eye
+comes out exactly. The eye looks at the plane through the model's middle.
 """
 fit_model!(v::STLViewer, w, h; insets=(0.0, 0.0, 0.0, 0.0), margin=16.0) = begin
   top, right, bottom, left = Float64.(insets)
@@ -1504,48 +1757,136 @@ fit_model!(v::STLViewer, w, h; insets=(0.0, 0.0, 0.0, 0.0), margin=16.0) = begin
   model = v.model
   if !(model isa Mesh) || isempty(model.corners) || min(room...) <= 0 || min(w, h) <= 0
     v.zoom = clamp(max(min(room...), 1.0) / (2FIT * max(min(w, h), 1.0)), SMALLEST, BIGGEST)
-    v.shift = middle
+    v.focus = (0f0, 0f0, 0f0)
+    aim!(v, (width=Float64(w) * px, height=Float64(h) * px), (0f0, 0f0, 0f0), middle)
     return moved!(v)
   end
   across, up, near = sight(v.turn, v.tilt)
-  f = FIT * min(w, h) * sqrt(EYE^2 - 1)   # the focal length at a zoom of 1
-  x0 = y0 = Inf
-  x1 = y1 = -Inf
+  f = lens(min(w, h))
+  # The room's left and top, and its right and bottom, in px from the middle of the view
+  lo, hi = middle .- room ./ 2, middle .+ room ./ 2
+  # A corner `x` right of the model's middle, `y` above it and `n` nearer the eye shows in the room when
+  # f(x - ex) ÷ (far - n) is from lo[1] to hi[1], and f(y - ey) ÷ (far - n) from -hi[2] to -lo[2]. There `ex`, `ey`
+  # and `far` say where the eye is, right, up and near.
+  ax = ay = Inf
+  bx = by = nearest = -Inf
   for p in model.corners
-    k = f / (EYE - dot(near, p))
-    x, y = k * dot(across, p), -k * dot(up, p)
-    x0, x1, y0, y1 = min(x0, x), max(x1, x), min(y0, y), max(y1, y)
+    x, y, n = Float64(dot(across, p)), Float64(dot(up, p)), Float64(dot(near, p))
+    ax, bx = min(ax, f * x + lo[1] * n), max(bx, f * x + hi[1] * n)
+    ay, by = min(ay, f * y - hi[2] * n), max(by, f * y - lo[2] * n)
+    nearest = max(nearest, n)
   end
-  zoom = clamp(min(room[1] / max(x1 - x0, 1e-6), room[2] / max(y1 - y0, 1e-6)), SMALLEST, BIGGEST)
-  v.zoom = zoom
-  v.shift = (middle[1] - zoom * (x0 + x1) / 2, middle[2] - zoom * (y0 + y1) / 2)
+  far = max((bx - ax) / (hi[1] - lo[1]), (by - ay) / (hi[2] - lo[2]), nearest + NEAR)
+  v.zoom = clamp(HOME / far, SMALLEST, BIGGEST)
+  far = HOME / v.zoom
+  # Across the way that has room to spare, the gaps at the two sides of the room are the same
+  ex = centred(model.corners, across, near, far, f, (bx - hi[1] * far) / f, (ax - lo[1] * far) / f, lo[1] + hi[1])
+  ey = centred(model.corners, up, near, far, f, (by + lo[2] * far) / f, (ay + hi[2] * far) / f, -(lo[2] + hi[2]))
+  v.focus = across .* Float32(ex) .+ up .* Float32(ey)
   moved!(v)
+end
+
+"""
+Where the eye goes along `way`, from `low` to `high`, so that the corners' least and greatest px along `way`
+add up to `sum`. A nearer corner moves faster across the view as the eye moves. So this takes a few steps.
+"""
+centred(corners, way, near, far, f, low, high, sum) = begin
+  e = (low + high) / 2
+  high - low < 1e-9 && return e
+  for _ in 1:8
+    least, most, fast_least, fast_most = Inf, -Inf, 0.0, 0.0
+    for p in corners
+      ahead = far - dot(near, p)
+      at = f * (dot(way, p) - e) / ahead
+      at < least && ((least, fast_least) = (at, f / ahead))
+      at > most && ((most, fast_most) = (at, f / ahead))
+    end
+    off = least + most - sum
+    abs(off) < 1e-6 && break
+    e = clamp(e + off / (fast_least + fast_most), low, high)
+  end
+  e
+end
+
+"""
+How far in front of the eye the surface is that the last picture shows `at` px
+from the middle of the view, or nothing if it shows none there, or if it's not
+a picture of the model as it's turned now.
+"""
+depth_at(v::STLViewer, area, at) = begin
+  gl = v.last_gl
+  if gl !== nothing
+    ctx, d, turn, tilt, zoom, focus, w, h = gl
+    (turn, tilt, zoom, focus) == (v.turn, v.tilt, v.zoom, v.focus) || return nothing
+    col = floor(Int, (at[1] / area.width.value + 0.5) * w)
+    row = floor(Int, (at[2] / area.height.value + 0.5) * h)
+    (0 <= col < w && 0 <= row < h) || return nothing
+    if Sys.isapple()
+      return ctx == C_NULL ? nothing : within(() -> STLGL.depth_at(d, col, row), ctx)
+    else
+      return GLFW.GetCurrentContext().handle == C_NULL ? nothing : STLGL.depth_at(d, col, row)
+    end
+  end
+  p = v.picture
+  (p.of isa Tuple && p.of[2:5] == (v.turn, v.tilt, v.zoom, v.focus)) || return nothing
+  w, h = p.of[end-1], p.of[end]
+  col, row = floor(Int, (at[1] / area.width.value + 0.5) * w), floor(Int, (at[2] / area.height.value + 0.5) * h)
+  (0 <= col < w && 0 <= row < h && p.depth[row*w+col+1] > 0) ? 1 / Float64(p.depth[row*w+col+1]) : nothing
 end
 
 """
 The point of the model that shows `at` px from the middle of the view. It's on
 the model's surface if the last picture has a surface there. If not, it's as
-far from the eye as the middle of the model.
+far in front of the eye as the point that the eye looks at.
 """
 point(v::STLViewer, area, at) = begin
-  right, up, near = sight(v.turn, v.tilt)
-  p, far = v.picture, Float64(EYE)
-  if p.of isa Tuple && p.of[2:5] == (v.turn, v.tilt, v.zoom, v.shift)
-    w, h = p.of[end-1], p.of[end]
-    col, row = floor(Int, (at[1] / area.width.value + 0.5) * w), floor(Int, (at[2] / area.height.value + 0.5) * h)
-    (0 <= col < w && 0 <= row < h && p.depth[row*w+col+1] > 0) && (far = 1 / p.depth[row*w+col+1])
-  end
-  k = far / focal(v, area)
-  Vec(right .* ((at[1] - v.shift[1]) * k) .+ up .* ((v.shift[2] - at[2]) * k) .+ near .* (EYE - far))
+  right, up, near, eye = eye_of(v)
+  far = something(depth_at(v, area, at), HOME / v.zoom)
+  f = lens(breadth(area))
+  Vec(eye .+ (right .* Float32(at[1] / f) .- up .* Float32(at[2] / f) .- near) .* Float32(far))
+end
+
+"""
+The point of the model's surface that shows at the point `at` of the window, or
+nothing if the last picture shows none there, or isn't of the model as it's
+turned now. It's in the model's space, where the ball round the model has its
+middle at 0 and a radius of 1.
+"""
+surface_at(v::STLViewer, at) = begin
+  area = stage(v)
+  area === nothing && return nothing
+  m = from_middle(area, at)
+  depth_at(v, area, m) === nothing ? nothing : point(v, area, m)
+end
+
+"""
+Move the eye across, in the plane that it looks along, so that the point `p` of
+the model shows `at` px from the middle of the view
+"""
+aim!(v::STLViewer, area, p::Vec, at) = begin
+  right, up, near, eye = eye_of(v)
+  ahead = Float64(dot(near, eye .- p))
+  ahead > NEAR || return v
+  f = lens(breadth(area))
+  # Where `p` shows now, against where it should, times how far it is: the eye moves that far the other way
+  now = place(v, area, p)
+  put_eye!(v, eye .+ right .* Float32((now[1] - at[1]) * ahead / f) .- up .* Float32((now[2] - at[2]) * ahead / f))
 end
 
 "Turn the model by `turn` degrees and tilt it by `tilt`, round the point `pivot`, which stays where it shows"
 turn!(v::STLViewer, turn, tilt, pivot::Vec) = begin
   area = stage(v)
+  right, up, near, eye = eye_of(v)
   was = area === nothing ? nothing : place(v, area, pivot)
+  ahead = dot(near, eye .- pivot)
   v.turn = mod(v.turn + turn, 360)
   v.tilt = clamp(v.tilt + tilt, -90, 90)
-  was === nothing || (v.shift = v.shift .+ was .- place(v, area, pivot))
+  if was !== nothing && ahead > NEAR
+    # The eye goes round the pivot, as far in front of it as it was, and then across so that it shows where it did
+    _, _, near = sight(v.turn, v.tilt)
+    put_eye!(v, pivot .+ near .* ahead)
+    aim!(v, area, pivot, was)
+  end
   moved!(v)
 end
 
@@ -1554,36 +1895,49 @@ turn!(v::STLViewer, turn, tilt) = (area = stage(v); turn!(v, turn, tilt, area ==
 
 """
 Make the model `by` times bigger. `at` is where the mouse is in the window. The
-part of the model under it stays under it as the model grows, and as it gets
-smaller. So a model made bigger and then smaller again, with the mouse in one
-place, is back where it was, and a model that was moved across the view stays
-where it was put.
+eye goes towards the part of the model under it, so that part stays under it,
+and grows `by` times bigger. So a model made bigger and then smaller again,
+with the mouse in one place, is back where it was, and a model that was moved
+across the view stays where it was put.
 """
 zoom!(v::STLViewer, by, at) = begin
   new = clamp(v.zoom * by, SMALLEST, BIGGEST)
   area = stage(v)
   if area !== nothing
     m = from_middle(area, at)
-    v.shift = m .- (m .- v.shift) .* (new / v.zoom)
+    # The part under the mouse is the same one as at the last zoom while the mouse and the eye haven't moved since
+    p = v.anchor !== nothing && v.anchor[1] == (m, v.turn, v.tilt, v.zoom, v.focus) ? v.anchor[2] : point(v, area, m)
+    _, _, _, eye = eye_of(v)
+    grow = new / v.zoom
+    v.zoom = new
+    put_eye!(v, p .+ (eye .- p) .* Float32(1 / grow))
+    # The sums leave the part a hair from the mouse. This puts it back under it.
+    aim!(v, area, p, m)
+    v.anchor = ((m, v.turn, v.tilt, v.zoom, v.focus), p)
   end
   v.zoom = new
   moved!(v)
 end
 
 """
-Move the model across the view by `by` px: right, and down. Its middle can go
-only as far from the view as the ball round it reaches, so some of the model
-can always be moved back into the view.
+Move the model across the view by `by` px: right, and down. The part that was
+pressed moves as far as the mouse. The point that the eye looks at stays in the
+ball round the model, so some of the model can always be moved back into the
+view.
 """
 pan!(v::STLViewer, by) = begin
-  shift = v.shift .+ by
   area = stage(v)
-  if area !== nothing
-    w, h = area.width.value, area.height.value
-    ball = FIT * min(w, h) * v.zoom   # how many px from the model's middle the ball round it reaches
-    shift = (clamp(shift[1], -(w / 2 + ball), w / 2 + ball), clamp(shift[2], -(h / 2 + ball), h / 2 + ball))
+  area === nothing && return moved!(v)
+  was = place(v, area, v.pivot)
+  aim!(v, area, v.pivot, (was[1] + by[1], was[2] + by[2]))
+  if dot(v.focus, v.focus) > 1
+    # Back across the view to the edge of the ball
+    _, _, near = sight(v.turn, v.tilt)
+    deep = dot(near, v.focus)
+    across = v.focus .- near .* deep
+    room = sqrt(max(0f0, 1 - deep^2) / dot(across, across))
+    v.focus = near .* deep .+ across .* room
   end
-  v.shift = shift
   moved!(v)
 end
 
@@ -1592,7 +1946,7 @@ end
 cursor(::STLViewer) = :hand
 
 "Show the model as it was at first"
-reset!(v::STLViewer) = ((v.turn, v.tilt, v.zoom, v.shift) = v.home; moved!(v))
+reset!(v::STLViewer) = ((v.turn, v.tilt, v.zoom, v.focus) = v.home; moved!(v))
 
 onkey(v::STLViewer, e::KeyPress{Keys.mouse_left}) = begin
   focus(v)
@@ -1611,12 +1965,14 @@ onkey(v::STLViewer, e::KeyPress{Keys.mouse_left}) = begin
   handled
 end
 
-# The middle button only moves the model, so it needn't find the part that it was pressed on
+# The middle button moves the model across the view, so that the part it was pressed on stays under the mouse
 onkey(v::STLViewer, e::KeyPress{Keys.mouse_middle}) = begin
   focus(v)
   v.grab = e.window.mouse
   v.clicked = 0.0
   v.coast = (0.0, 0.0)
+  area = stage(v)
+  area === nothing || (v.pivot = point(v, area, from_middle(area, e.window.mouse)))
   v.pans = true
   v.moves = [(time(), 0.0, 0.0)]
   handled
@@ -1685,8 +2041,8 @@ moved_by!(v::STLViewer, now, dx, dy) = begin
   v
 end
 
-"What a coast changes: how the model is turned, or for one that moves it across the view, where its middle shows"
-pose(v::STLViewer) = v.pans ? v.shift : (v.turn, v.tilt)
+"What a coast changes: how the model is turned, or for one that moves it across the view, the point that the eye looks at"
+pose(v::STLViewer) = v.pans ? v.focus : (v.turn, v.tilt)
 
 "Let go of the model at `now`. If the mouse still moved, the model goes on as fast as the drag's last moves moved it."
 let_go!(v::STLViewer, now) = begin
@@ -1734,7 +2090,7 @@ coast!(v::STLViewer, now) = begin
     v.coast = (0.0, 0.0)
   else
     v.coast, v.coasted_to = speed, pose(v)
-    redraw_in!(v, 1 / 60)
+    redraw_in!(v, v.on_gpu ? 0 : 1 / 60)
   end
   v
 end

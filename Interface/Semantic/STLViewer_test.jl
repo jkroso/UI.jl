@@ -405,14 +405,14 @@ end
 let v = STLViewer(joinpath(dir, "box.glb")), w = Window(Box(width(400px), v), size=(440px, 440px))
   frame(w)
   area = rect(v).children[1]
-  # A place on the lower box, left of the middle of the view and below it
-  at = (area.left + area.width / 2 - 20px, area.top + area.height / 2 + 100px)
+  # A place on the lower box, right of the middle of the view and below it
+  at = (area.left + area.width / 2 + 20px, area.top + area.height / 2 + 100px)
   from = stl.from_middle(area, at)
   part = stl.point(v, area, from)
   @test all(isapprox.(stl.place(v, area, part), from, atol=0.01))
   move!(w, at)
   holding(() -> onscroll(w, Vec2{px}(0px, 5px)), w, (Keys.cmd,))
-  @test v.zoom > 1.5 && v.shift != (0.0, 0.0)
+  @test v.zoom > 1.5 && v.focus != (0f0, 0f0, 0f0)
   @test all(isapprox.(stl.place(v, area, part), from, atol=0.01))
   # The part is on the box's surface, so a press there finds the same part
   frame(w)
@@ -433,18 +433,20 @@ let v = STLViewer(joinpath(dir, "box.glb")), w = Window(Box(width(400px), v), si
   @test v.zoom == stl.SMALLEST
   @test all(isapprox.(stl.place(v, area, part), under, atol=0.01))
   # The mouse that stays in one place makes it bigger and smaller again, and it's back where it was
-  was = v.shift
+  was = v.focus
   holding(() -> onscroll(w, Vec2{px}(0px, 8px)), w, (Keys.cmd,))
   holding(() -> onscroll(w, Vec2{px}(0px, -8px)), w, (Keys.cmd,))
-  @test all(isapprox.(v.shift, was, atol=1e-9))
+  @test all(isapprox.(v.focus, was, atol=1e-5))
 end
 
-# ⇧ and a drag move the model across the view, as far as the mouse moves, and so does a drag with the middle
-# button. Neither turns it. On a page, two fingers on the trackpad scroll the page and leave the model alone.
+# ⇧ and a drag move the model across the view, and so does a drag with the middle button. The part that
+# was pressed moves as far as the mouse. Neither turns the model. On a page, two fingers on the trackpad
+# scroll the page and leave the model alone.
 let v = STLViewer(joinpath(dir, "box.glb")), w = Window(Box(width(400px), v), size=(440px, 440px))
   frame(w)
   turn, tilt = v.turn, v.tilt
   at = move!(w, v)
+  area = rect(v).children[1]
   holding(w, (Keys.shft,)) do
     w.keys |= Keys.mouse_left
     onkey(w, KeyPress{Keys.mouse_left}(0, w))
@@ -453,7 +455,7 @@ let v = STLViewer(joinpath(dir, "box.glb")), w = Window(Box(width(400px), v), si
     w.keys ⊻= Keys.mouse_left
     onkey(w, KeyRelease{Keys.mouse_left}(0, w))
   end
-  @test all(isapprox.(v.shift, (50.0, 20.0)))
+  @test all(isapprox.(stl.place(v, area, v.pivot), stl.from_middle(area, (at[1] + 50px, at[2] + 20px)), atol=0.01))
   @test (v.turn, v.tilt) == (turn, tilt)
   # A drag with ⇧ and ⌘ isn't one with ⇧, so it turns the model
   holding(w, (Keys.shft, Keys.cmd)) do
@@ -464,21 +466,21 @@ let v = STLViewer(joinpath(dir, "box.glb")), w = Window(Box(width(400px), v), si
     onkey(w, KeyRelease{Keys.mouse_left}(0, w))
   end
   @test v.turn ≈ turn + 5
-  turn, shift = v.turn, v.shift
+  turn = v.turn
   w.keys |= Keys.mouse_middle
   onkey(w, KeyPress{Keys.mouse_middle}(0, w))
   move!(w, (at[1] + 40px, at[2] + 30px))
   w.keys ⊻= Keys.mouse_middle
-  @test all(isapprox.(v.shift, shift .+ (-30.0, 10.0)))
+  @test all(isapprox.(stl.place(v, area, v.pivot), stl.from_middle(area, (at[1] + 40px, at[2] + 30px)), atol=0.01))
   @test v.turn == turn
   # Once the button is up, the mouse moves nothing
+  focus = v.focus
   move!(w, at)
-  @test all(isapprox.(v.shift, shift .+ (-30.0, 10.0)))
-  shift, zoom = v.shift, v.zoom
+  @test v.focus == focus
+  zoom = v.zoom
   onscroll(w, Vec2{px}(3px, 2px), false)
-  @test (v.shift, v.zoom) == (shift, zoom)
-  # A model that's moved a long way stops while the ball round it still reaches the view
-  area = rect(v).children[1]
+  @test (v.focus, v.zoom) == (focus, zoom)
+  # A model that's moved a long way stops while the point that the eye looks at is still in the ball round it
   holding(w, (Keys.shft,)) do
     w.keys |= Keys.mouse_left
     onkey(w, KeyPress{Keys.mouse_left}(0, w))
@@ -486,12 +488,12 @@ let v = STLViewer(joinpath(dir, "box.glb")), w = Window(Box(width(400px), v), si
     w.keys ⊻= Keys.mouse_left
     onkey(w, KeyRelease{Keys.mouse_left}(0, w))
   end
-  @test v.shift[1] ≈ area.width.value / 2 + stl.FIT * min(area.width.value, area.height.value) * v.zoom
+  @test isapprox(stl.dot(v.focus, v.focus), 1, atol=1e-5)
   # Two clicks put it back in the middle
   move!(w, v)
   click!(w, v)
   click!(w, v)
-  @test v.shift == (0.0, 0.0)
+  @test v.focus == (0f0, 0f0, 0f0)
 end
 
 # A drag that lets go while the mouse still moves leaves the model going on, as fast as the drag's last moves
@@ -614,9 +616,9 @@ let v = STLViewer(joinpath(dir, "box.glb")), w = Window(Box(width(400px), v), si
   @test all(isapprox.(went, (200.0, -100.0) .* (stl.SLOW * (1 - exp(-1))), atol=0.01))
   @test v.turn == turn
   # Code that moves the model stops it
-  v.shift = (0.0, 0.0)
+  v.focus = Vec((0f0, 0f0, 0f0))
   stl.coast!(v, t + 0.05 + 2stl.SLOW)
-  @test v.coast == (0.0, 0.0) && v.shift == (0.0, 0.0)
+  @test v.coast == (0.0, 0.0) && v.focus == Vec((0f0, 0f0, 0f0))
   # At the edge of the ball round the model it can go no further, so it stops there
   v.moves = [(t, 0.0, 0.0), (t + 0.03, 200.0, 0.0)]
   stl.let_go!(v, t + 0.03)
@@ -713,15 +715,15 @@ let v = STLViewer(joinpath(dir, "box.glb"), fill=true), w = Window(v, size=(500p
   onscroll(w, Vec2{px}(0px, 2px), true)
   @test v.zoom > zoom
   # A scroll across, as from the thumb wheel of a mouse, neither zooms nor moves the model
-  zoom, shift = v.zoom, v.shift
+  zoom, focus = v.zoom, v.focus
   onscroll(w, Vec2{px}(3px, 0px), false)
-  @test v.zoom ≈ zoom && all(isapprox.(v.shift, shift))
+  @test v.zoom ≈ zoom && all(isapprox.(v.focus, focus))
   holding(() -> onscroll(w, Vec2{px}(0px, 2px), false), w, (Keys.cmd,))
   @test v.zoom > zoom
   # With another key held, a scroll does nothing to the model
-  zoom, shift = v.zoom, v.shift
+  zoom, focus = v.zoom, v.focus
   holding(() -> onscroll(w, Vec2{px}(3px, 2px), false), w, (Keys.opt,))
-  @test (v.zoom, v.shift) == (zoom, shift)
+  @test (v.zoom, v.focus) == (zoom, focus)
 end
 
 # A file can give its model a sky, and a light that shines one way, like the Sun. This sky is blue above
@@ -858,14 +860,14 @@ let strips = 24, wide = 70f0 / 24
   w, h = 2200, 1200
   which, depth, pixels = zeros(Int32, w * h), zeros(Float32, w * h), zeros(UInt32, w * h)
   for (turn, zoom) in ((35.0, 16.0), (35.0, 60.0))
-    focal = Float32(stl.FIT * h * zoom) * sqrt(stl.EYE^2 - 1)
-    stl.see!(which, depth, w, h, m, stl.sight(turn, 22.0), focal, w / 2f0, h / 2f0)
+    focal, eye = Float32(stl.lens(h)), stl.eye_at(turn, 22.0, stl.HOME / zoom)
+    stl.see!(which, depth, w, h, m, eye, focal, w / 2f0, h / 2f0)
     @test count(>(2), which) > w * h ÷ 4 && count(t -> t == 1 || t == 2, which) == 0
     # A model with no materials is drawn by `render!`. Its picture is the same with the sheet as without it.
     colour = Vec((0.5f0, 0.6f0, 0.8f0))
-    stl.render!(pixels, depth, w, h, Mesh(m.corners[7:end], m.normals[3:end], m.size), stl.sight(turn, 22.0), focal, w / 2f0, h / 2f0, colour)
+    stl.render!(pixels, depth, w, h, Mesh(m.corners[7:end], m.normals[3:end], m.size), eye, focal, w / 2f0, h / 2f0, colour)
     alone = copy(depth)
-    stl.render!(pixels, depth, w, h, m, stl.sight(turn, 22.0), focal, w / 2f0, h / 2f0, colour)
+    stl.render!(pixels, depth, w, h, m, eye, focal, w / 2f0, h / 2f0, colour)
     @test count(>(0f0), depth) > w * h ÷ 4 && depth == alone
   end
 end
@@ -887,6 +889,9 @@ let c = [(x, y, z) for z in (0f0, 0.2f0), y in (0f0, 5f0), x in (0f0, 10f0)],
     @test minimum(ys) >= room[3] - 0.01 && maximum(ys) <= room[4] + 0.01
     @test isapprox(minimum(xs), room[1], atol=0.01) && isapprox(maximum(xs), room[2], atol=0.01) ||
           isapprox(minimum(ys), room[3], atol=0.01) && isapprox(maximum(ys), room[4], atol=0.01)
+    # It's in the middle of the room: the gaps at its two sides are the same
+    @test isapprox(minimum(xs) - room[1], room[2] - maximum(xs), atol=0.01)
+    @test isapprox(minimum(ys) - room[3], room[4] - maximum(ys), atol=0.01)
   end
   # Seen from above, it's twice as wide as it's deep, so it fills the room's width. Its ball would leave it half as wide.
   v.turn, v.tilt = 0.0, 90.0
@@ -895,7 +900,35 @@ let c = [(x, y, z) for z in (0f0, 0.2f0), y in (0f0, 5f0), x in (0f0, 10f0)],
   # A model that isn't read yet fits its ball, in the middle of the room
   w = STLViewer(model="Not read yet")
   stl.fit_model!(w, 600, 400; insets, margin)
-  @test w.shift == (0.0, -5.0) && stl.SMALLEST <= w.zoom <= 1
+  @test all(isapprox.(stl.place(w, area, (0f0, 0f0, 0f0)), (0.0, -5.0), atol=1e-3)) && stl.SMALLEST <= w.zoom <= 1
+end
+
+# The eye sees as a camera does: a part that's nearer the eye looks bigger. As the eye goes nearer, that part
+# grows more than one that's farther. Here two sticks as long as each other, one at the front and one at the back.
+let stick(y) = Vec[(0f0, y, 0f0), (1f0, y, 0f0), (1f0, y, 0.01f0)],
+    v = STLViewer(model=Mesh(vcat(stick(-5f0), stick(5f0))), given=true, turn=0.0, tilt=0.0), area = (width=600px, height=400px)
+  front, back = v.model.corners[1:2], v.model.corners[4:5]
+  long(p) = stl.place(v, area, p[2])[1] - stl.place(v, area, p[1])[1]
+  far = long(front) / long(back)
+  @test far > 1
+  # The eye goes a third of the way to the middle, and stays in front of the front stick
+  v.zoom = 1.5
+  @test stl.ahead(front[1], stl.eye_of(v)) > 0
+  @test long(front) / long(back) > 2far
+end
+
+# The eye can go in among the parts. A floor that reaches behind the eye shows from the bottom of the view to its
+# far edge: the part in front of the eye is drawn, and the part behind it isn't.
+let floor = Mesh(Vec[(-1f0, -1f0, 0f0), (1f0, -1f0, 0f0), (1f0, 1f0, 0f0), (-1f0, -1f0, 0f0), (1f0, 1f0, 0f0), (-1f0, 1f0, 0f0)])
+  w, h = 300, 200
+  which, depth, pixels = zeros(Int32, w * h), zeros(Float32, w * h), zeros(UInt32, w * h)
+  # Just above the floor, looking along it and down a little
+  eye, focal = stl.eye_at(0.0, 20.0, 0.05), Float32(stl.lens(h))
+  @test stl.ahead(floor.corners[1], eye) < 0
+  stl.see!(which, depth, w, h, floor, eye, focal, w / 2f0, h / 2f0)
+  @test all(!=(0), which[end-w+1:end]) && all(==(0), which[1:w])
+  stl.render!(pixels, depth, w, h, floor, eye, focal, w / 2f0, h / 2f0, (0.5f0, 0.6f0, 0.8f0))
+  @test all(>(0f0), depth[end-w+1:end]) && all(==(0f0), depth[1:w])
 end
 
 # Lamps that are fixed to the model light it in place of the studio. The first lamp casts shadows. In box.glb a box
@@ -961,4 +994,119 @@ let lit = stl.Lit(Lamps([((0, 0, 1), (1, 1, 1))]), nothing), up = Vec((0f0, 0f0,
   @test red(light(100f0, aside)) < red(light(10f0, aside))
   # The same part with no OBJ file's shine reflects far less
   @test red(stl.pixel(lit, black, 0f0, 1f0, black, 1f0, black, 0f0, up, up, up, up, up, up)) < red(light(30f0)) ÷ 2
+end
+
+# --- GPU rendering (STLGL) parity & invariants -----------------------------------
+
+@use "./STLGL" => STLGL
+
+# On GPU, orbiting never degrades resolution (`sketched`) or decimates geometry (`turning`)
+let v = STLViewer(joinpath(dir, "box.glb"))
+  v.model = read_gltf(joinpath(dir, "box.glb"))
+  stl.moved!(v)
+  @test !v.on_gpu && stl.sketched(v)
+  v.on_gpu = true
+  @test !stl.sketched(v) && !stl.turning(v)
+end
+
+const TEST_CGL = "/System/Library/Frameworks/OpenGL.framework/OpenGL"
+if Sys.isapple()
+  let attrs = Int32[99, 0x4100, 73, 96, 0],
+      pix = Ref{Ptr{Cvoid}}(C_NULL), n = Ref{Int32}(0)
+    if ccall((:CGLChoosePixelFormat, TEST_CGL), Int32, (Ptr{Int32}, Ref{Ptr{Cvoid}}, Ref{Int32}), attrs, pix, n) == 0 && pix[] != C_NULL
+      ctx = Ref{Ptr{Cvoid}}(C_NULL)
+      ok = ccall((:CGLCreateContext, TEST_CGL), Int32, (Ptr{Cvoid}, Ptr{Cvoid}, Ref{Ptr{Cvoid}}), pix[], C_NULL, ctx) == 0
+      ccall((:CGLReleasePixelFormat, TEST_CGL), Cvoid, (Ptr{Cvoid},), pix[])
+      if ok && ctx[] != C_NULL
+        was = ccall((:CGLGetCurrentContext, TEST_CGL), Ptr{Cvoid}, ())
+        ccall((:CGLSetCurrentContext, TEST_CGL), Int32, (Ptr{Cvoid},), ctx[])
+        d = STLGL.Drawer()
+        try
+          w, h = 240, 200
+          focal, cx, cy = Float32(stl.lens(min(w, h))), Float32(w / 2), Float32(h / 2)
+          eye = stl.eye_at(35.0, 28.0, stl.HOME)
+          mean_interior_diff(a, b) = begin
+            s = 0.0; k = 0
+            for i in eachindex(a)
+              ((a[i] >> 24) == 0xff && (b[i] >> 24) == 0xff) || continue
+              s += (abs(red(a[i]) - red(b[i])) + abs(green(a[i]) - green(b[i])) + abs(blue(a[i]) - blue(b[i]))) / 3.0
+              k += 1
+            end
+            (s / max(k, 1), k)
+          end
+
+          # 1. Plain STL mode (transparent background, eye-space key & fill light)
+          m_stl = read_stl(joinpath(dir, "box.stl"))
+          col = (0.5f0, 0.65f0, 0.8f0)
+          STLGL.render!(d, w, h, m_stl, eye, focal, col, nothing, stl.KEY_LIGHT, stl.FILL_LIGHT, stl.SKY_VIEW, nothing, (0f0, 0f0, 1f0), 2, :stl)
+          gp = STLGL.readback(d)
+          cp = Vector{UInt32}(undef, w * h); cd = Vector{Float32}(undef, w * h)
+          stl.render!(cp, cd, w, h, m_stl, eye, focal, cx, cy, col)
+          @test gp[1] == 0x00000000 && gp[end] == 0x00000000
+          md, k = mean_interior_diff(gp, cp)
+          @test k > 1000 && md < 2.0
+
+          # 2. Depth picking matches CPU linear eye-space depth
+          g_depth = STLGL.depth_at(d, w ÷ 2, h ÷ 2)
+          c_depth = 1.0 / Float64(cd[(h ÷ 2) * w + (w ÷ 2) + 1])
+          @test g_depth !== nothing && abs(g_depth - c_depth) < 0.01
+          @test STLGL.depth_at(d, 0, 0) === nothing
+
+          # 3. Studio mode (grey gradient wall + specular studio reflection)
+          m_box = read_gltf(joinpath(dir, "box.glb"))
+          STLGL.render!(d, w, h, m_box, eye, focal, (0f0, 0f0, 0f0), nothing, stl.KEY_LIGHT, stl.FILL_LIGHT, stl.SKY_VIEW, nothing, (0f0, 0f0, 1f0), 2, :studio)
+          gp = STLGL.readback(d)
+          p = stl.Picture(); p.pixels = Vector{UInt32}(undef, w * h); p.depth = Vector{Float32}(undef, w * h)
+          stl.render!(p, w, h, m_box, m_box.look, eye, focal, cx, cy)
+          @test 60 < red(gp[1]) < red(gp[end]) < 200
+          md, k = mean_interior_diff(gp, p.pixels)
+          @test k > 1000 && md < 2.0
+
+          # 4. Lamps mode with GPU shadows & ACES Filmic (transparent background)
+          lamps = Lamps([((0, 0, 1), (3, 3, 3))]; around=(0.2, 0.2, 0.2))
+          eye_top = stl.eye_at(35.0, 45.0, stl.HOME)
+          STLGL.render!(d, w, h, m_box, eye_top, focal, (0f0, 0f0, 0f0), lamps, stl.KEY_LIGHT, stl.FILL_LIGHT, stl.SKY_VIEW, nothing, (0f0, 0f0, 1f0), 2, :lamps)
+          gp = STLGL.readback(d)
+          stl.render!(p, w, h, m_box, m_box.look, eye_top, focal, cx, cy; lamps=lamps, caster=m_box)
+          @test gp[1] == 0x00000000 && gp[end] == 0x00000000
+          md, k = mean_interior_diff(gp, p.pixels)
+          @test k > 1000 && md < 3.0
+
+          # 5. Textures (baseColorTexture on square.glb: green left, blue right)
+          m_sq = read_gltf(joinpath(dir, "square.glb"))
+          eye_front = stl.eye_at(0.0, 0.0, stl.HOME)
+          STLGL.render!(d, w, h, m_sq, eye_front, focal, (0f0, 0f0, 0f0), nothing, stl.KEY_LIGHT, stl.FILL_LIGHT, stl.SKY_VIEW, nothing, (0f0, 0f0, 1f0), 2, :tex)
+          gp_mat = permutedims(reshape(STLGL.readback(d), w, :))
+          left_px, right_px = gp_mat[h ÷ 2, w ÷ 2 - w ÷ 6], gp_mat[h ÷ 2, w ÷ 2 + w ÷ 6]
+          @test green(left_px) > 100 && green(left_px) > 3blue(left_px)
+          @test blue(right_px) > 100 && blue(right_px) > 3green(right_px)
+
+          # 6. Sky mode (blue top, green bottom)
+          m_sky = read_gltf(joinpath(dir, "sky.glb"))
+          STLGL.render!(d, w, h, m_sky, eye_front, focal, (0f0, 0f0, 0f0), nothing, stl.KEY_LIGHT, stl.FILL_LIGHT, stl.SKY_VIEW, nothing, (0f0, 0f0, 1f0), 2, :sky)
+          gp_mat = permutedims(reshape(STLGL.readback(d), w, :))
+          @test blue(gp_mat[2, 2]) > 200 && blue(gp_mat[2, 2]) > 2green(gp_mat[2, 2])
+          @test green(gp_mat[end-1, 2]) > 150 && green(gp_mat[end-1, 2]) > 2blue(gp_mat[end-1, 2])
+
+          # 7. Lit node highlight (visible + occluded accent tint)
+          m_named = read_gltf(joinpath(dir, "named.glb"))
+          STLGL.render!(d, w, h, m_named, eye, focal, (0f0, 0f0, 0f0), lamps, stl.KEY_LIGHT, stl.FILL_LIGHT, stl.SKY_VIEW, nothing, (0f0, 0.4f0, 1f0), 2, :unlit)
+          base_px = STLGL.readback(d)
+          STLGL.render!(d, w, h, m_named, eye, focal, (0f0, 0f0, 0f0), lamps, stl.KEY_LIGHT, stl.FILL_LIGHT, stl.SKY_VIEW, [2], (0f0, 0.4f0, 1f0), 2, :lit2)
+          lit_px = STLGL.readback(d)
+          # Highlighting node 2 tints many pixels toward blue while leaving empty corners clear
+          @test lit_px[1] == 0x00000000
+          @test count(i -> blue(lit_px[i]) > blue(base_px[i]) + 20, eachindex(lit_px)) > 500
+          # Frame cache hit skips redundant re-render
+          f_before = d.frame
+          STLGL.render!(d, w, h, m_named, eye, focal, (0f0, 0f0, 0f0), lamps, stl.KEY_LIGHT, stl.FILL_LIGHT, stl.SKY_VIEW, [2], (0f0, 0.4f0, 1f0), 2, :lit2)
+          @test d.frame == f_before
+        finally
+          STLGL.free!(d)
+          ccall((:CGLSetCurrentContext, TEST_CGL), Int32, (Ptr{Cvoid},), was)
+          ccall((:CGLDestroyContext, TEST_CGL), Int32, (Ptr{Cvoid},), ctx[])
+        end
+      end
+    end
+  end
 end
