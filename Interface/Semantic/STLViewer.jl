@@ -707,42 +707,93 @@ end
 # the sky shows behind the model, and it takes the studio's place: the model is
 # lit by the sky and the Sun, and reflects them.
 
-"Find the triangle of `mesh` that shows at each pixel. It's as `render!`, but `which` gets the triangle's number where `render!` gives a colour, and a triangle reaches half a pixel past its edges."
+"Where the corners of triangle `t` show in the picture, and 1 ÷ how far each is from the eye. In 64 bits, as in `render!`."
+@inline function placed(corners::Vector{Vec}, t, (right, up, near)::NTuple{3,Vec}, focal::Float32, cx::Float32, cy::Float32)
+  @inbounds a, b, c = corners[3t-2], corners[3t-1], corners[3t]
+  ia, ib, ic = 1 / Float64(EYE - dot(near, a)), 1 / Float64(EYE - dot(near, b)), 1 / Float64(EYE - dot(near, c))
+  (ia, ib, ic, cx + focal * dot(right, a) * ia, cy - focal * dot(up, a) * ia, cx + focal * dot(right, b) * ib,
+   cy - focal * dot(up, b) * ib, cx + focal * dot(right, c) * ic, cy - focal * dot(up, c) * ic)
+end
+
+"How much the depth of triangle `t` changes from a pixel to the next one: across, and down"
+slope(corners::Vector{Vec}, t, sight, focal::Float32, cx::Float32, cy::Float32) = begin
+  ia, ib, ic, ax, ay, bx, by, qx, qy = placed(corners, t, sight, focal, cx, cy)
+  k = 1 / ((bx - ax) * (qy - ay) - (qx - ax) * (by - ay))
+  isfinite(k) || return (Inf, Inf)
+  ((by - qy) * k * (ia - ic) + (qy - ay) * k * (ib - ic), (qx - bx) * k * (ia - ic) + (ax - qx) * k * (ib - ic))
+end
+
+const FACING = 0.3f0   # a triangle thinner than a pixel is drawn wider only if it faces the eye more than this
+const TIE = 1e-6       # how much farther than another a triangle can be and still be as near, as a share of its depth
+
+"""
+Find the triangle of `mesh` that shows at each pixel. It's as `render!`, but
+`which` gets the triangle's number where `render!` gives a colour.
+
+A triangle that's thinner than a pixel and faces the eye reaches half a pixel
+past its edges. So a part that's thinner than a pixel, like a wire, is a
+whole line and not a row of dashes. Past its edges it covers what's behind
+it, but not a face that it meets. So where two faces meet, as at the edge of
+a box or round raised letters, neither one runs onto the other, which would
+draw a dark line along the edge.
+"""
 function see!(which::Vector{Int32}, depth::Vector{Float32}, w::Int, h::Int, mesh::Mesh,
-              (right, up, near)::NTuple{3,Vec}, focal::Float32, cx::Float32, cy::Float32)
+              sight::NTuple{3,Vec}, focal::Float32, cx::Float32, cy::Float32)
   fill!(which, Int32(0))
   fill!(depth, 0f0)
-  corners = mesh.corners
-  @inbounds for t in eachindex(mesh.normals)
-    a, b, c = corners[3t-2], corners[3t-1], corners[3t]
-    # In 64 bits, as in `render!`
-    ia, ib, ic = 1 / Float64(EYE - dot(near, a)), 1 / Float64(EYE - dot(near, b)), 1 / Float64(EYE - dot(near, c))
-    ax, ay = cx + focal * dot(right, a) * ia, cy - focal * dot(up, a) * ia
-    bx, by = cx + focal * dot(right, b) * ib, cy - focal * dot(up, b) * ib
-    qx, qy = cx + focal * dot(right, c) * ic, cy - focal * dot(up, c) * ic
-    # A pixel shows the triangle if its middle is in it, or within half a pixel of it. So a part that's
-    # thinner than a pixel, like a wire, is a whole line and not a row of dashes.
-    x0, x1 = max(0, ceil(Int, min(ax, bx, qx) - 1)), min(w - 1, floor(Int, max(ax, bx, qx)))
-    y0, y1 = max(0, ceil(Int, min(ay, by, qy) - 1)), min(h - 1, floor(Int, max(ay, by, qy)))
-    (x0 > x1 || y0 > y1) && continue
+  corners, normals = mesh.corners, mesh.normals
+  eye = sight[3] .* EYE
+  thin = Int32[]
+  @inbounds for t in eachindex(normals)
+    ia, ib, ic, ax, ay, bx, by, qx, qy = placed(corners, t, sight, focal, cx, cy)
     area = (bx - ax) * (qy - ay) - (qx - ax) * (by - ay)
     area == 0 && continue
-    k = 1 / area
-    ua, va = (by - qy) * k, (qx - bx) * k
-    ub, vb = (qy - ay) * k, (ax - qx) * k
-    # How much each weight changes in half a pixel, straight across its edge
-    ea, eb, ec = sqrt(ua^2 + va^2) / 2, sqrt(ub^2 + vb^2) / 2, sqrt((ua + ub)^2 + (va + vb)^2) / 2
-    x, y = x0 + 0.5f0, y0 + 0.5f0
-    wa = ((bx - x) * (qy - y) - (qx - x) * (by - y)) * k
-    wb = ((qx - x) * (ay - y) - (ax - x) * (qy - y)) * k
-    d = wa * ia + wb * ib + (1 - wa - wb) * ic
-    ud, vd = ua * (ia - ic) + ub * (ib - ic), va * (ia - ic) + vb * (ib - ic)
-    for row in y0:y1
+    # Twice the area over the longest side is how wide the triangle is at its widest
+    longest = sqrt(max((bx - ax)^2 + (by - ay)^2, (qx - bx)^2 + (qy - by)^2, (ax - qx)^2 + (ay - qy)^2))
+    abs(area) < longest && abs(dot(normals[t], unit(eye .- corners[3t], normals[t]))) > FACING && push!(thin, t % Int32)
+    cover!(which, depth, w, h, t, ia, ib, ic, ax, ay, bx, by, qx, qy, area, nothing)
+  end
+  # The thin triangles again, half a pixel wider
+  @inbounds for t in thin
+    ia, ib, ic, ax, ay, bx, by, qx, qy = placed(corners, t, sight, focal, cx, cy)
+    area = (bx - ax) * (qy - ay) - (qx - ax) * (by - ay)
+    cover!(which, depth, w, h, t, ia, ib, ic, ax, ay, bx, by, qx, qy, area, (corners, sight, focal, cx, cy))
+  end
+  which
+end
+
+"""
+Put triangle `t` at each pixel whose middle is in it, where it's nearer the
+eye than what's there. With `wider`, put it at the pixels within half a pixel
+past its edges instead. There it covers a pixel that shows another triangle
+only if it's nearer than that one by more than their depths part in a pixel.
+Two faces that meet at an angle are closer than that, half a pixel from where
+they meet. Two that lie flat on each other part by nothing, so a thin strip
+covers the face that it lies in, or on.
+"""
+@inline function cover!(which, depth, w, h, t, ia, ib, ic, ax, ay, bx, by, qx, qy, area, wider)
+  # The pixels whose middles are in the box round the triangle, or within half a pixel of it
+  reach = wider === nothing ? 0.5 : 1.0
+  x0, x1 = max(0, ceil(Int, min(ax, bx, qx) - reach)), min(w - 1, floor(Int, max(ax, bx, qx) - 1 + reach))
+  y0, y1 = max(0, ceil(Int, min(ay, by, qy) - reach)), min(h - 1, floor(Int, max(ay, by, qy) - 1 + reach))
+  (x0 > x1 || y0 > y1) && return
+  # How much of each corner a pixel has: three weights that add up to 1. Each
+  # changes by a fixed step from a pixel to the next one, and so does the depth.
+  k = 1 / area
+  ua, va = (by - qy) * k, (qx - bx) * k
+  ub, vb = (qy - ay) * k, (ax - qx) * k
+  x, y = x0 + 0.5, y0 + 0.5
+  wa = ((bx - x) * (qy - y) - (qx - x) * (by - y)) * k
+  wb = ((qx - x) * (ay - y) - (ax - x) * (qy - y)) * k
+  d = wa * ia + wb * ib + (1 - wa - wb) * ic
+  ud, vd = ua * (ia - ic) + ub * (ib - ic), va * (ia - ic) + vb * (ib - ic)
+  if wider === nothing
+    @inbounds for row in y0:y1
       pa, pb, pd = wa, wb, d
       i = row * w + x0
       for _ in x0:x1
         i += 1
-        if pa >= -ea && pb >= -eb && pa + pb <= 1 + ec && pd > depth[i]
+        if pa >= 0 && pb >= 0 && pa + pb <= 1 && pd > depth[i]
           depth[i] = pd
           which[i] = t % Int32
         end
@@ -750,8 +801,33 @@ function see!(which::Vector{Int32}, depth::Vector{Float32}, w::Int, h::Int, mesh
       end
       wa += va; wb += vb; d += vd
     end
+  else
+    # How much each weight changes in half a pixel, straight across its edge
+    ea, eb, ec = sqrt(ua^2 + va^2) / 2, sqrt(ub^2 + vb^2) / 2, sqrt((ua + ub)^2 + (va + vb)^2) / 2
+    # The slope of the triangle that the last pixel showed. The next pixel most often shows the same one.
+    other, oud, ovd = Int32(0), 0.0, 0.0
+    @inbounds for row in y0:y1
+      pa, pb, pd = wa, wb, d
+      i = row * w + x0
+      for _ in x0:x1
+        i += 1
+        if !(pa >= 0 && pb >= 0 && pa + pb <= 1) && pa >= -ea && pb >= -eb && pa + pb <= 1 + ec && pd * (1 + TIE) > depth[i]
+          s = which[i]
+          if s != 0 && s != other
+            other = s
+            oud, ovd = slope(wider[1], s, wider[2], wider[3], wider[4], wider[5])
+          end
+          if s == 0 || pd * (1 + TIE) > depth[i] + abs(ud - oud) + abs(vd - ovd)
+            depth[i] = pd
+            which[i] = t % Int32
+          end
+        end
+        pa += ua; pb += ub; pd += ud
+      end
+      wa += va; wb += vb; d += vd
+    end
   end
-  which
+  nothing
 end
 
 # A picture's colours are a screen's numbers, which aren't amounts of light. Light is added up as amounts.
