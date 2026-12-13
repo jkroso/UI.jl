@@ -5,7 +5,7 @@
 @use "../Geometric"...
 @use "../draw" frame rect onpinch
 @use "../testing"...
-@use "./STLViewer" STLViewer Mesh read_stl read_gltf triangles rough Vec show!
+@use "./STLViewer" STLViewer Lamps Mesh read_stl read_gltf triangles rough Vec show!
 @use "./GLTF" => GLTF
 @use "./STLViewer" => stl
 @use Base64: base64encode
@@ -766,4 +766,69 @@ let c = [(x, y, z) for z in (0f0, 0.2f0), y in (0f0, 5f0), x in (0f0, 10f0)],
   w = STLViewer(model="Not read yet")
   stl.fit_model!(w, 600, 400; insets, margin)
   @test w.shift == (0.0, -5.0) && stl.SMALLEST <= w.zoom <= 1
+end
+
+# Lamps that are fixed to the model light it in place of the studio. The first lamp casts shadows. In box.glb a box
+# hangs 70 above another one of the same size, so lit from straight above, the high box hides the low box's top.
+let m = read_gltf(joinpath(dir, "box.glb")), above = stl.Shadows(m, Vec((0f0, 0f0, 1f0)))
+  # The heights of the low box's bottom and top, and the high box's
+  _, low, _, high = sort(unique(p[3] for p in m.corners))
+  middle(z) = Vec((sum(p[1] for p in m.corners) / length(m.corners), sum(p[2] for p in m.corners) / length(m.corners), z))
+  up = Vec((0f0, 0f0, 1f0))
+  @test stl.sunlit(above, middle(high), up) ≈ 1 && stl.sunlit(above, middle(low), up) == 0
+  # Far to the side there's no surface, so nothing is in shadow there
+  @test stl.sunlit(above, middle(low) .+ Vec((5f0, 0f0, 0f0)), up) ≈ 1
+  # A lamp low at the side casts the high box's shadow far past the low box
+  @test stl.sunlit(stl.Shadows(m, Vec((0.958f0, 0f0, 0.287f0))), middle(low), up) ≈ 1
+  # A lot of light shows as white, and none as black
+  @test stl.filmic(Vec((100f0, 100f0, 100f0)), 1f0) == 0xffffffff && stl.filmic(Vec((0f0, 0f0, 0f0)), 1f0) == 0xff000000
+end
+
+let lamps(way) = Lamps([(way, (3, 3, 3))]; around=(0.2, 0.2, 0.2)),
+    v = STLViewer(joinpath(dir, "box.glb"), tilt=45.0, lamps=lamps((0, 0, 1))), w = Window(Box(width(400px), v), size=(440px, 440px))
+  frame(w)
+  p = picture(v)
+  which = permutedims(reshape(v.picture.which, size(p, 2), :))
+  # Nothing shows behind the model, so the page shows there
+  @test all(==(0x00000000), p[which .== 0])
+  # The tops of the boxes face the lamp. The high one is bright and the low one is dark, in the high one's shadow.
+  m = v.model
+  _, below, _, above = sort(unique(p[3] for p in m.corners))
+  at(z) = [t for t in eachindex(m.normals) if all(k -> m.corners[k][3] == z, 3t-2:3t)]
+  high, low = at(above), at(below)
+  reds(ts) = sort([red(p[i]) for i in eachindex(p) if which[i] in ts])
+  median(xs) = xs[cld(length(xs), 2)]
+  @test length(reds(high)) > 100 && length(reds(low)) > 100
+  @test median(reds(high)) > 3median(reds(low))
+  # Lit from low at the side, the low box's top is out of the shadow, and as bright as the high box's
+  v.lamps = lamps((1, 0, 0.3))
+  frame(w)
+  p = picture(v)
+  @test abs(median(reds(high)) - median(reds(low))) <= 2
+end
+
+# A part from an OBJ file can keep that file's shine in its material's extras. In the light of lamps it then shines
+# as three.js shines an OBJ file's part. A material with no such shine has none.
+glb(joinpath(dir, "shiny.glb"), replace(box_text(), "\"roughnessFactor\": 0.5}}" =>
+  "\"roughnessFactor\": 0.5}, \"extras\": {\"blinnPhong\": {\"specular\": [0.5, 0.25, 0], \"shininess\": 12}}}"), box_bytes)
+let shiny = read_gltf(joinpath(dir, "shiny.glb")).look.materials[2], plain = read_gltf(joinpath(dir, "box.glb")).look.materials[2]
+  @test shiny.shine == (0.5f0, 0.25f0, 0f0) && shiny.shininess == 12
+  @test plain.shininess == 0 && shiny.colour == plain.colour
+end
+
+let lit = stl.Lit(Lamps([((0, 0, 1), (1, 1, 1))]), nothing), up = Vec((0f0, 0f0, 1f0)), black = Vec((0f0, 0f0, 0f0)),
+    shine = Vec((0.5f0, 0.5f0, 0.5f0))
+  light(shininess, eye=up) = stl.pixel(lit, black, 0f0, 1f0, black, 1f0, shine, shininess, up, eye, up, up, up, up)
+  # A black part, lit and seen from straight above, shows only its bright spot. That's the shine, a little more at a
+  # slant, times a quarter of how sharp the spot is.
+  slant = exp2(-5.55473f0 - 6.98316f0)
+  bright = (0.5f0 + 0.5f0 * slant) * 0.25f0 * (30f0 / 2 + 1) / Float32(π)
+  expected = stl.filmic(Vec((bright, bright, bright)), 1f0)
+  @test abs(red(light(30f0)) - red(expected)) <= 1 && red(light(30f0)) > 150
+  # A sharper spot is brighter in its middle and dimmer away from it: here, seen from 60° to the side
+  aside = stl.unit(Vec((1.732f0, 0f0, 1f0)))
+  @test red(light(100f0)) > red(light(10f0))
+  @test red(light(100f0, aside)) < red(light(10f0, aside))
+  # The same part with no OBJ file's shine reflects far less
+  @test red(stl.pixel(lit, black, 0f0, 1f0, black, 1f0, black, 0f0, up, up, up, up, up, up)) < red(light(30f0)) ÷ 2
 end

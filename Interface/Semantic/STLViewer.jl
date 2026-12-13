@@ -141,6 +141,133 @@ end
 "The model stands in a studio when its file says nothing of what's round it"
 struct Studio end
 
+"""
+Lamps that are fixed to the model, as a CAD program lights a part. They turn
+with the model, so a side that faces a lamp stays bright, and the shadows that
+its parts cast stay where they fall. The first lamp casts those shadows. There
+is no room round the model to reflect, so a surface shines only where it
+reflects a lamp, and nothing shows behind the model.
+
+Each lamp shines one way, like the Sun: `(way, light)` is the way to the lamp
+in the model's space, which has z up, and the amounts of red, green and blue
+light that it gives. `around` is light that comes from all round. A surface
+gets `sky` too where it faces `up`, and `ground` where it faces away. The
+amounts are the ones that three.js takes, so 1 is a lamp of strength 1 there.
+A surface's light is shown as film shows it, so a bright part keeps its colour.
+
+    STLViewer(path="board.glb", lamps=Lamps([((0.5, -0.6, 0.8), (1.3, 1.25, 1.2))]))
+"""
+struct Lamps
+  lamps::Vector{NTuple{2,Vec}}
+  around::Vec
+  sky::Vec
+  ground::Vec
+  up::Vec
+  exposure::Float32
+end
+
+Lamps(lamps; around=(0, 0, 0), sky=(0, 0, 0), ground=(0, 0, 0), up=(0, 0, 1), exposure=1) =
+  Lamps([(unit(Vec(way)), Vec(light)) for (way, light) in lamps], Vec(around), Vec(sky), Vec(ground), unit(Vec(up)), Float32(exposure))
+
+Base.:(==)(a::Lamps, b::Lamps) = all(getfield(a, f) == getfield(b, f) for f in fieldnames(Lamps))
+Base.hash(l::Lamps, h::UInt) = hash((l.lamps, l.around, l.sky, l.ground, l.up, l.exposure), h)
+
+"""
+What the first lamp of some `Lamps` lights. Seen from the lamp, the model
+covers a grid of cells. Each cell holds how near the lamp the model's surface
+comes there. A point that's further from the lamp than its cell's surface is
+in shadow.
+"""
+struct Shadows
+  across::Vec          # the ways along the grid's rows and down its columns, and towards the lamp
+  down::Vec
+  toward::Vec
+  x0::Float32          # where the grid's first cell starts, along `across` and `down`
+  y0::Float32
+  cell::Float32        # how wide a cell is
+  w::Int
+  h::Int
+  near::Vector{Float32}   # for each cell, a row at a time, how near the lamp the surface comes. -Inf where there's none.
+end
+
+const SHADOW_CELLS = 2048   # cells across the grid's longer side, as three.js's lamps have
+
+"The shadows that `mesh`, a `Mesh`, casts in the light from the way `toward`"
+Shadows(mesh, toward::Vec) = begin
+  helper = abs(toward[3]) < 0.9f0 ? (0f0, 0f0, 1f0) : (1f0, 0f0, 0f0)
+  across = unit(cross(helper, toward))
+  down = cross(toward, across)
+  corners = mesh.corners
+  xs, ys, zs = [dot(across, p) for p in corners], [dot(down, p) for p in corners], [dot(toward, p) for p in corners]
+  x0, x1, y0, y1 = minimum(xs), maximum(xs), minimum(ys), maximum(ys)
+  cell = max(x1 - x0, y1 - y0, 1f-6) / (SHADOW_CELLS - 2)
+  x0, y0 = x0 - cell, y0 - cell   # a cell of room round the model, so that a lookup at its edge reads no surface
+  w, h = ceil(Int, (x1 - x0) / cell) + 2, ceil(Int, (y1 - y0) / cell) + 2
+  near = fill(-Inf32, w * h)
+  @inbounds for t in eachindex(mesh.normals)
+    # Where the corners are in the grid, in cells. In 64 bits, since a long thin triangle's shares are big numbers that nearly cancel.
+    ax, ay, az = (xs[3t-2] - x0) / Float64(cell), (ys[3t-2] - y0) / Float64(cell), Float64(zs[3t-2])
+    bx, by, bz = (xs[3t-1] - x0) / Float64(cell), (ys[3t-1] - y0) / Float64(cell), Float64(zs[3t-1])
+    qx, qy, qz = (xs[3t] - x0) / Float64(cell), (ys[3t] - y0) / Float64(cell), Float64(zs[3t])
+    area = (bx - ax) * (qy - ay) - (qx - ax) * (by - ay)
+    area == 0 && continue
+    k = 1 / area
+    r0, r1 = max(0, ceil(Int, min(ay, by, qy) - 0.5)), min(h - 1, floor(Int, max(ay, by, qy) - 0.5))
+    for row in r0:r1
+      # A cell has the surface if its middle is in the triangle. A cell is far smaller than any part that casts a
+      # shadow. The middles of a row that are in it lie between where the row's line crosses its edges.
+      y = row + 0.5
+      lo, hi = Inf, -Inf
+      for (px, py, sx, sy) in ((ax, ay, bx, by), (bx, by, qx, qy), (qx, qy, ax, ay))
+        (min(py, sy) <= y <= max(py, sy) && py != sy) || continue
+        x = px + (y - py) * (sx - px) / (sy - py)
+        lo, hi = min(lo, x), max(hi, x)
+      end
+      lo > hi && continue
+      for col in max(0, ceil(Int, lo - 0.5)):min(w - 1, floor(Int, hi - 0.5))
+        x = col + 0.5
+        wb = ((qx - x) * (ay - y) - (ax - x) * (qy - y)) * k
+        wc = ((ax - x) * (by - y) - (bx - x) * (ay - y)) * k
+        z = Float32(az + clamp(wb, 0.0, 1.0) * (bz - az) + clamp(wc, 0.0, 1.0) * (qz - az))
+        i = row * w + col + 1
+        z > near[i] && (near[i] = z)
+      end
+    end
+  end
+  Shadows(across, down, toward, x0, y0, cell, w, h, near)
+end
+
+"""
+How much of the lamp's light reaches the point `at`, whose surface faces `n`:
+1 in the open and 0 in shadow. Near a shadow's edge it's a share, from the
+cells round the point, so the edge is soft for a cell or two.
+"""
+@inline function sunlit(s::Shadows, at::Vec, n::Vec)
+  p = at .+ n .* (1.5f0 * s.cell)          # off the surface a little, so that it doesn't shade itself
+  x, y = (dot(s.across, p) - s.x0) / s.cell - 0.5f0, (dot(s.down, p) - s.y0) / s.cell - 0.5f0
+  z = dot(s.toward, p) + 2s.cell
+  c, r = floor(Int, x), floor(Int, y)
+  (1 <= c < s.w - 2 && 1 <= r < s.h - 2) || return 1f0
+  fx, fy = x - c, y - r
+  # The mean of a 3 by 3 block of lookups, each a mix of the four cells round it, adds up to these weights for 4 by 4 cells
+  total = 0f0
+  @inbounds for j in -1:2
+    wy = (j == -1 ? 1 - fy : j == 2 ? fy : 1f0) / 3
+    row = (r + j) * s.w + c + 1
+    for i in -1:2
+      wx = (i == -1 ? 1 - fx : i == 2 ? fx : 1f0) / 3
+      z >= s.near[row+i] && (total += wx * wy)
+    end
+  end
+  total
+end
+
+"Some `Lamps` and the shadows that a model casts in their light"
+struct Lit
+  lamps::Lamps
+  shadows::Union{Nothing,Shadows}
+end
+
 "The place in a square sky of the way `d`: two numbers from 0 to 1"
 @inline square(d::Vec) = begin
   k = 1 / (abs(d[1]) + abs(d[2]) + abs(d[3]))
@@ -231,7 +358,8 @@ readable(paint::GLTF.Paint, textures) = 1 <= paint.image <= length(textures) && 
 "`m` without the pictures that couldn't be read"
 readable(m::GLTF.Material, textures) = begin
   ok(p) = readable(p, textures)
-  GLTF.Material(m.colour, m.metal, m.rough, m.glow, ok(m.base), ok(m.surface), ok(m.glowing), ok(m.shade), m.shading, ok(m.bumps), m.bumpy, m.set)
+  GLTF.Material(m.colour, m.metal, m.rough, m.glow, ok(m.base), ok(m.surface), ok(m.glowing), ok(m.shade), m.shading, ok(m.bumps), m.bumpy, m.set,
+                m.shine, m.shininess)
 end
 
 "`look` for only the triangles `kept` of its model"
@@ -472,7 +600,8 @@ mutable struct Picture
   which::Vector{Int32}       # for a model with materials: the triangle that shows at each pixel, or 0 where there's none
   glow::Ptr{Skia.sk_image_t} # the accent colour over the parts that are lit, to draw over `image`
   glow_of::Any               # what `glow` shows: the picture it's for, the nodes that are lit, and the colour
-  Picture() = finalizer(p -> (release!(p); unlit!(p)), new(C_NULL, nothing, UInt32[], Float32[], Int32[], C_NULL, nothing))
+  shadows::Any               # the model, the way to the lamp, and the `Shadows` that the model casts in its light, or nothing
+  Picture() = finalizer(p -> (release!(p); unlit!(p)), new(C_NULL, nothing, UInt32[], Float32[], Int32[], C_NULL, nothing, nothing))
 end
 
 release!(p::Picture) = (p.image == C_NULL || Skia.sk_image_unref(p.image); p.image = C_NULL; nothing)
@@ -724,6 +853,79 @@ end
   glimpse(blurred, ray) .* shade .+ s.sunlight .* (SUNLIGHT * GLARE / LAMP * (LAMP_SIZE / wide) * exp((dot(ray, s.sun) - 1) / wide))
 end
 
+"""
+The colour of a pixel whose surface faces `n`, `at` the point `at`, in the light
+of the studio or the sky. `to_eye` is the way from the point to the eye, and
+`shade` how much of the light from all round reaches the point.
+"""
+@inline pixel(around::Union{Studio,Sky}, colour::Vec, metal::Float32, rough::Float32, glow::Vec, shade::Float32,
+              shine::Vec, shininess::Float32, n::Vec, to_eye::Vec, at::Vec, up::Vec, lamp::Vec, weak::Vec) = begin
+  facing = max(dot(n, to_eye), 1f-3)
+  ray = n .* 2facing .- to_eye   # the way that light comes from to reach the eye off the surface
+  fallen = falls_on(around, n, shade, up, lamp, weak)
+  seen = seen_in(around, ray, rough, shade, up, lamp)
+  own, extra = reflected(rough, facing)
+  mirror = colour .* metal .+ 0.04f0 * (1 - metal)   # the colour that the surface reflects in
+  shown(colour .* (1 - metal) .* fallen .+ (mirror .* own .+ extra) .* seen .+ glow)
+end
+
+"""
+The colour of a pixel in the light of lamps that are fixed to the model. A
+surface shows its own colour in the light that falls on it. It shines where it
+reflects a lamp: a smooth one in a small bright spot, a rough one dimly over a
+wide patch. The sums are three.js's for its standard material, and for its
+Phong material when the part keeps the `shine` of an OBJ file.
+"""
+@inline function pixel(l::Lit, colour::Vec, metal::Float32, rough::Float32, glow::Vec, shade::Float32,
+                       shine::Vec, shininess::Float32, n::Vec, to_eye::Vec, at::Vec, up::Vec, lamp::Vec, weak::Vec)
+  lamps = l.lamps
+  phong = shininess > 0
+  phong && (metal = 0f0)
+  own = colour .* (1 - metal) ./ Float32(π)          # the share of the light that falls on it that the surface sends to the eye
+  mirror = phong ? shine : colour .* metal .+ 0.04f0 * (1 - metal)    # the colour that it reflects in, looked at straight on
+  a = max(rough, 0.0525f0)^2
+  a2 = a * a
+  nv = max(dot(n, to_eye), 1f-4)
+  sky = lamps.ground .+ (lamps.sky .- lamps.ground) .* (0.5f0 + 0.5f0 * dot(n, lamps.up))
+  total = (lamps.around .+ sky) .* own .* shade
+  @inbounds for k in eachindex(lamps.lamps)
+    way, light = lamps.lamps[k]
+    nl = dot(n, way)
+    nl > 0 || continue
+    k == 1 && l.shadows !== nothing && (nl *= sunlit(l.shadows, at, n))
+    nl > 0 || continue
+    half = unit(way .+ to_eye, n)
+    nh, vh = max(dot(n, half), 0f0), max(dot(to_eye, half), 0f0)
+    # How much more the surface reflects at a shallow angle, how much of it isn't hidden by its own roughness, and how its bumps face
+    edge = exp2((-5.55473f0 * vh - 6.98316f0) * vh)
+    fresnel = mirror .+ (1 .- mirror) .* edge
+    if phong
+      # Phong's spot, as sharp as `shininess`. Phong doesn't work out how much of it the bumps hide. It takes a quarter.
+      total = total .+ light .* nl .* (own .+ fresnel .* (0.25f0 * (shininess / 2 + 1) / Float32(π) * nh^shininess))
+    else
+      hidden = 0.5f0 / max(nl * sqrt(a2 + (1 - a2) * nv * nv) + nv * sqrt(a2 + (1 - a2) * nl * nl), 1f-6)
+      spread = a2 / (Float32(π) * (nh * nh * (a2 - 1) + 1)^2)
+      total = total .+ light .* nl .* (own .+ fresnel .* (hidden * spread))
+    end
+  end
+  filmic(total .+ glow, lamps.exposure)
+end
+
+"""
+0xAARRGGBB for the amounts of red, green and blue light `c`, as film shows
+them: the curve that three.js calls ACES Filmic. Bright light goes towards
+white gradually, and a dark colour gets a little more contrast.
+"""
+@inline filmic(c::Vec, exposure::Float32) = begin
+  r, g, b = c .* (exposure / 0.6f0)
+  x = (0.59719f0r + 0.35458f0g + 0.04823f0b, 0.07600f0r + 0.90834f0g + 0.01566f0b, 0.02840f0r + 0.13383f0g + 0.83777f0b)
+  y = map(v -> (v * (v + 0.0245786f0) - 0.000090537f0) / (v * (0.983729f0v + 0.4329510f0) + 0.238081f0), x)
+  out = (1.60475f0y[1] - 0.53108f0y[2] - 0.07367f0y[3], -0.10208f0y[1] + 1.10813f0y[2] - 0.00605f0y[3],
+         -0.00327f0y[1] - 0.07276f0y[2] + 1.07602f0y[3])
+  screen(x) = @inbounds SCREEN[round(Int, clamp(x, 0f0, 1f0) * STEPS)+1]
+  0xff000000 | screen(out[1]) << 16 | screen(out[2]) << 8 | screen(out[3])
+end
+
 const SUNLIGHT = 0.3f0   # how bright a surface that faces the file's light is, for each unit of that light
 const SKY_VIEW = 40.0    # degrees of the sky that show behind the model, from the top of the view to the bottom
 
@@ -870,23 +1072,46 @@ function shade!(pixels::Vector{UInt32}, which::Vector{Int32}, w::Int, rows::Unit
       end
     end
     rough, metal = clamp(rough, 0.04f0, 1f0), clamp(metal, 0f0, 1f0)
-    to_eye = unit(eye .- at, near)
-    facing = max(dot(n, to_eye), 1f-3)
-    ray = n .* 2facing .- to_eye   # the way that light comes from to reach the eye off the surface
-    fallen = falls_on(around, n, shade, up, lamp, weak)
-    seen = seen_in(around, ray, rough, shade, up, lamp)
-    own, extra = reflected(rough, facing)
-    mirror = colour .* metal .+ 0.04f0 * (1 - metal)   # the colour that the surface reflects in
-    pixels[i] = shown(colour .* (1 - metal) .* fallen .+ (mirror .* own .+ extra) .* seen .+ glow)
+    # Where the pixel's line of sight meets the triangle's plane. Beside a triangle that's thinner than a pixel,
+    # the shares of its corners can put `at` far off, but this point stays beside the triangle.
+    sightline = right .* ((x - cx) / focal) .+ up .* ((cy - y) / focal) .- near
+    across = dot(flat, sightline)
+    on = abs(across) > 1f-6 ? eye .+ sightline .* (dot(flat, a .- eye) / across) : at
+    pixels[i] = pixel(around, colour, metal, rough, glow, shade, m.shine, m.shininess, n, unit(eye .- on, near), on, up, lamp, weak)
   end
   pixels
 end
 
-"Draw `mesh`, which has materials, as `render!` draws one that has none"
-render!(p::Picture, w::Int, h::Int, mesh::Mesh, look::Look, sight, focal::Float32, cx::Float32, cy::Float32) = begin
+"""
+Draw `mesh`, which has materials, as `render!` draws one that has none. It
+stands in the light of `lamps` if they're given, unless its file has a sky.
+`caster` is the model whose shadows fall in their light: the full model, when
+`mesh` is its rougher copy.
+"""
+render!(p::Picture, w::Int, h::Int, mesh::Mesh, look::Look, sight, focal::Float32, cx::Float32, cy::Float32;
+        lamps::Union{Nothing,Lamps}=nothing, caster::Mesh=mesh) = begin
   length(p.which) == w * h || (p.which = Vector{Int32}(undef, w * h))
   see!(p.which, p.depth, w, h, mesh, sight, focal, cx, cy)
-  light!(p.pixels, p.which, w, h, mesh, look, something(look.sky, Studio()), sight, focal, cx, cy)
+  around = look.sky !== nothing ? look.sky : lamps === nothing ? Studio() : Lit(lamps, shadows!(p, caster, lamps))
+  light!(p.pixels, p.which, w, h, mesh, look, around, sight, focal, cx, cy)
+end
+
+"The shadows that `mesh` casts in the light of the first of `lamps`. They're kept, since they change only when the model does."
+shadows!(p::Picture, mesh::Mesh, lamps::Lamps) = begin
+  isempty(lamps.lamps) && return nothing
+  way = first(lamps.lamps)[1]
+  p.shadows isa Tuple && p.shadows[1] === mesh && p.shadows[2] == way && return p.shadows[3]
+  s = Shadows(mesh, way)
+  p.shadows = (mesh, way, s)
+  s
+end
+
+"Leave the pixels that show no triangle clear, so that what's under the viewer shows there"
+behind!(pixels::Vector{UInt32}, which::Vector{Int32}, w::Int, h::Int, ::Lit, sight) = begin
+  @inbounds for i in eachindex(pixels)
+    which[i] == 0 && (pixels[i] = 0x00000000)
+  end
+  pixels
 end
 
 "Give each pixel its colour: the model's where `see!` found a triangle, and what's behind the model where it found none"
@@ -996,6 +1221,7 @@ const SMALLEST, BIGGEST = 0.4, 60.0
   given::Bool = false                 # its model was given with `show!`, and isn't read from the file at `path`
   foot::Bool = true                   # the line under the model shows, with the file's name, the count of triangles and the size
   lit::Any = nothing                  # a function of a glTF file's node, as its JSON gives it: true for each node whose parts show in the accent colour
+  lamps::Union{Nothing,Lamps} = nothing   # lamps fixed to the model, in place of the studio, for a model with materials
   # What it remembers between frames
   model::Any = nothing                # the Mesh of the file, or a sentence that says why there isn't one
   rough::Any = nothing                # a Mesh with fewer triangles to draw while a big model turns, or nothing for a small one
@@ -1098,7 +1324,7 @@ draw(ctx, size, ui::ConcreteRect, v::STLViewer) = begin
   p = v.picture
   # A model with materials has its own colours
   colour = look === nothing ? convert(RGB{Float32}, v.color) : RGB{Float32}(0, 0, 0)
-  of = (mesh, v.turn, v.tilt, v.zoom, v.shift, colour, w, h)
+  of = (mesh, v.turn, v.tilt, v.zoom, v.shift, colour, v.lamps, w, h)
   focal = Float32(FIT * min(w, h) * v.zoom) * sqrt(EYE^2 - 1)
   cx, cy = Float32(w / 2 + v.shift[1] * detail), Float32(h / 2 + v.shift[2] * detail)
   if p.of != of
@@ -1106,7 +1332,7 @@ draw(ctx, size, ui::ConcreteRect, v::STLViewer) = begin
     if look === nothing
       render!(p.pixels, p.depth, w, h, mesh, sight(v.turn, v.tilt), focal, cx, cy, (colour.r, colour.g, colour.b))
     else
-      render!(p, w, h, mesh, look, sight(v.turn, v.tilt), focal, cx, cy)
+      render!(p, w, h, mesh, look, sight(v.turn, v.tilt), focal, cx, cy; lamps=v.lamps, caster=v.model)
     end
     release!(p)
     info = Ref(Skia.sk_image_info_t(C_NULL, Skia.SK_COLOR_TYPE_BGRA_8888, Skia.SK_ALPHA_TYPE_PREMUL, w, h))
@@ -1336,4 +1562,4 @@ onkey(v::STLViewer, ::KeyPress{Keys.right}) = (turn!(v, 10, 0); handled)
 onkey(v::STLViewer, ::KeyPress{Keys.up}) = (turn!(v, 0, 10); handled)
 onkey(v::STLViewer, ::KeyPress{Keys.down}) = (turn!(v, 0, -10); handled)
 
-export STLViewer, Mesh, read_stl, read_3mf, read_gltf, read_model, show!, fit_model!
+export STLViewer, Lamps, Mesh, read_stl, read_3mf, read_gltf, read_model, show!, fit_model!

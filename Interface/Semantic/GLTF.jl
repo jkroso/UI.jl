@@ -297,6 +297,11 @@ const BARE = Paint(0, 0, 0)
 """
 What a part of the model is made of. A number here is for all of the part. A
 picture gives a number for each point, and the two are multiplied.
+
+A part that came from an OBJ file can keep that file's shine: its `extras` give
+`{"blinnPhong": {"specular": [r, g, b], "shininess": n}}`, as the file's `Ks`
+and `Ns` say. In the light of lamps it then shines as three.js shines an OBJ
+file's part, and `metal` and `rough` count only in a studio or under a sky.
 """
 struct Material
   colour::Vec       # of the surface, as amounts of light from 0 to 1, not as a screen's numbers
@@ -311,7 +316,12 @@ struct Material
   bumps::Paint      # which way each point faces, for dents and scratches that the triangles don't have
   bumpy::Float32    # how deep those are
   set::Int          # which of the part's sets of places in the pictures to use, counted from 0
+  shine::Vec        # the colour of the shine of a part from an OBJ file
+  shininess::Float32   # how small and sharp its bright spots are: 0 for a part that has no such shine
 end
+
+Material(colour, metal, rough, glow, base, surface, glowing, shade, shading, bumps, bumpy, set) =
+  Material(colour, metal, rough, glow, base, surface, glowing, shade, shading, bumps, bumpy, set, (0f0, 0f0, 0f0), 0f0)
 
 const WRAPS = Dict(10497 => 0, 33071 => 1, 33648 => 2)
 
@@ -344,11 +354,13 @@ Material(f::File, m) = begin
   strength = Float32(get(under(more, "KHR_materials_emissive_strength"), "emissiveStrength", 1))
   # The part has one set of places for all its pictures here: the set that its first picture names
   first_paint = something((t for t in (base, surface, bumps, shade, glowing) if t isa Dict)..., NONE)
+  phong = under(under(m, "extras"), "blinnPhong")
   Material(vec3(colour), Float32(metal), Float32(rough), vec3(get(m, "emissiveFactor", [0, 0, 0])) .* strength,
            paint(f, base), paint(f, surface), paint(f, glowing),
            paint(f, shade), shade isa Dict ? Float32(get(shade, "strength", 1)) : 1f0,
            paint(f, bumps), bumps isa Dict ? Float32(get(bumps, "scale", 1)) : 1f0,
-           Int(get(first_paint, "texCoord", 0)))
+           Int(get(first_paint, "texCoord", 0)),
+           vec3(get(phong, "specular", [0, 0, 0])), isempty(phong) ? 0f0 : max(Float32(get(phong, "shininess", 30)), 1f-4))
 end
 
 "The bytes of picture `n` of the file, a PNG or a JPEG, or none if they can't be found"
