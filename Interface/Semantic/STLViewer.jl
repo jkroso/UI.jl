@@ -1,4 +1,4 @@
-@use "github.com/jkroso/Prospects.jl" @def
+@use "github.com/jkroso/Prospects.jl" @def Field
 @use "github.com/jkroso/MiniFB.jl" Keys KeyPress KeyRelease MouseMove onkey onmouse onscroll flt
 @use "github.com/jkroso/MiniFB.jl/skia" gpus srgb
 @use Skia
@@ -624,29 +624,68 @@ end
 release!(p::Picture) = (p.image == C_NULL || Skia.sk_image_unref(p.image); p.image = C_NULL; nothing)
 unlit!(p::Picture) = (p.glow == C_NULL || Skia.sk_image_unref(p.glow); p.glow = C_NULL; p.glow_of = nothing; nothing)
 
-"""
-The three axes of the eye, in the model's space: right, up and towards the eye.
-`turn` is how far the model is turned round its upright axis, which is z in an
-STL file. `tilt` is how far above the model the eye is. Both are in degrees.
-"""
-sight(turn, tilt) = begin
-  s, c = Float32.(sincosd(turn))
-  st, ct = Float32.(sincosd(tilt))
-  right = (c, -s, 0f0)
-  back = (s, c, 0f0)   # the way the eye looks, before it's tilted
-  up = (0f0, 0f0, 1f0)
-  (right, ct .* up .+ st .* back, st .* up .- ct .* back)
+const Quat = NTuple{4,Float64}
+
+"Normalise a unit quaternion `q` with a canonical sign so `q` and `-q` compare equal"
+qnorm((w, x, y, z)::Quat)::Quat = begin
+  n = sqrt(w * w + x * x + y * y + z * z)
+  n > 0 || return (1.0, 0.0, 0.0, 0.0)
+  w, x, y, z = w / n, x / n, y / n, z / n
+  flip = w < 0 || (w == 0 && (x < 0 || (x == 0 && (y < 0 || (y == 0 && z < 0)))))
+  flip ? (-w, -x, -y, -z) : (w, x, y, z)
+end
+
+"Hamilton product of two quaternions"
+qmul((aw, ax, ay, az)::Quat, (bw, bx, by, bz)::Quat)::Quat =
+  (aw * bw - ax * bx - ay * by - az * bz,
+   aw * bx + ax * bw + ay * bz - az * by,
+   aw * by - ax * bz + ay * bw + az * bx,
+   aw * bz + ax * by - ay * bx + az * bw)
+
+"Unit quaternion for a rotation of `deg` degrees round the unit axis `(ax, ay, az)`"
+qaxis((ax, ay, az)::NTuple{3,Float64}, deg::Real)::Quat = begin
+  s, c = sincosd(Float64(deg) / 2)
+  qnorm((c, ax * s, ay * s, az * s))
 end
 
 """
-The eye that's turned by `turn` and tilted by `tilt`, `far` from the plane
+The unit quaternion for the level view turned by `turn` degrees round z and
+tilted by `tilt` degrees above the model. At `(0, 0)` the eye's axes are
+`right = (1, 0, 0)`, `up = (0, 0, 1)` and `near = (0, -1, 0)`.
+"""
+orient(turn::Real, tilt::Real)::Quat =
+  qnorm(qmul(qaxis((0.0, 0.0, 1.0), -Float64(turn)), qaxis((1.0, 0.0, 0.0), -Float64(tilt))))
+
+"Spherical `(turn, tilt)` degrees of the eye direction of `q`, keeping `fallback` for `turn` at the poles"
+angles((w, x, y, z)::Quat, fallback::Float64=0.0) = begin
+  nx, ny, nz = 2 * (w * z - x * y), 2 * (x * x + z * z) - 1, -2 * (y * z + w * x)
+  tilt = asind(clamp(nz, -1.0, 1.0))
+  turn = hypot(nx, ny) > 1e-6 ? mod(atand(-nx, -ny), 360.0) : fallback
+  (turn, tilt)
+end
+
+"""
+The three axes of the eye, in the model's space: right, up and towards the eye.
+`q` turns the reference frame `right = (1, 0, 0)`, `up = (0, 0, 1)`, `near = (0, -1, 0)`.
+"""
+sight((w, x, y, z)::Quat) = begin
+  right = Vec((1 - 2 * (y * y + z * z), 2 * (x * y + w * z), 2 * (x * z - w * y)))
+  up = Vec((2 * (x * z + w * y), 2 * (y * z - w * x), 1 - 2 * (x * x + y * y)))
+  near = Vec((2 * (w * z - x * y), 2 * (x * x + z * z) - 1, -2 * (y * z + w * x)))
+  (right, up, near)
+end
+sight(turn::Real, tilt::Real) = sight(orient(turn, tilt))
+
+"""
+The eye with orientation `q` (or `turn` and `tilt`), `far` from the plane
 through the model's middle that faces it, and looking at the point `aim` of that
 plane: its three axes and where it is, all in the model's space.
 """
-eye_at(turn, tilt, far, aim::Vec=(0f0, 0f0, 0f0)) = begin
-  right, up, near = sight(turn, tilt)
+eye_at(q::Quat, far, aim::Vec=(0f0, 0f0, 0f0)) = begin
+  right, up, near = sight(q)
   (right, up, near, aim .+ near .* Float32(far))
 end
+eye_at(turn::Real, tilt::Real, far, aim::Vec=(0f0, 0f0, 0f0)) = eye_at(orient(turn, tilt), far, aim)
 
 """
 Where each corner of the triangle `a`, `b`, `c` shows in the picture, and 1 ÷
@@ -1405,8 +1444,9 @@ const SMALLEST, BIGGEST = 0.4, 60.0
 
 @def mutable struct STLViewer <: SemanticUI
   path::String = ""
-  turn::Float64 = 35.0                # degrees round the model's upright axis
-  tilt::Float64 = 22.0                # degrees the eye is above the model. At 90 it looks straight down.
+  turn::Float64 = 35.0                # degrees round the model's upright axis (for level views and code that sets it)
+  tilt::Float64 = 22.0                # degrees the eye is above the model (for level views and code that sets it)
+  orient::Union{Nothing,Quat} = nothing   # unit quaternion of the eye's orientation; nothing until first read, when it's made from turn and tilt
   zoom::Float64 = 1.0                 # the eye is HOME ÷ zoom from `focus`. At 1, with `focus` the model's middle, the whole model fits in the view however it's turned.
   focus::Vec = (0f0, 0f0, 0f0)        # the point of the model that the eye looks at, which shows in the middle of the view
   height::px = 340px                  # of the view. The viewer is as wide as it's given room for.
@@ -1434,8 +1474,40 @@ const SMALLEST, BIGGEST = 0.4, 60.0
   picture::Picture = Picture()
   drawers::IdDict{Any,STLGL.Drawer} = IdDict{Any,STLGL.Drawer}()   # GPU drawers per OpenGL context
   kept::Bool = false                  # true once finalizer is registered to free GPU drawers
-  last_gl::Any = nothing              # (ctx, drawer, turn, tilt, zoom, focus, w, h) for GPU depth picking
+  last_gl::Any = nothing              # (ctx, drawer, orient, zoom, focus, w, h) for GPU depth picking
   on_gpu::Bool = false                # true when drawing on the graphics card (full res while orbiting)
+end
+
+"The unit quaternion of `v`'s eye orientation, made from `v.turn` and `v.tilt` on first use"
+orient_of(v::STLViewer)::Quat = begin
+  q = getfield(v, :orient)
+  q === nothing || return q
+  q = orient(getfield(v, :turn), getfield(v, :tilt))
+  setfield!(v, :orient, q)
+  q
+end
+
+Base.setproperty!(v::STLViewer, ::Field{:turn}, x) = begin
+  t = Float64(x)
+  setfield!(v, :turn, t)
+  setfield!(v, :orient, orient(t, getfield(v, :tilt)))
+  t
+end
+
+Base.setproperty!(v::STLViewer, ::Field{:tilt}, x) = begin
+  t = Float64(x)
+  setfield!(v, :tilt, t)
+  setfield!(v, :orient, orient(getfield(v, :turn), t))
+  t
+end
+
+Base.setproperty!(v::STLViewer, ::Field{:orient}, q::Quat) = begin
+  u = qnorm(q)
+  setfield!(v, :orient, u)
+  turn, tilt = angles(u, getfield(v, :turn))
+  setfield!(v, :turn, turn)
+  setfield!(v, :tilt, tilt)
+  u
 end
 
 # --- OpenGL context & GPU drawer lifecycle -------------------------------------
@@ -1496,7 +1568,8 @@ on_card(v::STLViewer, g, t, w::Int, h::Int, detail::Real) = begin
   lit_ids = lit === nothing ? nothing : findall(lit)
   accent = convert(RGB{Float32}, t.accent)
   edge = max(1, round(Int, GLOW_LINE * detail))
-  of = (mesh, v.turn, v.tilt, v.zoom, v.focus, colour, v.lamps, w, h, lit_ids, accent, edge)
+  q = orient_of(v)
+  of = (mesh, q, v.zoom, v.focus, colour, v.lamps, w, h, lit_ids, accent, edge)
   changed = d.of != of || d.size != (w, h)
   if changed
     focal = Float32(lens(min(w, h)))
@@ -1505,7 +1578,7 @@ on_card(v::STLViewer, g, t, w::Int, h::Int, detail::Real) = begin
                   KEY_LIGHT, FILL_LIGHT, SKY_VIEW, lit_ids, (accent.r, accent.g, accent.b), edge, of)
     Skia.gr_direct_context_reset(g.context)
   end
-  v.last_gl = (ctx, d, v.turn, v.tilt, v.zoom, v.focus, w, h)
+  v.last_gl = (ctx, d, q, v.zoom, v.focus, w, h)
   info = Ref(Skia.gr_gl_framebufferinfo_t(d.one, 0x8058, false))   # 0x8058 is GL_RGBA8
   target = Skia.gr_backendrendertarget_new_gl(Cint(w), Cint(h), Cint(0), Cint(0), info)
   surface = Skia.sk_surface_new_backend_render_target(g.context, target, Skia.GR_SURFACE_ORIGIN_BOTTOM_LEFT,
@@ -1597,8 +1670,8 @@ describe(v::STLViewer) = begin
   model = load!(v)
   if v.home === nothing
     # A file with a camera starts as the camera sees it, unless the viewer was made with a view of its own
-    model isa Mesh && model.seen !== nothing && (v.turn, v.tilt, v.zoom) == (35.0, 22.0, 1.0) && ((v.turn, v.tilt, v.zoom) = model.seen)
-    v.home = (v.turn, v.tilt, v.zoom, v.focus)
+    model isa Mesh && model.seen !== nothing && getfield(v, :orient) === nothing && (v.turn, v.tilt, v.zoom) == (35.0, 22.0, 1.0) && ((v.turn, v.tilt, v.zoom) = model.seen)
+    v.home = (orient_of(v), v.turn, v.tilt, v.zoom, v.focus)
   end
   # A model that has just stopped needs one more frame, to draw it in full
   (turning(v) || sketched(v)) && redraw_in!(v, SETTLE / 2)
@@ -1658,7 +1731,7 @@ draw(ctx, size, ui::ConcreteRect, v::STLViewer) = begin
   p = v.picture
   # A model with materials has its own colours
   colour = look === nothing ? convert(RGB{Float32}, v.color) : RGB{Float32}(0, 0, 0)
-  of = (mesh, v.turn, v.tilt, v.zoom, v.focus, colour, v.lamps, w, h)
+  of = (mesh, orient_of(v), v.zoom, v.focus, colour, v.lamps, w, h)
   focal, cx, cy = Float32(lens(min(w, h))), Float32(w / 2), Float32(h / 2)
   eye = eye_of(v)
   if p.of != of
@@ -1717,7 +1790,7 @@ breadth(area) = min(area.width.value, area.height.value)
 
 "The eye of `v`: its three axes and where it is, all in the model's space"
 eye_of(v::STLViewer) = begin
-  right, up, near = sight(v.turn, v.tilt)
+  right, up, near = sight(orient_of(v))
   (right, up, near, v.focus .+ near .* Float32(HOME / v.zoom))
 end
 
@@ -1733,7 +1806,7 @@ Put the eye at `eye`, with the axes of `v`. The point it looks at is as far in
 front of it as `zoom` says.
 """
 put_eye!(v::STLViewer, eye::Vec) = begin
-  _, _, near = sight(v.turn, v.tilt)
+  _, _, near = sight(orient_of(v))
   v.focus = eye .- near .* Float32(HOME / v.zoom)
   v
 end
@@ -1761,7 +1834,7 @@ fit_model!(v::STLViewer, w, h; insets=(0.0, 0.0, 0.0, 0.0), margin=16.0) = begin
     aim!(v, (width=Float64(w) * px, height=Float64(h) * px), (0f0, 0f0, 0f0), middle)
     return moved!(v)
   end
-  across, up, near = sight(v.turn, v.tilt)
+  across, up, near = sight(orient_of(v))
   f = lens(min(w, h))
   # The room's left and top, and its right and bottom, in px from the middle of the view
   lo, hi = middle .- room ./ 2, middle .+ room ./ 2
@@ -1814,10 +1887,11 @@ from the middle of the view, or nothing if it shows none there, or if it's not
 a picture of the model as it's turned now.
 """
 depth_at(v::STLViewer, area, at) = begin
+  q = orient_of(v)
   gl = v.last_gl
   if gl !== nothing
-    ctx, d, turn, tilt, zoom, focus, w, h = gl
-    (turn, tilt, zoom, focus) == (v.turn, v.tilt, v.zoom, v.focus) || return nothing
+    ctx, d, gq, zoom, focus, w, h = gl
+    (gq, zoom, focus) == (q, v.zoom, v.focus) || return nothing
     col = floor(Int, (at[1] / area.width.value + 0.5) * w)
     row = floor(Int, (at[2] / area.height.value + 0.5) * h)
     (0 <= col < w && 0 <= row < h) || return nothing
@@ -1828,7 +1902,7 @@ depth_at(v::STLViewer, area, at) = begin
     end
   end
   p = v.picture
-  (p.of isa Tuple && p.of[2:5] == (v.turn, v.tilt, v.zoom, v.focus)) || return nothing
+  (p.of isa Tuple && p.of[2:4] == (q, v.zoom, v.focus)) || return nothing
   w, h = p.of[end-1], p.of[end]
   col, row = floor(Int, (at[1] / area.width.value + 0.5) * w), floor(Int, (at[2] / area.height.value + 0.5) * h)
   (0 <= col < w && 0 <= row < h && p.depth[row*w+col+1] > 0) ? 1 / Float64(p.depth[row*w+col+1]) : nothing
@@ -1873,17 +1947,21 @@ aim!(v::STLViewer, area, p::Vec, at) = begin
   put_eye!(v, eye .+ right .* Float32((now[1] - at[1]) * ahead / f) .- up .* Float32((now[2] - at[2]) * ahead / f))
 end
 
-"Turn the model by `turn` degrees and tilt it by `tilt`, round the point `pivot`, which stays where it shows"
+"Turn the model by `turn` degrees round the view's up axis and `tilt` degrees round its right axis, round `pivot`, which stays where it shows"
 turn!(v::STLViewer, turn, tilt, pivot::Vec) = begin
   area = stage(v)
-  right, up, near, eye = eye_of(v)
+  _, _, near, eye = eye_of(v)
   was = area === nothing ? nothing : place(v, area, pivot)
   ahead = dot(near, eye .- pivot)
-  v.turn = mod(v.turn + turn, 360)
-  v.tilt = clamp(v.tilt + tilt, -90, 90)
+  angle = hypot(turn, tilt)
+  if angle > 0
+    # In reference camera space, right₀ = (1, 0, 0) and up₀ = (0, 0, 1)
+    dq = qaxis((-Float64(tilt) / angle, 0.0, -Float64(turn) / angle), angle)
+    v.orient = qmul(orient_of(v), dq)
+  end
   if was !== nothing && ahead > NEAR
     # The eye goes round the pivot, as far in front of it as it was, and then across so that it shows where it did
-    _, _, near = sight(v.turn, v.tilt)
+    _, _, near = sight(orient_of(v))
     put_eye!(v, pivot .+ near .* ahead)
     aim!(v, area, pivot, was)
   end
@@ -1906,14 +1984,15 @@ zoom!(v::STLViewer, by, at) = begin
   if area !== nothing
     m = from_middle(area, at)
     # The part under the mouse is the same one as at the last zoom while the mouse and the eye haven't moved since
-    p = v.anchor !== nothing && v.anchor[1] == (m, v.turn, v.tilt, v.zoom, v.focus) ? v.anchor[2] : point(v, area, m)
+    q = orient_of(v)
+    p = v.anchor !== nothing && v.anchor[1] == (m, q, v.zoom, v.focus) ? v.anchor[2] : point(v, area, m)
     _, _, _, eye = eye_of(v)
     grow = new / v.zoom
     v.zoom = new
     put_eye!(v, p .+ (eye .- p) .* Float32(1 / grow))
     # The sums leave the part a hair from the mouse. This puts it back under it.
     aim!(v, area, p, m)
-    v.anchor = ((m, v.turn, v.tilt, v.zoom, v.focus), p)
+    v.anchor = ((m, q, v.zoom, v.focus), p)
   end
   v.zoom = new
   moved!(v)
@@ -1932,7 +2011,7 @@ pan!(v::STLViewer, by) = begin
   aim!(v, area, v.pivot, (was[1] + by[1], was[2] + by[2]))
   if dot(v.focus, v.focus) > 1
     # Back across the view to the edge of the ball
-    _, _, near = sight(v.turn, v.tilt)
+    _, _, near = sight(orient_of(v))
     deep = dot(near, v.focus)
     across = v.focus .- near .* deep
     room = sqrt(max(0f0, 1 - deep^2) / dot(across, across))
@@ -1946,7 +2025,14 @@ end
 cursor(::STLViewer) = :hand
 
 "Show the model as it was at first"
-reset!(v::STLViewer) = ((v.turn, v.tilt, v.zoom, v.focus) = v.home; moved!(v))
+reset!(v::STLViewer) = begin
+  q, turn, tilt, zoom, focus = v.home
+  setfield!(v, :orient, q)
+  setfield!(v, :turn, turn)
+  setfield!(v, :tilt, tilt)
+  v.zoom, v.focus = zoom, focus
+  moved!(v)
+end
 
 onkey(v::STLViewer, e::KeyPress{Keys.mouse_left}) = begin
   focus(v)
@@ -1989,7 +2075,7 @@ held(w) = w.keys & MODIFIERS
 
 const TURN = 0.25   # degrees that a drag turns the model for each px that the mouse moves
 
-# A drag turns the model: a quarter of a degree for each px. Up and down tilt it, as far as the top and the underside.
+# A drag turns the model freely round the view's up and right axes: a quarter of a degree for each px.
 # With ⇧ held, or with the middle button, a drag moves the model across the view, as far as the mouse moves.
 onmouse(v::STLViewer, e::MouseMove) = begin
   now = time()   # before the model turns, since turning takes time too
@@ -2042,7 +2128,7 @@ moved_by!(v::STLViewer, now, dx, dy) = begin
 end
 
 "What a coast changes: how the model is turned, or for one that moves it across the view, the point that the eye looks at"
-pose(v::STLViewer) = v.pans ? v.focus : (v.turn, v.tilt)
+pose(v::STLViewer) = v.pans ? v.focus : orient_of(v)
 
 "Let go of the model at `now`. If the mouse still moved, the model goes on as fast as the drag's last moves moved it."
 let_go!(v::STLViewer, now) = begin
@@ -2083,8 +2169,6 @@ coast!(v::STLViewer, now) = begin
     end
   else
     turn!(v, TURN * dx, TURN * dy, v.pivot)
-    # At the top or the underside, the model can tilt no further, so it only turns
-    abs(v.tilt) >= 90 && sign(speed[2]) == sign(v.tilt) && (speed = (speed[1], 0.0))
   end
   if hypot(speed...) < STOPPED
     v.coast = (0.0, 0.0)

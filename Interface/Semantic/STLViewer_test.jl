@@ -182,21 +182,22 @@ let v = STLViewer(joinpath(dir, "box.stl")),
   @test p.pixels[(ph ÷ 2) * pw + pw ÷ 2] >> 24 == 0xff
   @test p.pixels[1] == p.pixels[end] == 0
 
-  # A drag to the right turns the model, a quarter of a degree for each px, and a drag down tilts it
-  turn, tilt, was = v.turn, v.tilt, copy(p.pixels)
+  # A drag turns the model round the view's up and right axes, a quarter of a degree for each px
+  q0, turn, tilt, was = stl.orient_of(v), v.turn, v.tilt, copy(p.pixels)
   at = move!(w, v)
   w.keys |= Keys.mouse_left
   onkey(w, KeyPress{Keys.mouse_left}(0, w))
   move!(w, (at[1] + 40px, at[2] + 20px))
   w.keys ⊻= Keys.mouse_left
   onkey(w, KeyRelease{Keys.mouse_left}(0, w))
-  @test v.turn ≈ turn + 10
-  @test v.tilt ≈ tilt + 5
+  step = hypot(10.0, 5.0)
+  expected = stl.qnorm(stl.qmul(q0, stl.qaxis((-5.0 / step, 0.0, -10.0 / step), step)))
+  @test all(isapprox.(stl.orient_of(v), expected, atol=1e-12))
   # ... and the picture changes with it
   @test v.picture.pixels != was
   # The mouse doesn't turn it once the button is up
   move!(w, (at[1], at[2]))
-  @test v.turn ≈ turn + 10
+  @test all(isapprox.(stl.orient_of(v), expected, atol=1e-12))
 
   # Scrolling makes it bigger only while ⌘ is held
   move!(w, v)
@@ -215,11 +216,11 @@ let v = STLViewer(joinpath(dir, "box.stl")),
   # Two clicks put it back as it was at first
   click!(w, v)
   click!(w, v)
-  @test (v.turn, v.tilt, v.zoom) == (turn, tilt, 1.0)
+  @test (stl.orient_of(v), v.turn, v.tilt, v.zoom) == (q0, turn, tilt, 1.0)
 
   # The arrow keys turn it once it has the keyboard
   press!(w, Keys.right)
-  @test v.turn ≈ turn + 10
+  @test all(isapprox.(stl.orient_of(v), stl.qnorm(stl.qmul(q0, stl.qaxis((0.0, 0.0, -1.0), 10.0))), atol=1e-12))
 end
 
 # A viewer of a file that isn't there says so, and draws without a model
@@ -419,13 +420,15 @@ let v = STLViewer(joinpath(dir, "box.glb")), w = Window(Box(width(400px), v), si
   let p = picture(v), x = p[round(Int, end / 2 + from[2] * size(p, 1) / area.height.value), round(Int, end / 2 + from[1] * size(p, 2) / area.width.value)]
     @test red(x) > 2green(x)
   end
+  q0 = stl.orient_of(v)
   w.keys |= Keys.mouse_left
   onkey(w, KeyPress{Keys.mouse_left}(0, w))
   @test all(isapprox.(v.pivot, part, atol=0.02))
   move!(w, (at[1] + 60px, at[2] - 30px))
   w.keys ⊻= Keys.mouse_left
   onkey(w, KeyRelease{Keys.mouse_left}(0, w))
-  @test v.turn ≈ 35 + 15 && v.tilt ≈ 22 - 7.5
+  step = hypot(15.0, -7.5)
+  @test all(isapprox.(stl.orient_of(v), stl.qnorm(stl.qmul(q0, stl.qaxis((7.5 / step, 0.0, -15.0 / step), step))), atol=1e-12))
   @test all(isapprox.(stl.place(v, area, v.pivot), from, atol=0.01))
   under = stl.from_middle(area, w.mouse)
   part = stl.point(v, area, under)
@@ -458,6 +461,7 @@ let v = STLViewer(joinpath(dir, "box.glb")), w = Window(Box(width(400px), v), si
   @test all(isapprox.(stl.place(v, area, v.pivot), stl.from_middle(area, (at[1] + 50px, at[2] + 20px)), atol=0.01))
   @test (v.turn, v.tilt) == (turn, tilt)
   # A drag with ⇧ and ⌘ isn't one with ⇧, so it turns the model
+  q0 = stl.orient_of(v)
   holding(w, (Keys.shft, Keys.cmd)) do
     w.keys |= Keys.mouse_left
     onkey(w, KeyPress{Keys.mouse_left}(0, w))
@@ -465,14 +469,14 @@ let v = STLViewer(joinpath(dir, "box.glb")), w = Window(Box(width(400px), v), si
     w.keys ⊻= Keys.mouse_left
     onkey(w, KeyRelease{Keys.mouse_left}(0, w))
   end
-  @test v.turn ≈ turn + 5
-  turn = v.turn
+  @test all(isapprox.(stl.orient_of(v), stl.qnorm(stl.qmul(q0, stl.qaxis((0.0, 0.0, -1.0), 5.0))), atol=1e-12))
+  q1 = stl.orient_of(v)
   w.keys |= Keys.mouse_middle
   onkey(w, KeyPress{Keys.mouse_middle}(0, w))
   move!(w, (at[1] + 40px, at[2] + 30px))
   w.keys ⊻= Keys.mouse_middle
   @test all(isapprox.(stl.place(v, area, v.pivot), stl.from_middle(area, (at[1] + 40px, at[2] + 30px)), atol=0.01))
-  @test v.turn == turn
+  @test stl.orient_of(v) == q1
   # Once the button is up, the mouse moves nothing
   focus = v.focus
   move!(w, at)
@@ -516,30 +520,33 @@ let v = STLViewer(joinpath(dir, "box.glb")), w = Window(Box(width(400px), v), si
     w.keys ⊻= button
     onkey(w, KeyRelease{button}(0, w))
   end
-  turn = v.turn
+  q0 = stl.orient_of(v)
   fling!(Keys.mouse_left)
-  @test v.turn ≈ turn + 7.5
+  q_after = stl.qnorm(stl.qmul(q0, stl.qaxis((0.0, 0.0, -1.0), 7.5)))
+  @test all(isapprox.(stl.orient_of(v), q_after, atol=1e-12))
   @test !v.pans && v.coast[1] > 0 && v.coast[2] == 0
   sleep(0.05)
   frame(w)
-  @test v.turn > turn + 7.5
+  # The coast keeps rotating in the same direction past 7.5°
+  angle_from(a, b) = 2 * acosd(clamp(abs(sum(a .* b)), 0.0, 1.0))
+  @test angle_from(q0, stl.orient_of(v)) > 7.5
   # A press stops it, and a release with no move between doesn't start it again
   w.keys |= Keys.mouse_left
   onkey(w, KeyPress{Keys.mouse_left}(0, w))
   @test v.coast == (0.0, 0.0)
   w.keys ⊻= Keys.mouse_left
   onkey(w, KeyRelease{Keys.mouse_left}(0, w))
-  turned = v.turn
+  q_stopped = stl.orient_of(v)
   frame(w)
-  @test v.coast == (0.0, 0.0) && v.turn == turned
+  @test v.coast == (0.0, 0.0) && stl.orient_of(v) == q_stopped
   # A drag with the middle button moves the model across the view, and it glides on the same way. So does one with ⇧.
   for drag in (() -> fling!(Keys.mouse_middle), () -> holding(() -> fling!(Keys.mouse_left), w, (Keys.shft,)))
     drag()
     @test v.pans && v.coast[1] > 0 && v.coast[2] == 0
-    turn, was = v.turn, stl.place(v, area, v.pivot)
+    q_pan, was = stl.orient_of(v), stl.place(v, area, v.pivot)
     sleep(0.05)
     frame(w)
-    @test v.turn == turn && stl.place(v, area, v.pivot)[1] > was[1] + 1
+    @test stl.orient_of(v) == q_pan && stl.place(v, area, v.pivot)[1] > was[1] + 1
     click!(w, v)
   end
 
@@ -558,11 +565,12 @@ let v = STLViewer(joinpath(dir, "box.glb")), w = Window(Box(width(400px), v), si
   @test isempty(v.moves)
   # After `SLOW` seconds it's 1/e as fast, and has gone (1 - 1/e) as far as its first speed goes in that time.
   # It goes as far in two frames as in one frame that takes as long as both.
-  turn, tilt = v.turn, v.tilt
+  q0 = stl.orient_of(v)
   stl.coast!(v, t + 0.07 + stl.SLOW / 2)
   stl.coast!(v, t + 0.07 + stl.SLOW)
-  @test v.turn ≈ mod(turn + stl.TURN * 800 * stl.SLOW * (1 - exp(-1)), 360)
-  @test v.tilt ≈ tilt + stl.TURN * 400 * stl.SLOW * (1 - exp(-1))
+  total = stl.TURN * hypot(800.0, 400.0) * stl.SLOW * (1 - exp(-1))
+  axis = (-400.0 / hypot(800.0, 400.0), 0.0, -800.0 / hypot(800.0, 400.0))
+  @test all(isapprox.(stl.orient_of(v), stl.qnorm(stl.qmul(q0, stl.qaxis(axis, total))), atol=1e-10))
   @test all(isapprox.(v.coast, (800.0, 400.0) ./ ℯ))
   # It stops by itself
   stl.coast!(v, t + 10)
@@ -576,12 +584,14 @@ let v = STLViewer(joinpath(dir, "box.glb")), w = Window(Box(width(400px), v), si
   @test all(isapprox.(v.coast, (1600.0, 0.0)))
   v.coast = (0.0, 0.0)
 
-  # At the top it can tilt no further, so it only turns
+  # Over the top pole it tumbles smoothly without clamping vertical coast speed
+  v.turn, v.tilt = 0.0, 80.0
   t = 1000.0
   v.moves = [(t, 0.0, 0.0), (t + 0.05, 20.0, 120.0)]
   stl.let_go!(v, t + 0.05)
   stl.coast!(v, t + 0.5)
-  @test v.tilt == 90 && v.coast[2] == 0 && v.coast[1] > 0
+  _, up_over, _ = stl.sight(stl.orient_of(v))
+  @test up_over[3] < 0 && v.coast[2] > 0 && v.coast[1] > 0
   # Code that turns the model stops it, as a button that shows it from one side does
   v.turn = 0.0
   stl.coast!(v, t + 0.6)
@@ -1109,4 +1119,54 @@ if Sys.isapple()
       end
     end
   end
+end
+
+# Quaternion trackball: no gimbal lock at or past the poles, full 360° tumbling, and level setters/reset
+let v = STLViewer(joinpath(dir, "box.stl"), turn=0.0, tilt=80.0)
+  # Level quaternion basis matches exact spherical trig for any (turn, tilt)
+  for (t, p) in ((0.0, 0.0), (35.0, 22.0), (-35.0, 28.0), (270.0, 0.0), (145.0, -60.0), (0.0, 90.0), (90.0, -90.0))
+    r, u, n = stl.sight(t, p)
+    s, c = Float32.(sincosd(t))
+    sp, cp = Float32.(sincosd(p))
+    @test all(isapprox.(r, (c, -s, 0f0), atol=1f-6))
+    @test all(isapprox.(u, (sp * s, sp * c, cp), atol=1f-6))
+    @test all(isapprox.(n, (-cp * s, -cp * c, sp), atol=1f-6))
+  end
+
+  # Pitching past +90° (north pole) crosses smoothly into the back hemisphere with no clamp
+  stl.turn!(v, 0.0, 20.0, Vec((0f0, 0f0, 0f0)))
+  r, u, n = stl.sight(stl.orient_of(v))
+  @test all(isapprox.(r, (1f0, 0f0, 0f0), atol=1f-6))
+  @test all(isapprox.(u, (0f0, Float32(sind(100)), Float32(cosd(100))), atol=1f-6))
+  @test all(isapprox.(n, (0f0, Float32(-cosd(100)), Float32(sind(100))), atol=1f-6))
+  @test u[3] < 0 && n[2] > 0
+
+  # Pitching past -90° (south pole) also crosses smoothly with no clamp
+  v.turn, v.tilt = 0.0, -80.0
+  stl.turn!(v, 0.0, -20.0, Vec((0f0, 0f0, 0f0)))
+  _, u_s, n_s = stl.sight(stl.orient_of(v))
+  @test u_s[3] < 0 && n_s[2] > 0 && n_s[3] < 0
+
+  # Horizontal drag right AT the north pole (+90°) tilts sideways round camera's current up, not in-plane round world Z
+  v.turn, v.tilt = 0.0, 90.0
+  stl.turn!(v, 20.0, 0.0, Vec((0f0, 0f0, 0f0)))
+  r_p, u_p, n_p = stl.sight(stl.orient_of(v))
+  @test all(isapprox.(u_p, (0f0, 1f0, 0f0), atol=1f-6))
+  @test all(isapprox.(n_p, (Float32(-sind(20)), 0f0, Float32(cosd(20))), atol=1f-6))
+  @test all(isapprox.(r_p, (Float32(cosd(20)), 0f0, Float32(sind(20))), atol=1f-6))
+
+  # Full 360° vertical tumble returns to the starting orientation
+  v.turn, v.tilt = 35.0, 22.0
+  q_start = stl.orient_of(v)
+  for _ in 1:36
+    stl.turn!(v, 0.0, 10.0, Vec((0f0, 0f0, 0f0)))
+  end
+  @test all(isapprox.(stl.orient_of(v), q_start, atol=1e-12))
+
+  # Setting turn/tilt from code snaps back to a level (zero-roll) orientation
+  stl.turn!(v, 30.0, 25.0, Vec((0f0, 0f0, 0f0)))
+  v.turn, v.tilt = -35.0, 28.0
+  r_lvl, _, _ = stl.sight(stl.orient_of(v))
+  @test isapprox(r_lvl[3], 0f0, atol=1f-6)
+  @test v.turn == -35.0 && v.tilt == 28.0
 end
