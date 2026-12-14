@@ -383,6 +383,40 @@ let v = STLViewer(joinpath(dir, "named.glb")), w = Window(Box(width(400px), v), 
   @test p.glow == C_NULL
 end
 
+# A viewer with a `pick` gives it the node of the part that a left click is on, and nothing for a click on no
+# part. The left button doesn't turn the model then: the right button does.
+let v = STLViewer(joinpath(dir, "named.glb")), w = Window(Box(width(400px), v), size=(440px, 440px)), picked = Any[]
+  # Press `button` where the picture shows a pixel that `want` is true for, drag 40 px right and let go
+  drag!(want, button) = begin
+    p, area = v.picture, rect(v).children[1]
+    pw, ph = p.of[end-1], p.of[end]
+    i = findfirst(want, p.which) - 1
+    at = move!(w, (area.left + (i % pw + 0.5) * area.width / pw, area.top + (i ÷ pw + 0.5) * area.height / ph))
+    w.keys |= button
+    onkey(w, KeyPress{button}(0, w))
+    move!(w, (at[1] + 40px, at[2]))
+    w.keys ⊻= button
+    onkey(w, KeyRelease{button}(0, w))
+    frame(w)
+  end
+  frame(w)
+  from = v.model.look.from
+  # With no `pick` the right button does nothing
+  q0 = stl.orient_of(v)
+  drag!(t -> t > 0, Keys.mouse_right)
+  @test stl.orient_of(v) == q0
+  v.pick = n -> push!(picked, n)
+  for name in ("high", "low")
+    drag!(t -> t > 0 && v.model.look.nodes[from[t]]["name"] == name, Keys.mouse_left)
+    @test picked[end]["name"] == name
+    @test stl.orient_of(v) == q0
+  end
+  drag!(==(0), Keys.mouse_left)
+  @test picked[end] === nothing && length(picked) == 3
+  drag!(t -> t > 0, Keys.mouse_right)
+  @test stl.orient_of(v) != q0 && length(picked) == 3
+end
+
 # A model with no materials has nothing behind it but the page
 let v = STLViewer(joinpath(dir, "box.stl")), w = Window(Box(width(400px), v), size=(440px, 440px))
   frame(w)

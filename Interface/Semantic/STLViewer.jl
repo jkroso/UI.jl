@@ -56,6 +56,14 @@
 # them. An app can light the part that the mouse is over in a list:
 #
 #     viewer.lit = node -> get(node, "name", "") == "door:front"
+#
+# Set `pick` to a function of a node, and a click on the model gives it the
+# node of the part that the click is on, or nothing where there's no part. Then
+# the left button picks parts, and the right button does what the left one does
+# in a viewer with no `pick`: a drag turns the model, and two clicks show it as
+# it was at first. An app can choose the part that was clicked in its list:
+#
+#     viewer.pick = node -> choose!(list, node === nothing ? "" : get(node, "name", ""))
 
 const Vec = NTuple{3,Float32}
 const UV = NTuple{2,Float32}
@@ -1455,6 +1463,7 @@ const SMALLEST, BIGGEST = 0.4, 60.0
   given::Bool = false                 # its model was given with `show!`, and isn't read from the file at `path`
   foot::Bool = true                   # the line under the model shows, with the file's name, the count of triangles and the size
   lit::Any = nothing                  # a function of a glTF file's node, as its JSON gives it: true for each node whose parts show in the accent colour
+  pick::Any = nothing                 # a function that a left click gives the node of the part it's on, or nothing. While it's set, the right button turns the model.
   lamps::Union{Nothing,Lamps} = nothing   # lamps fixed to the model, in place of the studio, for a model with materials
   # What it remembers between frames
   model::Any = nothing                # the Mesh of the file, or a sentence that says why there isn't one
@@ -1934,6 +1943,53 @@ surface_at(v::STLViewer, at) = begin
 end
 
 """
+How far the line from the point `from` along `way` goes before it meets the
+triangle `a`, `b`, `c`, in lengths of `way`, or Inf if it doesn't meet it.
+Either face of the triangle stops it.
+"""
+@inline function meets(a::Vec, b::Vec, c::Vec, from::NTuple{3,Float64}, way::NTuple{3,Float64})
+  a = Float64.(a)
+  ab, ac = Float64.(b) .- a, Float64.(c) .- a
+  across = cross(way, ac)
+  whole = dot(ab, across)
+  iszero(whole) && return Inf
+  off = from .- a
+  u = dot(off, across) / whole
+  0 <= u <= 1 || return Inf
+  up = cross(off, ab)
+  w = dot(way, up) / whole
+  (w >= 0 && u + w <= 1) || return Inf
+  dot(ac, up) / whole
+end
+
+"""
+The node of the glTF file whose part shows at the point `at` of the window, as
+the file's JSON gives it. It's nothing where no part shows, and for a file that
+doesn't say which node each triangle is part of.
+"""
+node_at(v::STLViewer, at) = begin
+  m, area = v.model, stage(v)
+  (m isa Mesh && m.look !== nothing && !isempty(m.look.from) && area !== nothing) || return nothing
+  right, up, near, eye = eye_of(v)
+  x, y = from_middle(area, at)
+  f = lens(breadth(area))
+  # The way from the eye through `at`, as far across as one length in front of the eye takes it
+  way = Float64.(right) .* (x / f) .- Float64.(up) .* (y / f) .- Float64.(near)
+  t = first_met(m, Float64.(eye), way)
+  t == 0 ? nothing : m.look.nodes[m.look.from[t]]
+end
+
+"The triangle of `m` that the line from the eye at `from` along `way` meets first, in front of the eye, or 0 if it meets none"
+first_met(m::Mesh, from::NTuple{3,Float64}, way::NTuple{3,Float64}) = begin
+  nearest, which = Inf, 0
+  @inbounds for t in eachindex(m.normals)
+    d = meets(m.corners[3t-2], m.corners[3t-1], m.corners[3t], from, way)
+    NEAR <= d < nearest && ((nearest, which) = (d, t))
+  end
+  which
+end
+
+"""
 Move the eye across, in the plane that it looks along, so that the point `p` of
 the model shows `at` px from the middle of the view
 """
@@ -2022,7 +2078,7 @@ end
 
 # --- the mouse -----------------------------------------------------------------
 
-cursor(::STLViewer) = :hand
+cursor(v::STLViewer) = v.pick === nothing ? :hand : :arrow
 
 "Show the model as it was at first"
 reset!(v::STLViewer) = begin
@@ -2034,7 +2090,24 @@ reset!(v::STLViewer) = begin
   moved!(v)
 end
 
-onkey(v::STLViewer, e::KeyPress{Keys.mouse_left}) = begin
+"The button that turns the model: the left one, or in a viewer whose left button picks parts, the right one"
+turner(v::STLViewer) = v.pick === nothing ? Keys.mouse_left : Keys.mouse_right
+
+onkey(v::STLViewer, e::KeyPress{Keys.mouse_left}) = v.pick === nothing ? grab!(v, e) : pick!(v, e)
+onkey(v::STLViewer, e::KeyPress{Keys.mouse_right}) = v.pick === nothing ? nothing : grab!(v, e)
+
+"Give `v.pick` the node of the part that the press `e` is on, or nothing where there's no part"
+pick!(v::STLViewer, e) = begin
+  focus(v)
+  v.clicked = 0.0
+  # A press stops the model, as a hand stops a globe
+  v.coast = (0.0, 0.0)
+  v.pick(node_at(v, e.window.mouse))
+  handled
+end
+
+"Start a drag that turns the model, or with ⇧ held, moves it across the view. Two presses show the model as it was at first."
+grab!(v::STLViewer, e) = begin
   focus(v)
   now = time()
   now - v.clicked < 0.4 && v.home !== nothing && reset!(v)
@@ -2066,7 +2139,8 @@ end
 
 # A drag that's let go of while the mouse still moves leaves the model moving.
 # The release goes on to the nodes above, as it did before the model coasted.
-onkey(v::STLViewer, ::KeyRelease{Keys.mouse_left}) = (let_go!(v, time()); nothing)
+onkey(v::STLViewer, ::KeyRelease{Keys.mouse_left}) = (v.pick === nothing && let_go!(v, time()); nothing)
+onkey(v::STLViewer, ::KeyRelease{Keys.mouse_right}) = (v.pick === nothing || let_go!(v, time()); nothing)
 onkey(v::STLViewer, ::KeyRelease{Keys.mouse_middle}) = (let_go!(v, time()); nothing)
 
 const MODIFIERS = Keys.cmd | Keys.shft | Keys.opt | Keys.ctrl
@@ -2077,10 +2151,11 @@ const TURN = 0.25   # degrees that a drag turns the model for each px that the m
 
 # A drag turns the model freely round the view's up and right axes: a quarter of a degree for each px.
 # With ⇧ held, or with the middle button, a drag moves the model across the view, as far as the mouse moves.
+# In a viewer whose left button picks parts, the right button drags.
 onmouse(v::STLViewer, e::MouseMove) = begin
   now = time()   # before the model turns, since turning takes time too
-  left, middle = Keys.mouse_left in e.window.keys, Keys.mouse_middle in e.window.keys
-  ((left || middle) && v.grab !== nothing) || (v.grab = nothing; return)
+  turning, middle = turner(v) in e.window.keys, Keys.mouse_middle in e.window.keys
+  ((turning || middle) && v.grab !== nothing) || (v.grab = nothing; return)
   dx, dy = (e.position[1] - v.grab[1]).value, (e.position[2] - v.grab[2]).value
   v.grab = e.position
   (dx == 0 && dy == 0) && return handled
@@ -2200,4 +2275,4 @@ onkey(v::STLViewer, ::KeyPress{Keys.right}) = (turn!(v, 10, 0); handled)
 onkey(v::STLViewer, ::KeyPress{Keys.up}) = (turn!(v, 0, 10); handled)
 onkey(v::STLViewer, ::KeyPress{Keys.down}) = (turn!(v, 0, -10); handled)
 
-export STLViewer, Lamps, Mesh, read_stl, read_3mf, read_gltf, read_model, show!, fit_model!
+export STLViewer, Lamps, Mesh, read_stl, read_3mf, read_gltf, read_model, show!, fit_model!, node_at
