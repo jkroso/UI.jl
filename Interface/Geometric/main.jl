@@ -269,7 +269,7 @@ for name in fieldnames(ScrollState)
 end
 
 # A Scroll that a `describe` made gets back what the node being described kept for it
-remember!(owner::SemanticUI, s::Scroll, count) = begin
+remember!(@nospecialize(owner::SemanticUI), s::Scroll, count) = begin
   n = count[] += 1
   getfield(s, :state) === nothing || return   # the app keeps this Scroll itself, so it has its state already
   setfield!(s, :state, kept!(ScrollState, owner, (Scroll, something(s.key, n))))

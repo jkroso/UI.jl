@@ -1329,7 +1329,7 @@ Give an event to `target`, then to each semantic node above it in turn. A
 handler that returns `handled` keeps the event from the nodes above, and `emit`
 then returns `handled` too.
 """
-emit(target::SemanticUI, event) = begin
+emit(@nospecialize(target::SemanticUI), @nospecialize(event)) = begin
   node = target
   while node !== nothing
     on(node, event) === handled && return handled
@@ -1348,7 +1348,7 @@ page is pressed.
 ontaken(node, target, e) = nothing
 
 "Give the press `e` of a mouse button to `target` and the nodes above it, as `emit` does, and tell the nodes above the one that takes it"
-press(target::SemanticUI, e) = begin
+press(@nospecialize(target::SemanticUI), @nospecialize(e)) = begin
   node = target
   while node !== nothing
     took = on(node, e) === handled
@@ -1456,7 +1456,7 @@ end
 # style, the same way Clay's `Clay_Hovered()` works.
 const _hovered = Dict{UInt, Vector{SemanticUI}}()
 
-hover_chain(target) = begin
+hover_chain(@nospecialize(target)) = begin
   chain = SemanticUI[]
   node = target
   while node !== nothing && !(node isa Root)
@@ -1468,7 +1468,7 @@ end
 
 # What a window adds to the inputs of a node that says what its `describe` reads: whether the mouse
 # is over it, whether it has the keyboard, and the size the app is laid out at
-ambient(node::SemanticUI) = begin
+ambient(@nospecialize(node::SemanticUI)) = begin
   w = window_of(node)
   w === nothing && return UInt(0)
   id = objectid(w)
@@ -1477,7 +1477,7 @@ ambient(node::SemanticUI) = begin
 end
 
 "True when the cursor is over `node` or one of its descendants"
-ishovered(node::SemanticUI) = begin
+ishovered(@nospecialize(node::SemanticUI)) = begin
   w = window_of(node)
   w === nothing && return false
   any(n -> same(n, node), get(_hovered, objectid(w), ()))

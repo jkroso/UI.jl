@@ -436,8 +436,8 @@ end
 True when `a` and `b` are one node. Two objects count as one node when the same
 `describe` made each of them, at the same place, on different frames.
 """
-same(a, b) = a === b
-same(a::SemanticUI, b::SemanticUI) =
+same(@nospecialize(a), @nospecialize(b)) = a === b
+same(@nospecialize(a::SemanticUI), @nospecialize(b::SemanticUI)) =
   a === b || (getfield(a, :slot) != 0 && getfield(a, :slot) == getfield(b, :slot) && typeof(a) === typeof(b) &&
               same(semantic_parent(a), semantic_parent(b)))
 
@@ -455,7 +455,7 @@ Semantic nodes made inside a `describe`, like an `Icon` in a button, belong to
 the node being described. Giving them that parent lets their clicks bubble up
 to it, and makes `ishovered` true for it while the cursor is over them.
 """
-adopt_inline!(owner::SemanticUI, geo::UITree, count=Ref(0), found=nothing) = begin
+adopt_inline!(@nospecialize(owner::SemanticUI), geo::UITree, count=Ref(0), found=nothing) = begin
   remember!(owner, geo, count)
   for child in geo.children
     source = child isa GeometricUI ? getfield(child, :from) : nothing
@@ -475,10 +475,10 @@ like how far a Scroll has scrolled, is kept by the semantic node whose
 `describe` made it. `remember!` gives `geo` what was kept for it. `count` is how
 many pieces of `owner`'s geometry have asked so far, which tells one from another.
 """
-remember!(owner, geo, count) = nothing
+remember!(@nospecialize(owner), @nospecialize(geo), count) = nothing
 
 "What `owner` keeps under `key` for its geometry. `make()` makes it the first time."
-kept!(make, owner::SemanticUI, key) = begin
+kept!(make, @nospecialize(owner::SemanticUI), @nospecialize(key)) = begin
   store = getfield(owner, :kept)
   store === nothing && (store = setfield!(owner, :kept, Dict{Any,Any}()))
   get!(make, store::Dict{Any,Any}, key)
