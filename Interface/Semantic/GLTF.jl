@@ -318,10 +318,14 @@ struct Material
   set::Int          # which of the part's sets of places in the pictures to use, counted from 0
   shine::Vec        # the colour of the shine of a part from an OBJ file
   shininess::Float32   # how small and sharp its bright spots are: 0 for a part that has no such shine
+  clear::Float32    # how much of the light that meets it goes through, as through glass: 0 for a solid part, 1 for clear glass
+  bends::Float32    # how much it bends the light that goes through: 1.5 for glass and most plastics, 1.33 for water
 end
 
 Material(colour, metal, rough, glow, base, surface, glowing, shade, shading, bumps, bumpy, set) =
   Material(colour, metal, rough, glow, base, surface, glowing, shade, shading, bumps, bumpy, set, (0f0, 0f0, 0f0), 0f0)
+Material(colour, metal, rough, glow, base, surface, glowing, shade, shading, bumps, bumpy, set, shine, shininess) =
+  Material(colour, metal, rough, glow, base, surface, glowing, shade, shading, bumps, bumpy, set, shine, shininess, 0f0, 1.5f0)
 
 const WRAPS = Dict(10497 => 0, 33071 => 1, 33648 => 2)
 
@@ -355,12 +359,18 @@ Material(f::File, m) = begin
   # The part has one set of places for all its pictures here: the set that its first picture names
   first_paint = something((t for t in (base, surface, bumps, shade, glowing) if t isa Dict)..., NONE)
   phong = under(under(m, "extras"), "blinnPhong")
+  # A material lets light through if it says so (KHR_materials_transmission), or if it's to be blended with what's
+  # behind it: SolidCraft writes a see-through body that way, with how solid it is as the fourth part of its colour
+  blended = get(m, "alphaMode", "OPAQUE") == "BLEND" && length(colour) > 3 ? 1 - Float32(colour[4]) : 0f0
+  clear = Float32(get(under(more, "KHR_materials_transmission"), "transmissionFactor", blended))
+  bends = Float32(get(under(more, "KHR_materials_ior"), "ior", 1.5))
   Material(vec3(colour), Float32(metal), Float32(rough), vec3(get(m, "emissiveFactor", [0, 0, 0])) .* strength,
            paint(f, base), paint(f, surface), paint(f, glowing),
            paint(f, shade), shade isa Dict ? Float32(get(shade, "strength", 1)) : 1f0,
            paint(f, bumps), bumps isa Dict ? Float32(get(bumps, "scale", 1)) : 1f0,
            Int(get(first_paint, "texCoord", 0)),
-           vec3(get(phong, "specular", [0, 0, 0])), isempty(phong) ? 0f0 : max(Float32(get(phong, "shininess", 30)), 1f-4))
+           vec3(get(phong, "specular", [0, 0, 0])), isempty(phong) ? 0f0 : max(Float32(get(phong, "shininess", 30)), 1f-4),
+           clamp(clear, 0f0, 1f0), max(bends, 1f0))
 end
 
 "The bytes of picture `n` of the file, a PNG or a JPEG, or none if they can't be found"

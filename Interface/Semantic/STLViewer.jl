@@ -365,7 +365,7 @@ readable(paint::GLTF.Paint, textures) = 1 <= paint.image <= length(textures) && 
 readable(m::GLTF.Material, textures) = begin
   ok(p) = readable(p, textures)
   GLTF.Material(m.colour, m.metal, m.rough, m.glow, ok(m.base), ok(m.surface), ok(m.glowing), ok(m.shade), m.shading, ok(m.bumps), m.bumpy, m.set,
-                m.shine, m.shininess)
+                m.shine, m.shininess, m.clear, m.bends)
 end
 
 "`look` for only the triangles `kept` of its model"
