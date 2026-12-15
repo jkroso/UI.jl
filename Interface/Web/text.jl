@@ -27,6 +27,17 @@
 @use Skia
 @use Libdl: dlopen, dlsym
 
+mutable struct FontOwner
+  raw::Ptr{Skia.sk_font_t}
+  core::Ptr{Cvoid}
+end
+
+drop_font!(o::FontOwner) = begin
+  o.raw != C_NULL && (Skia.sk_font_delete(o.raw); o.raw = C_NULL)
+  o.core != C_NULL && (release(o.core); o.core = C_NULL)
+  nothing
+end
+
 struct Font
   raw::Ptr{Skia.sk_font_t}
   face::Ptr{Skia.sk_typeface_t}
@@ -39,6 +50,7 @@ struct Font
   under::Float64        # how far under the line an underline is, and how thick
   thick::Float64
   core::Ptr{Cvoid}      # Core Text's font for it, or C_NULL
+  owner::FontOwner
 end
 
 "How tall a line of the font is when nothing says a line height"
@@ -345,7 +357,12 @@ family_name(face) = begin
 end
 
 "The typeface `face` at `size` px"
-at(face::Ptr{Skia.sk_typeface_t}, size::Float64, name=family_name(face)) = get!(sized, (face, size)) do
+at(face::Ptr{Skia.sk_typeface_t}, size::Float64, name=family_name(face)) = begin
+  hit = get(sized, (face, size), nothing)
+  hit !== nothing && return hit
+  if length(sized) >= 1024
+    foreach(empty!, (sized, fonts, FAST_FONTS, glyphs, ASCII_GLYPHS, ADVANCES_CACHE, spaces))
+  end
   raw = Skia.sk_font_new_with_values(face, Float32(size), 1f0, 0f0)
   Skia.sk_font_set_subpixel(raw, true)
   Skia.sk_font_set_hinting(raw, Skia.SK_FONT_HINTING_NONE)
@@ -362,7 +379,9 @@ at(face::Ptr{Skia.sk_typeface_t}, size::Float64, name=family_name(face)) = get!(
   Skia.sk_fontstyle_delete(st)
   core = haskey(described, face) ? (size > 0 ? ccall((:CTFontCreateWithFontDescriptor, CT), Ptr{Cvoid}, (Ptr{Cvoid}, Float64, Ptr{Cvoid}), described[face], size, C_NULL) : C_NULL) :
          haskey(web, name) ? C_NULL : core_font(name, weight, italic, size)
-  Font(raw, face, name, size, ascent, descent, gap, m[].xHeight > 0 ? Float64(m[].xHeight) : size / 2, under, thick, core)
+  owner = FontOwner(raw, core)
+  finalizer(drop_font!, owner)
+  sized[(face, size)] = Font(raw, face, name, size, ascent, descent, gap, m[].xHeight > 0 ? Float64(m[].xHeight) : size / 2, under, thick, core, owner)
 end
 
 const FAST_FONTS = IdDict{Vector{String},Dict{Tuple{Float64,Int,Bool,Float64},Font}}()
