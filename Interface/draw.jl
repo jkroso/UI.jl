@@ -75,8 +75,8 @@ shadow_reach(ui::ConcreteRect)::NTuple{4,px} = begin
   s = from.shadow::Shadow
   isempty(s) && return (0px, 0px, 0px, 0px)
   # A blur fades out over 3 sigma, and sigma is half of the blur
-  sx, sy = convert(px, s.x), convert(px, s.y)
-  grow = convert(px, s.spread) + 1.5convert(px, s.blur)
+  sx, sy = s.x, s.y
+  grow = s.spread + 1.5 * s.blur
   (max(0px, grow - sx), max(0px, grow - sy), max(0px, grow + sx), max(0px, grow + sy))
 end
 

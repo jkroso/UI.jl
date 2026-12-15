@@ -141,15 +141,15 @@ inpx(x) = convert(px, x)
 "Start a container's `extra` with its padding and border"
 function measure_extra!(rect::ConcreteRect, ui::Container)
   (;padding, border) = ui
-  rect.extra_x = inpx(padding.left) + inpx(padding.right) + inpx(border.left.width) + inpx(border.right.width)
-  rect.extra_y = inpx(padding.top) + inpx(padding.bottom) + inpx(border.top.width) + inpx(border.bottom.width)
+  rect.extra_x = padding.left + padding.right + border.left.width + border.right.width
+  rect.extra_y = padding.top + padding.bottom + border.top.width + border.bottom.width
   rect
 end
 
 "Add the gaps between a container's children to its `extra`, along its layout direction. Each gap includes any border drawn in it."
 function measure_gaps!(rect::ConcreteRect, ui::Container)
   length(rect.children) > 1 || return rect
-  gaps = (inpx(ui.child_gap) + inpx(ui.border.between.width)) * (length(rect.children) - 1)
+  gaps = (ui.child_gap + ui.border.between.width) * (length(rect.children) - 1)
   axes = main_axes(ui)
   Axis.x in axes && (rect.extra_x += gaps)
   Axis.y in axes && (rect.extra_y += gaps)
@@ -157,7 +157,7 @@ function measure_gaps!(rect::ConcreteRect, ui::Container)
 end
 
 "Space a container has for its children along one axis"
-inner(cui::ConcreteRect, axis::Axis) = getproperty(cui, field(axis)) - extra(cui, axis)
+inner(cui::ConcreteRect, axis::Axis) = axis == Axis.x ? cui.width - cui.extra_x : cui.height - cui.extra_y
 
 extra_width(ui::ConcreteUI) = extra(ui, Axis.x)
 extra_height(ui::ConcreteUI) = extra(ui, Axis.y)
@@ -180,7 +180,7 @@ initial_size(d::Dimension, room::px) = begin
   else
     room
   end
-  clamp(convert(px, size), d.min, d.max)
+  clamp(size, d.min, d.max)
 end
 
 "The initial pass creates the new tree and sets the width of all nodes to their natural value"
@@ -233,23 +233,62 @@ function build!(rect::ConcreteRect, ui::Container, x::px, y::px, rooted::Bool)
   end
   # Something that never shrinks is as narrow as it can get already
   rect.min_width = ui.width.grow == GrowType.None ? rect.width :
-                   max(convert(px, ui.width.min), content_min_width(ui, rect))
+                   max(ui.width.min, content_min_width(ui, rect))
   rect.natural_width, rect.initial_height = rect.width, rect.height
   rect
+end
+
+# Type-stable accessors over `Vector{ConcreteUI}` (ConcreteRect or ConcreteText) so layout loops never box `px`
+@inline child_width(c::ConcreteUI) = c isa ConcreteRect ? c.width : (c::ConcreteText).width
+@inline child_height(c::ConcreteUI) = c isa ConcreteRect ? c.height : (c::ConcreteText).height
+@inline child_size(c::ConcreteUI, ::Field{:width}) = child_width(c)
+@inline child_size(c::ConcreteUI, ::Field{:height}) = child_height(c)
+@inline set_child_size!(c::ConcreteUI, ::Field{:width}, v::px) = (c isa ConcreteRect ? (c.width = v) : ((c::ConcreteText).width = v))
+@inline set_child_size!(c::ConcreteUI, ::Field{:height}, v::px) = (c isa ConcreteRect ? (c.height = v) : ((c::ConcreteText).height = v))
+@inline set_child_pos!(c::ConcreteUI, l::px, t::px) = (c isa ConcreteRect ? (c.left = l; c.top = t) : ((c::ConcreteText).left = l; (c::ConcreteText).top = t); nothing)
+
+function sum_widths(cs::Vector{ConcreteUI})
+  s = 0px
+  for c in cs; s += child_width(c); end
+  s
+end
+function sum_heights(cs::Vector{ConcreteUI})
+  s = 0px
+  for c in cs; s += child_height(c); end
+  s
+end
+function max_widths(cs::Vector{ConcreteUI})
+  m = 0px
+  for c in cs; w = child_width(c); w > m && (m = w); end
+  m
+end
+function max_heights(cs::Vector{ConcreteUI})
+  m = 0px
+  for c in cs; h = child_height(c); h > m && (m = h); end
+  m
+end
+function sum_min_widths(cs::Vector{ConcreteUI})
+  s = 0px
+  for c in cs; s += minsize(c, field"width"); end
+  s
+end
+function max_min_widths(cs::Vector{ConcreteUI})
+  m = 0px
+  for c in cs; w = minsize(c, field"width"); w > m && (m = w); end
+  m
 end
 
 "How narrow a container's content can get without overflowing"
 content_min_width(ui::Container, rect) = clips(ui) ? extra(rect, Axis.x) : _content_min_width(ui, rect)
 "True when a container hides content that doesn't fit, so it can be narrower than it"
 clips(ui::Container) = ui.clip || ui.clip_x || ui isa Scroll
-_content_min_width(::Row, rect) = sum(c -> minsize(c, field"width"), rect.children, init=0px) + extra(rect, Axis.x)
-_content_min_width(::Union{Box,Wedge,Stack,Column,Scroll}, rect) =
-  maximum(c -> minsize(c, field"width"), rect.children, init=0px) + extra(rect, Axis.x)
+_content_min_width(::Row, rect) = sum_min_widths(rect.children) + rect.extra_x
+_content_min_width(::Union{Box,Wedge,Stack,Column,Scroll}, rect) = max_min_widths(rect.children) + rect.extra_x
 _content_min_width(::Container, rect) = 0px
 
 "How wide a container's content is, or `nothing` if the content doesn't say"
-content_width(::Row, rect) = sum(field"width", rect.children, init=0px) + extra(rect, Axis.x)
-content_width(::Union{Box,Wedge,Stack,Column,Scroll}, rect) = maximum(field"width", rect.children, init=0px) + extra(rect, Axis.x)
+content_width(::Row, rect) = sum_widths(rect.children) + rect.extra_x
+content_width(::Union{Box,Wedge,Stack,Column,Scroll}, rect) = max_widths(rect.children) + rect.extra_x
 content_width(::Container, rect) = nothing
 content_width(img::Image, rect) = begin
   img.height.preferred == 0px && return nothing
@@ -257,8 +296,8 @@ content_width(img::Image, rect) = begin
 end
 
 "How tall a container's content is"
-content_height(::Column, rect) = sum(field"height", rect.children, init=0px) + extra(rect, Axis.y)
-content_height(::Container, rect) = maximum(field"height", rect.children, init=0px) + extra(rect, Axis.y)
+content_height(::Column, rect) = sum_heights(rect.children) + rect.extra_y
+content_height(::Container, rect) = max_heights(rect.children) + rect.extra_y
 content_height(img::Image, rect) = rect.width / aspect(img)
 
 aspect(img::Image) = img.aspect > 0 ? img.aspect : isempty(img.src) ? 1.0 : image_aspect(img.src)
@@ -284,24 +323,26 @@ isshrinkable(ui::Union{ConcreteText,Text}, ::Field{:height}) = false
 const slack = 0.01px
 
 "Distribute the excess width accross all elements that can accept it"
-function grow!(ui::ConcreteRect, direction::Axis)
-  prop = field(ui, direction)
+grow!(ui::ConcreteRect, direction::Axis) = direction == Axis.x ? grow_axis!(ui, field"width") : grow_axis!(ui, field"height")
+
+function grow_axis!(ui::ConcreteRect, prop::Field)
   remainder = remaining_size(ui, prop)
   remainder > slack || return remainder
-  growable = sort!(filter(ui->isgrowable(ui, prop), ui.children), by=prop)
+  growable = ConcreteUI[c for c in ui.children if isgrowable(c, prop)]
+  isempty(growable) && return remainder
+  sort!(growable, by=c -> child_size(c, prop))
   while !isempty(growable) && remainder > slack
-    smallest, next_smallest = best(growable, by=prop)
-    diff = next_smallest == 0px ? remainder/length(smallest) : next_smallest - getproperty(smallest[1], prop)
-    togrow = min(remainder/length(smallest), diff)
+    smallest, next_smallest = best_axis(growable, prop, >)
+    diff = next_smallest == 0px ? remainder / length(smallest) : next_smallest - child_size(smallest[1], prop)
+    togrow = min(remainder / length(smallest), diff)
     for child in smallest
-      size = getproperty(child, prop) + togrow
-      setproperty!(child, prop, size)
+      size = child_size(child, prop) + togrow
+      set_child_size!(child, prop, size)
       remainder -= togrow
-      size = getproperty(child, prop)
       m = maxsize(child, prop)
       if m <= size # When an item has reached it's max size it's no longer growable
         deleteat!(growable, findfirst(==(child), growable))
-        setproperty!(child, prop, m)
+        set_child_size!(child, prop, m)
         remainder += (size - m) # correct for over subtraction
       end
     end
@@ -309,43 +350,49 @@ function grow!(ui::ConcreteRect, direction::Axis)
   remainder
 end
 
-function shrink!(ui::ConcreteRect, remainder::Length, direction::Axis)
-  prop = field(ui, direction)
+shrink!(ui::ConcreteRect, remainder::Length, direction::Axis) =
+  direction == Axis.x ? shrink_axis!(ui, inpx(remainder), field"width") : shrink_axis!(ui, inpx(remainder), field"height")
+
+function shrink_axis!(ui::ConcreteRect, remainder::px, prop::Field)
   remainder < -slack || return remainder
-  shrinkable = sort!(filter(ui->isshrinkable(ui, prop), ui.children), by=prop, rev=true)
+  shrinkable = ConcreteUI[c for c in ui.children if isshrinkable(c, prop)]
+  isempty(shrinkable) && return remainder
+  sort!(shrinkable, by=c -> child_size(c, prop), rev=true)
   while !isempty(shrinkable) && remainder < -slack
-    biggest, next_biggest = best(shrinkable, by=prop, comp=isless)
-    diff = next_biggest == 0px ? remainder/length(biggest) : next_biggest - getproperty(biggest[1], prop)
-    toshrink = max(remainder/length(biggest), diff)
+    biggest, next_biggest = best_axis(shrinkable, prop, isless)
+    diff = next_biggest == 0px ? remainder / length(biggest) : next_biggest - child_size(biggest[1], prop)
+    toshrink = max(remainder / length(biggest), diff)
     for child in biggest
-      size = getproperty(child, prop)
-      setproperty!(child, prop,  size + toshrink)
+      size = child_size(child, prop) + toshrink
+      set_child_size!(child, prop, size)
       remainder -= toshrink
-      size = getproperty(child, prop)
-      min = minsize(child, prop)
+      mn = minsize(child, prop)
       # When an item has reached it's min size it's no longer shrinkable
-      if size <= min
+      if size <= mn
         deleteat!(shrinkable, findfirst(==(child), shrinkable))
-        setproperty!(child, prop, convert(px, min))
-        remainder += (size - min) # correct for over subtraction
+        set_child_size!(child, prop, mn)
+        remainder += (size - mn) # correct for over subtraction
       end
     end
   end
   remainder
 end
 
-remaining_size(ui::ConcreteRect, f::Field{:height}) = internalheight(ui) - sum(f, ui.children, init=0px)
-remaining_size(ui::ConcreteRect, f::Field{:width}) = internalwidth(ui) - sum(f, ui.children, init=0px)
+remaining_size(ui::ConcreteRect, ::Field{:height}) = (ui.height - ui.extra_y) - sum_heights(ui.children)
+remaining_size(ui::ConcreteRect, ::Field{:width}) = (ui.width - ui.extra_x) - sum_widths(ui.children)
 
 "Size children that ask for a percentage of this container"
-function resolve_percent!(cui::ConcreteRect, axis::Axis)
-  available = inner(cui, axis)
-  prop = field(axis)
+resolve_percent!(cui::ConcreteRect, axis::Axis) =
+  axis == Axis.x ? resolve_percent_axis!(cui, field"width") : resolve_percent_axis!(cui, field"height")
+
+function resolve_percent_axis!(cui::ConcreteRect, prop::Field)
+  available = prop === field"width" ? cui.width - cui.extra_x : cui.height - cui.extra_y
   for child in cui.children
     child isa ConcreteRect || continue
-    d = dimension(child.from, axis)
+    from = child.from::Container
+    d = prop === field"width" ? from.width : from.height
     d.percent > 0 || continue
-    setproperty!(child, prop, clamp(convert(px, available * d.percent), d.min, d.max))
+    set_child_size!(child, prop, clamp(available * d.percent, d.min, d.max))
   end
 end
 
@@ -354,14 +401,16 @@ Size children across the layout direction. Children that grow fill the space,
 and children sized by their content are clamped to it, which is what makes long
 text wrap inside a narrow Column. Children with a fixed size keep it.
 """
-function cross_fit!(cui::ConcreteRect, axis::Axis)
-  prop = field(axis)
-  available = inner(cui, axis)
+cross_fit!(cui::ConcreteRect, axis::Axis) =
+  axis == Axis.x ? cross_fit_axis!(cui, field"width") : cross_fit_axis!(cui, field"height")
+
+function cross_fit_axis!(cui::ConcreteRect, prop::Field)
+  available = prop === field"width" ? cui.width - cui.extra_x : cui.height - cui.extra_y
   for child in cui.children
-    if isgrowable(child, axis)
-      setproperty!(child, prop, clamp(available, minsize(child, prop), maxsize(child, prop)))
-    elseif axis == Axis.x && width_fits_content(child) && child.width > available
-      child.width = max(available, convert(px, minsize(child, prop)))
+    if isgrowable(child, prop)
+      set_child_size!(child, prop, clamp(available, minsize(child, prop), maxsize(child, prop)))
+    elseif prop === field"width" && width_fits_content(child) && child_width(child) > available
+      set_child_size!(child, prop, max(available, minsize(child, prop)))
     end
   end
 end
@@ -402,7 +451,7 @@ function fit_heights!(ui::Container, cui::ConcreteRect)
   end
   d = ui.height
   if d.preferred != 0px
-    cui.height = clamp(convert(px, d.preferred), d.min, d.max)
+    cui.height = clamp(d.preferred, d.min, d.max)
   elseif d.percent == 0
     cui.height = clamp(content_height(ui, cui), d.min, d.max)
   end
@@ -423,9 +472,11 @@ function fit_heights!(from::Text, ui::ConcreteText)
   # We use Skia's actual `capHeight` (varies by font, ~0.72–0.79 × em) instead
   # of Font.jl's 0.72 approximation so the reserved height matches what the
   # renderer will actually draw — otherwise glyphs appear high in their box.
-  caph = skia_cap_height(from)
-  leading = absolute(from.lineheight, from.size)
-  ui.height = caph + convert(px, (length(ui.lines) - 1) * leading)
+  if length(ui.lines) > 1
+    caph = skia_cap_height(from)
+    leading = absolute(from.lineheight, from.size)
+    ui.height = caph + convert(px, (length(ui.lines) - 1) * leading)
+  end
   nothing
 end
 
@@ -485,6 +536,19 @@ maxsize(ui::ConcreteText, ::Field{:height}) = ui.height
 maxsize(ui::ConcreteText, ::Field{:width}) = px(Inf)
 maxsize(ui::ConcreteUI, prop::Field) = maxsize(ui.from, prop)
 
+function best_axis(growable::Vector{ConcreteUI}, prop::Field, comp)
+  first_el = growable[1]
+  smallest_val = child_size(first_el, prop)
+  group = ConcreteUI[first_el]
+  for i in 2:length(growable)
+    next = growable[i]
+    next_val = child_size(next, prop)
+    comp(next_val, smallest_val) && return group, next_val
+    push!(group, next)
+  end
+  group, 0px
+end
+
 function best(growable; by=field"width", comp=(>))
   first = growable[1]
   smallest_val = getproperty(first, by)
@@ -514,19 +578,33 @@ font(t::Text) = skia_font(t.family, t.size, style(t))
 "The name of the style `t` is drawn in: its `subfamily`, or without one the name of its `weight`, like \"Bold\" for 700"
 style(t::Text) = !isempty(t.subfamily) || t.weight == 400 ? t.subfamily : weight_name(t.weight)
 
+const EMPTY_WORDS = SubString{String}[]
+const EMPTY_WIDTHS = px[]
+
 function initialize(ui::Text, parent)
-  words = split(ui.content)
   f = font(ui)
-  widths = px[text_width(f, w) for w in words]
-  # Text that wraps at words is as wide as `wraptext` counts it: a word and a
-  # space at a time. The whole line measured at once can be narrower, because
-  # of kerning, and then text in a box made to fit it would wrap its last word.
-  natural = ui.wrap == WrapMode.words && !isempty(words) ? words_width(widths, text_width(f, " ")) : natural_width(ui)
+  if ui.wrap == WrapMode.words
+    words = split(ui.content)
+    widths = px[text_width(f, w) for w in words]
+    # Text that wraps at words is as wide as `wraptext` counts it: a word and a
+    # space at a time. The whole line measured at once can be narrower, because
+    # of kerning, and then text in a box made to fit it would wrap its last word.
+    natural = !isempty(words) ? words_width(widths, text_width(f, " ")) : text_width(f, ui.content)
+    return ConcreteText(from=ui,
+                        width=natural,
+                        height=cap_height(f),  # natural height = visible glyph height (single line)
+                        words=words,
+                        widths=widths,
+                        parent=parent)
+  end
+  natural = ui.wrap == WrapMode.newlines ?
+    maximum(line -> text_width(f, line), split(ui.content, '\n'), init=0px) :
+    text_width(f, ui.content)
   ConcreteText(from=ui,
                width=natural,
-               height=cap_height(f),  # natural height = visible glyph height (single line)
-               words=words,
-               widths=widths,
+               height=cap_height(f),
+               words=EMPTY_WORDS,
+               widths=EMPTY_WIDTHS,
                parent=parent)
 end
 
@@ -622,13 +700,13 @@ end
 
 function position!(row::Row, ui::ConcreteRect)
   left, top = content_origin(row, ui)
-  h = inner(ui, Axis.y)
-  used = sum(field"width", ui.children, init=0px)
-  left = place(left, inner(ui, Axis.x), used, row.justify)
+  h = ui.height - ui.extra_y
+  used = sum_widths(ui.children)
+  left = place(left, ui.width - ui.extra_x, used, row.justify)
+  between = row.child_gap + row.border.between.width
   for child in ui.children
-    child.top = place(top, h, child.height, row.align)
-    child.left = left
-    left += child.width + row.between_width
+    set_child_pos!(child, left, place(top, h, child_height(child), row.align))
+    left += child_width(child) + between
     apply_translate!(child)
     position!(child.from, child)
   end
@@ -636,13 +714,13 @@ end
 
 function position!(col::Column, ui::ConcreteRect)
   left, top = content_origin(col, ui)
-  w = inner(ui, Axis.x)
-  used = sum(field"height", ui.children, init=0px)
-  top = place(top, inner(ui, Axis.y), used, col.justify)
+  w = ui.width - ui.extra_x
+  used = sum_heights(ui.children)
+  top = place(top, ui.height - ui.extra_y, used, col.justify)
+  between = col.child_gap + col.border.between.width
   for child in ui.children
-    child.left = place(left, w, child.width, col.align)
-    child.top = top
-    top += child.height + col.between_width
+    set_child_pos!(child, place(left, w, child_width(child), col.align), top)
+    top += child_height(child) + between
     apply_translate!(child)
     position!(child.from, child)
   end
@@ -650,9 +728,9 @@ end
 
 function position!(stack::Stack, ui::ConcreteRect)
   left, top = content_origin(stack, ui)
+  w, h = ui.width - ui.extra_x, ui.height - ui.extra_y
   for child in ui.children
-    child.top = place(top, inner(ui, Axis.y), child.height, stack.align)
-    child.left = place(left, inner(ui, Axis.x), child.width, stack.align)
+    set_child_pos!(child, place(left, w, child_width(child), stack.align), place(top, h, child_height(child), stack.align))
     apply_translate!(child)
     position!(child.from, child)
   end

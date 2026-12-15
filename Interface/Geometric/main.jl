@@ -8,10 +8,10 @@ const transparent = parse(Colorant, "transparent")
 const black = parse(Colorant, "black")
 
 @def struct Padding <: StyleNode
-  top::Length=0px
-  right::Length=0px
-  bottom::Length=0px
-  left::Length=0px
+  top::px=0px
+  right::px=0px
+  bottom::px=0px
+  left::px=0px
 end
 
 @property Padding.width = self.left + self.right
@@ -21,7 +21,7 @@ end
 @Enum BorderStyle none dotted dashed solid double
 
 @def struct BorderSide <: StyleNode
-  width::Length=0mm
+  width::px=0px
   style::BorderStyle=BorderStyle.none
   color::Colorant=black
 end
@@ -46,10 +46,10 @@ Border(v::BorderSide; between=false) = Border(v, v, v, v, between ? v : BorderSi
 Border(a::BorderSide, b::BorderSide) = Border(a, b, a, b, BorderSide())
 
 @def struct Radius <: StyleNode
-  tl::Length=0px
-  tr::Length=0px
-  br::Length=0px
-  bl::Length=0px
+  tl::px=0px
+  tr::px=0px
+  br::px=0px
+  bl::px=0px
 end
 
 # `radius(8px)` rounds every corner. `radius(8px, 0px)` rounds the two at the top and
@@ -65,9 +65,9 @@ space and `percent` (0–1) takes that fraction of the parent's inner size after
 padding and gaps. `min` and `max` clamp whichever of these applies.
 """
 @abstract struct Dimension <: StyleNode
-  min::Length=0px
-  max::Length=px(Inf)
-  preferred::Length=0px
+  min::px=0px
+  max::px=px(Inf)
+  preferred::px=0px
   grow::GrowType=GrowType.FitContent
   percent::Float64=0.0
 end
@@ -91,10 +91,10 @@ through the container, even if the container's background is see-through.
 A container that clips its children cuts off their shadows at its edges.
 """
 @def struct Shadow <: StyleNode
-  x::Length=0px
-  y::Length=0px
-  blur::Length=0px
-  spread::Length=0px
+  x::px=0px
+  y::px=0px
+  blur::px=0px
+  spread::px=0px
   color::Colorant=transparent
 end
 
@@ -108,8 +108,8 @@ Base.isempty(s::Shadow) = alpha(s.color) == 0
 end
 
 @def struct Offset <: StyleNode
-  x::Length=0mm
-  y::Length=0mm
+  x::px=0px
+  y::px=0px
 end
 
 padding(x, y) = Padding(top=y,bottom=y,left=x,right=x)
@@ -184,7 +184,7 @@ and height, or the place squashes it:
   padding::Padding=Padding()
   width::Width=Width()
   height::Height=Height()
-  child_gap::Length=0px
+  child_gap::px=0px
   align::Alignment=Alignment.Center
   justify::Alignment=Alignment.Start
   clip::Bool=false
