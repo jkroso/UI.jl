@@ -90,8 +90,14 @@ end
 
 # --- the files kept on the disk -----------------------------------------------------------------
 
+"The web cache folder of the person who runs Ladder now"
+own_cache() = joinpath(homedir(), "Library", "Caches", "Ladder", "web")
+
 "Where files are kept between runs, or \"\" to keep none"
-const CACHE = Ref(joinpath(homedir(), "Library", "Caches", "Ladder", "web"))
+const CACHE = Ref(own_cache())
+
+# A built app keeps the value that the line above had on the Mac that built it, so it is worked out again at each start
+__init__() = (CACHE[] = own_cache(); nothing)
 const CACHE_MOST = 512 * 1024 * 1024    # bytes: when the kept files come to more than this, the ones used longest ago are deleted
 const LONGEST_GUESS = 7 * 24 * 3600.0   # seconds: the longest that a file whose site doesn't say how long it stays fresh is used without asking
 const PRUNED = Ref(0.0)                 # when the kept files were last counted
