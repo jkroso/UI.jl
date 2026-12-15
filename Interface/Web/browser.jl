@@ -1257,9 +1257,10 @@ onkey(b::Browser, ev::KeyRelease{Keys.mouse_middle}) = begin
   handled
 end
 
-onkey(b::Browser, ev::KeyPress{K}) where K = begin
+onkey(b::Browser, ev::KeyPress{K}) where K = browser_keydown!(b, ev.window, K, ev.is_repeat)
+
+browser_keydown!(b::Browser, w, K::Keys, is_repeat::Bool) = begin
   b.active || return nothing
-  w = ev.window
   # The other buttons of the mouse do nothing here
   K in (Keys.mouse_right, Keys.mouse_back, Keys.mouse_forward) && return nothing
   cmd, shift = Keys.cmd in w.keys, Keys.shft in w.keys
@@ -1271,7 +1272,7 @@ onkey(b::Browser, ev::KeyPress{K}) where K = begin
     wake!(b)
     return handled
   end
-  keydown() = Live.key!(l, "keydown", name; code=key_code(K), repeat=ev.is_repeat, shift, meta=cmd, ctrl=Keys.ctrl in w.keys, alt=Keys.opt in w.keys)
+  keydown() = Live.key!(l, "keydown", name; code=key_code(K), repeat=is_repeat, shift, meta=cmd, ctrl=Keys.ctrl in w.keys, alt=Keys.opt in w.keys)
   # A key that's held with others types nothing itself. The page's scripts hear it go down, and the app has it too.
   if K in HELD
     l === nothing || (keydown(); l.scripts.changed && wake!(b))
@@ -1306,9 +1307,10 @@ onkey(b::Browser, ev::KeyPress{K}) where K = begin
   handled
 end
 
-onkey(b::Browser, ev::KeyRelease{K}) where K = begin
+onkey(b::Browser, ev::KeyRelease{K}) where K = browser_keyup!(b, ev.window, K)
+
+browser_keyup!(b::Browser, w, K::Keys) = begin
   b.active || return nothing
-  w = ev.window
   l, name = live(b), key_name(K, Keys.shft in w.keys)
   (l === nothing || name === nothing) && return nothing
   Live.key!(l, "keyup", name; code=key_code(K), shift=Keys.shft in w.keys, meta=Keys.cmd in w.keys, ctrl=Keys.ctrl in w.keys, alt=Keys.opt in w.keys)
