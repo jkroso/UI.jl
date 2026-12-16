@@ -2205,6 +2205,16 @@ end
 ontype(w::Window, e::Typed) = begin
   t = get(_tools, objectid(w), nothing)
   t !== nothing && tool_input(t, w, e) && return
+  # A popup sees what's typed first, as it does a key, unless a field in it has the keyboard. A menu takes it,
+  # so that no letter goes into the text behind.
+  popup = key_popup(w)
+  if popup !== nothing && popup.content isa SemanticUI
+    p = w.focus
+    while p !== nothing && p !== popup.content
+      p = hasproperty(p, :parent) ? p.parent : nothing
+    end
+    p === nothing && emit(popup.content, e) === handled && return
+  end
   w.focus === nothing || emit(w.focus, e)
 end
 
