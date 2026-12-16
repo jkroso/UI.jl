@@ -4,7 +4,7 @@
 @use "github.com/jkroso/Font.jl" ["units" px pt]
 @use "../Geometric"...
 @use "../Specific"...
-@use "../abstract" adopt_theme! UITree SemanticUI describe mixin! add_child! describe! focus theme light scale handled sized
+@use "../abstract" adopt_theme! UITree SemanticUI describe mixin! add_child! describe! focus theme light scale handled sized paint_key
 @use "../draw" draw hittest ishovered cursor
 @use "./Icon" Icon
 @use Colors: @colorant_str
@@ -237,6 +237,13 @@ describe_item(item::TreeItem, tree::ListTree) = begin
 end
 
 # Draw (self-connector lines only — ancestor through-lines and chevrons are GeometricUI)
+
+paint_key(item::TreeItem, ui) = begin
+  item.left = ui.left
+  d = depth(item)
+  (d == 0 || !find_list_tree(item).guides) && return :none
+  (d, is_last_tree_item(item), theme(item).line)
+end
 
 draw(ctx, size, ui::ConcreteRect, item::TreeItem) = begin
   item.left = ui.left

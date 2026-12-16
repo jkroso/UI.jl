@@ -2,7 +2,7 @@
 @use "github.com/jkroso/Font.jl" ["units" px]
 @use "../Geometric"...
 @use "../Specific"...
-@use "../abstract" SemanticUI describe theme inputs
+@use "../abstract" SemanticUI describe theme inputs paint_key
 @use "../draw" draw
 @use "./SVG" SVG SVGPath parse_svg_file render_svg
 @use Colors: Colorant, @colorant_str
@@ -33,5 +33,6 @@ end
 
 # What `describe` reads, so that it only runs again when one of these changes
 inputs(i::Icon) = (i.name, i.color, i.size)
+paint_key(i::Icon, ui) = (i.name, i.color, i.size)
 
 export Icon

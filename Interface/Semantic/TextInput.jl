@@ -5,7 +5,7 @@
 @use "github.com/jkroso/Units.jl" Length
 @use "../Geometric"...
 @use "../Specific"... text_width font
-@use "../abstract" SemanticUI WrapMode describe integrate window_of focus theme scale handled sized tabstop tabbed!
+@use "../abstract" SemanticUI WrapMode describe integrate window_of focus theme scale handled sized tabstop tabbed! paint_key
 @use "../draw" draw cursor rect clipboard clipboard! with_clip redraw_in!
 @use "../fonts" skia_font
 @use Colors: @colorant_str, Colorant, RGBA
@@ -329,6 +329,12 @@ focused(input::TextInput) = (w = window_of(input); w !== nothing && w.focus === 
 
 "True for the half of each second that the caret shows. It always shows just after a key press."
 caret_shows(input::TextInput) = (elapsed = time() - input.last_action; elapsed < 0.5 || mod(elapsed - 0.5, 1.0) < 0.5)
+
+paint_key(input::TextInput, ui) = begin
+  input.colours !== nothing && return :always
+  foc = focused(input)
+  (input.text, input.cursor, input.anchor, input.scroll, foc, foc && caret_shows(input), ink(input))
+end
 
 draw(ctx, size, ui::ConcreteRect, input::TextInput) = begin
   ct = find_concrete_text(ui)

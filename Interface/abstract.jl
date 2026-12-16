@@ -269,6 +269,31 @@ turns all of this off, to check.
 """
 inputs(node) = nothing
 
+"""
+What a custom `draw(ctx, size, ui, node)` paints. Define it for a node with a
+custom `draw` method so unchanged frames can skip repainting its region:
+
+    paint_key(icon::Icon, ui) = (icon.name, icon.color, icon.size)
+
+Return `:none` when `draw` draws no pixels (metadata/side-effect only), or
+`:always` (the default) to repaint `ui`'s bounds on every frame.
+"""
+paint_key(node, ui) = :always
+
+"""
+Logical rectangle `(left, top, width, height)` in px (as `Float64`s) that a
+custom `draw(ctx, size, ui, node)` may paint outside `ui`'s own layout box,
+or `nothing` when it paints strictly within `ui`'s bounds.
+"""
+paint_bounds(node, ui) = nothing
+
+"""
+Optional fine-grained dirty rectangles `(left, top, width, height)` in px
+when `paint_key(node, ui)` changes from `prev` to `cur`, or `nothing` to
+repaint `ui`'s full bounds.
+"""
+paint_dirty(node, ui, prev, cur) = nothing
+
 "Set this to `false` to describe and lay out everything on every frame, whatever `inputs` say"
 const skipping = Ref(true)
 

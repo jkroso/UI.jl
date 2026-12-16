@@ -4,7 +4,7 @@
 @use "github.com/jkroso/Font.jl" ["units" px]
 @use "../Geometric"...
 @use "../Specific"...
-@use "../abstract" SemanticUI describe
+@use "../abstract" SemanticUI describe paint_key
 @use "../draw" draw
 @use Colors: Colorant, RGBA, N0f8, @colorant_str, red, green, blue, alpha
 @use Skia
@@ -99,5 +99,6 @@ render_svg(ctx, ui::ConcreteRect, paths::Vector{SVGPath}, viewbox::NTuple{4,Floa
   render_svg(ctx, ui.left, ui.top, ui.width, ui.height, paths, viewbox, color)
 
 draw(ctx, size, ui::ConcreteRect, svg::SVG) = render_svg(ctx, ui, svg.paths, svg.viewbox, svg.color)
+paint_key(svg::SVG, ui) = (svg.paths, svg.viewbox, svg.color)
 
 export SVG, SVGPath, parse_svg_file, render_svg

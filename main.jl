@@ -17,20 +17,20 @@ export padding, background, border, shadow, Shadow, BorderSide, BorderStyle, Rad
 
 export ConcreteText, ConcreteRect, font, skia_cap_height
 
-@use "./Interface/abstract" SemanticUI GeometricUI ConcreteUI WrapMode Theme light dark describe describe! integrate inputs version reuse! carry! add_child! detach! mixin! window_of focus onblur tabstop tabbed! with_theme theme handled
+@use "./Interface/abstract" SemanticUI GeometricUI ConcreteUI WrapMode Theme light dark describe describe! integrate inputs paint_key paint_bounds paint_dirty version reuse! carry! add_child! detach! mixin! window_of focus onblur tabstop tabbed! with_theme theme handled
 
 export SemanticUI, GeometricUI, ConcreteUI, WrapMode, Theme, light, dark,
-       describe, describe!, integrate, inputs, version, reuse!, carry!,
+       describe, describe!, integrate, inputs, paint_key, paint_bounds, paint_dirty, version, reuse!, carry!,
        add_child!, detach!, mixin!, window_of, focus, onblur, tabstop, tabbed!,
        with_theme, theme, handled
 
 # `handled` is bound with the nodes. `onpinch` is bound with the window.
-@use "./Interface/draw" draw ui hittest emit ontaken rect scene clipboard clipboard! popup! close_popup! show_menu! hide_menu! show_tooltip! hide_tooltip! ishovered cursor open_url invalidate_layout! set_tool! clear_tool! window_tool app_size draw_tool draw_tool_under tool_input tool_cursor inside offset! frame_stats FrameStats semantic_source viewport redraw_in! MouseScroll Pinch placed! popups with_clip with_round_clip Bubble sync_mouse! popup_at frame changed! click_starts! click_ends!
+@use "./Interface/draw" draw ui hittest emit ontaken rect scene clipboard clipboard! popup! close_popup! show_menu! hide_menu! show_tooltip! hide_tooltip! ishovered cursor open_url invalidate_layout! set_tool! clear_tool! window_tool app_size draw_tool draw_tool_under tool_draws tool_input tool_cursor inside offset! frame_stats FrameStats semantic_source viewport redraw_in! MouseScroll Pinch placed! popups with_clip with_round_clip Bubble sync_mouse! popup_at frame changed! click_starts! click_ends!
 
 export draw, ui, hittest, emit, ontaken, rect, scene, clipboard, clipboard!,
        popup!, close_popup!, show_menu!, hide_menu!, show_tooltip!, hide_tooltip!,
        ishovered, cursor, open_url, invalidate_layout!, set_tool!, clear_tool!,
-       window_tool, app_size, draw_tool, draw_tool_under, tool_input, tool_cursor, inside, offset!,
+       window_tool, app_size, draw_tool, draw_tool_under, tool_draws, tool_input, tool_cursor, inside, offset!,
        frame_stats, FrameStats, semantic_source, viewport, redraw_in!, MouseScroll, Pinch, placed!,
        popups, with_clip, with_round_clip, Bubble, sync_mouse!, popup_at, frame, changed!, click_starts!, click_ends!
 

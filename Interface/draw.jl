@@ -1,17 +1,17 @@
 @use "github.com/jkroso/Prospects.jl" Field @def
-@use "github.com/jkroso/MiniFB.jl/skia"... SkiaFont font_metrics text_bounds sk_color
+@use "github.com/jkroso/MiniFB.jl/skia"... SkiaFont font_metrics text_bounds sk_color invalidate_surface!
 @use "github.com/jkroso/MiniFB.jl"... int KeyEvent flt onscroll onfiledrop
 @use "github.com/jkroso/Font.jl" cap_height ["units" px absolute]
 @use GeometryBasics: Vec2
 @use Colors: @colorant_str, RGBA, Colorant, alpha, red, green, blue
 @use Skia
 @use GLFW
-@use "./abstract" edits epoch ambient timed! theme with_theme Theme describe Root UITree SemanticUI GeometricUI ConcreteUI WrapMode mixin! window_of scale same semantic_parent handled sized focus tabstop tabbed!
+@use "./abstract" edits epoch ambient timed! theme with_theme Theme describe Root UITree SemanticUI GeometricUI ConcreteUI WrapMode mixin! window_of scale same semantic_parent handled sized focus tabstop tabbed! skipping paint_key paint_bounds paint_dirty
 @use "./Geometric"...
 @use "./Specific"... position!
 @use "./fonts" skia_font
 @use "./window" onpinch watch_pinch! watch_swipes! watch_drops! scrolled_by_wheel
-@use "./image" image_source
+@use "./image" image_source has_image
 
 "Draw the lines a container puts between its children, centred in each gap"
 function draw_between(ctx, ui::ConcreteRect)
@@ -57,10 +57,43 @@ function with_round_clip(f, ctx, left::px, top::px, w::px, h::px, r::px)
   end
 end
 
+const _custom_draw_cache = Dict{DataType,Bool}()
+const _custom_draw_world = Ref(UInt(0))
+const _default_draw_method = Ref{Any}(nothing)
+
+has_custom_draw(@nospecialize(src)) = begin
+  T = typeof(src)
+  w = Base.get_world_counter()
+  if _custom_draw_world[] != w
+    empty!(_custom_draw_cache)
+    _custom_draw_world[] = w
+    _default_draw_method[] = which(draw, Tuple{Any,Any,ConcreteRect,Any})
+  end
+  hit = get(_custom_draw_cache, T, nothing)
+  hit !== nothing && return hit
+  def = _default_draw_method[]
+  res = which(draw, Tuple{Any,Any,ConcreteRect,T}) !== def
+  _custom_draw_cache[T] = res
+  res
+end
+
 "True iff drawing `ui` is a no-op given the canvas's current clip. Lets us
 skip the entire subtree of an off-screen child without any rasterization
 work. Outside a clip context this always returns false."
 @inline function quick_reject(ctx, ui::ConcreteUI)
+  if ui isa ConcreteRect
+    src = ui.from.from
+    if src !== nothing && has_custom_draw(src)
+      # Zero-area custom-draw nodes (e.g. colour/palette state markers) must not be skipped
+      (ui.width <= 0px || ui.height <= 0px) && return false
+      pb = paint_bounds(src, ui)
+      if pb !== nothing
+        rect = Ref(Skia.sk_rect_t(Float32(pb[1]), Float32(pb[2]),
+                                   Float32(pb[1] + pb[3]), Float32(pb[2] + pb[4])))
+        return Skia.sk_canvas_quick_reject_rect(ctx, rect)
+      end
+    end
+  end
   l, t, r, b = shadow_reach(ui)
   rect = Ref(Skia.sk_rect_t(flt(ui.left - l), flt(ui.top - t),
                              flt(ui.left + ui.width + r), flt(ui.top + ui.height + b)))
@@ -625,7 +658,7 @@ follow!(w, scene::ConcreteRect) = begin
     end
   end
   # These rectangles were looked up before the popups were put in place, so look them up again when next asked
-  delete!(_rects, id)
+  mark_rects_dirty!(id)
 end
 
 const other_side = Dict(:bottom => :top, :top => :bottom, :left => :right, :right => :left)
@@ -995,11 +1028,24 @@ const _scenes = Dict{UInt, ConcreteRect}()
 "The layout a window last drew: the rectangle of its whole app, with a rectangle in it for each element. `nothing` before the first frame."
 scene(w::AbstractWindow) = get(_scenes, objectid(w), nothing)
 
-# Each window's list of where its last layout put each semantic node. It's made
-# the first time `rect` is asked for one after a frame.
-const _rects = Dict{UInt, IdDict{SemanticUI,ConcreteRect}}()
+# Each window's list of where its last layout put each semantic node. It's kept
+# across frames and only refilled (reusing the backing IdDict) when the scene
+# tree or popups changed and `rect` is actually asked for.
+mutable struct RectIndex
+  dict::IdDict{SemanticUI,ConcreteRect}
+  dirty::Bool
+  has_popups::Bool
+end
 
-index_rects!(index, ui::ConcreteRect) = begin
+const _rects = Dict{UInt, RectIndex}()
+
+mark_rects_dirty!(id::UInt) = begin
+  ri = get(_rects, id, nothing)
+  ri === nothing || (ri.dirty = true)
+  nothing
+end
+
+index_rects!(index::IdDict{SemanticUI,ConcreteRect}, ui::ConcreteRect) = begin
   from = ui.from
   source = from isa GeometricUI ? from.from : nothing
   source isa SemanticUI && get!(index, source, ui)
@@ -1021,15 +1067,21 @@ the node, or where to put a menu:
 rect(node::SemanticUI) = begin
   w = window_of(node)
   w === nothing && return nothing
-  index = get!(_rects, objectid(w)) do
-    index = IdDict{SemanticUI,ConcreteRect}()
-    s = scene(w)
-    s === nothing || index_rects!(index, s)
-    for popup in popups(w)
-      popup.scene === nothing || index_rects!(index, popup.scene)
-    end
-    index
+  ri = get!(_rects, objectid(w)) do
+    RectIndex(IdDict{SemanticUI,ConcreteRect}(), true, false)
   end
+  if ri.dirty
+    empty!(ri.dict)
+    s = scene(w)
+    s === nothing || index_rects!(ri.dict, s)
+    ps = popups(w)
+    ri.has_popups = !isempty(ps)
+    for popup in ps
+      popup.scene === nothing || index_rects!(ri.dict, popup.scene)
+    end
+    ri.dirty = false
+  end
+  index = ri.dict
   found = get(index, node, nothing)
   (found !== nothing || getfield(node, :slot) == 0) && return found
   # `node` was made by a `describe` on an earlier frame. This frame's one is where it is now.
@@ -1083,6 +1135,9 @@ draw_tool_under(ctx, window, tool, scene) = nothing
 tool_input(tool, window, event) = false
 "The mouse cursor that `tool` wants at the point `pos` of the window, as `cursor` gives for a node, or `nothing` to leave it to the app"
 tool_cursor(tool, window, pos) = nothing
+"True when `tool` will draw overlays on `window` in this frame. Tools that are attached permanently but idle can return `false` to allow dirty-rect repainting."
+tool_draws(::Nothing, window) = false
+tool_draws(tool, window) = true
 
 """
 The size the app in `node`'s window is laid out at, or `nothing` when `node`
@@ -1139,6 +1194,9 @@ end
   layout::Float64 = 0.0
   draw::Float64 = 0.0
   elements::Int = 0
+  dirty_rects::Int = -1
+  dirty_area::Float64 = 1.0
+  scroll_blitted::Bool = false
 end
 
 const _stats = Dict{UInt, FrameStats}()
@@ -1156,6 +1214,592 @@ count_elements(ui::ConcreteRect) = begin
 end
 count_elements(::ConcreteUI) = 1
 
+# --- dirty-rect scene diffing and scroll-blit planning -----------------------
+
+const Rect4 = NTuple{4,Float64}
+
+struct NodeSnap
+  bounds::Rect4       # effective visual bounds (clipped to ancestor clips)
+  rect::Rect4         # layout rect (left, top, width, height)
+  self_sig::UInt      # hash of this node's own visual properties (excluding Scroll offset/scrollbar)
+  tree_sig::UInt      # subtree visual hash, or 0 if any node inside has custom_key === :always
+  rel_sig::UInt       # translation-invariant subtree visual hash (for O(1) scroll-blit matching), or 0 if :always
+  transparent::Bool   # true if container paints nothing of its own (no bg, border, shadow, image, wedge, custom draw)
+  cacheable::Bool     # true if subtree has no custom-draw/Scroll/Image nodes and can be reused O(1) when ConcreteRect is reused
+  custom_key::Any     # paint_key result (:always, value, or nothing)
+  scroll_info::Union{Nothing,Tuple{Float64,Float64,Float64,Bool,UInt}}  # (offset, content_h, viewport, bar_vis, bar_sig)
+  children::Vector{NodeSnap}
+end
+
+const EMPTY_SNAPS = NodeSnap[]
+const SnapCache = IdDict{ConcreteUI,Tuple{Rect4,NodeSnap,Bool,Bool}}
+
+struct WindowSnap
+  size::Tuple{Float64,Float64}
+  had_popups::Bool
+  had_tool::Bool
+  has_above::Bool
+  has_transform::Bool
+  root::NodeSnap
+  cache::SnapCache
+  spare::SnapCache
+end
+
+const _snaps = Dict{UInt,WindowSnap}()
+const _empty_snap_cache = SnapCache()
+
+@inline intersect_rect(a::Rect4, b::Rect4)::Rect4 = begin
+  x0 = max(a[1], b[1])
+  y0 = max(a[2], b[2])
+  x1 = min(a[1] + a[3], b[1] + b[3])
+  y1 = min(a[2] + a[4], b[2] + b[4])
+  (x0, y0, max(0.0, x1 - x0), max(0.0, y1 - y0))
+end
+
+@inline expand_rect(r::Rect4, pad::Float64)::Rect4 =
+  (r[3] <= 0.0 || r[4] <= 0.0) ? r : (r[1] - pad, r[2] - pad, r[3] + 2pad, r[4] + 2pad)
+
+@inline union_rect(a::Rect4, b::Rect4)::Rect4 = begin
+  x0 = min(a[1], b[1])
+  y0 = min(a[2], b[2])
+  x1 = max(a[1] + a[3], b[1] + b[3])
+  y1 = max(a[2] + a[4], b[2] + b[4])
+  (x0, y0, x1 - x0, y1 - y0)
+end
+
+@inline rects_overlap(a::Rect4, b::Rect4, pad::Float64=2.0) =
+  a[1] - pad <= b[1] + b[3] && b[1] - pad <= a[1] + a[3] &&
+  a[2] - pad <= b[2] + b[4] && b[2] - pad <= a[2] + a[4]
+
+@inline qpx(x::Float64) = round(Int64, x * 64.0)
+
+@inline hash_side(s::BorderSide, h::UInt) =
+  isempty(s) ? h : hash(s.width, hash(s.style, hash(sk_color(s.color), h)))
+
+@inline hash_container_style(from::Container) = begin
+  bg = sk_color(from.background.color)
+  h = hash(bg, hash(from.opacity, hash(from.clip, hash(from.clip_x, hash(from.above)))))
+  b = from.border
+  if !(isempty(b.top) && isempty(b.right) && isempty(b.bottom) && isempty(b.left) && isempty(b.between))
+    h = hash_side(b.top, hash_side(b.right, hash_side(b.bottom, hash_side(b.left, hash_side(b.between, h)))))
+  end
+  rad = from.radius
+  if rad.tl != 0px || rad.tr != 0px || rad.br != 0px || rad.bl != 0px
+    h = hash(rad.tl, hash(rad.tr, hash(rad.br, hash(rad.bl, h))))
+  end
+  sh = from.shadow
+  if !isempty(sh)
+    h = hash(sh.x, hash(sh.y, hash(sh.blur, hash(sh.spread, hash(sk_color(sh.color), h)))))
+  end
+  h
+end
+
+snap_text(ui::ConcreteText, clip::Rect4) = begin
+  f = ui.from
+  r = (Float64(flt(ui.left)), Float64(flt(ui.top)), Float64(flt(ui.width)), Float64(flt(ui.height)))
+  # Expand slightly for glyph overhang/antialiasing
+  b = intersect_rect((r[1] - 2.0, r[2] - 2.0, r[3] + 4.0, r[4] + 4.0), clip)
+  h = hash(ui.lines, hash(f.size, hash(f.family, hash(f.subfamily, hash(sk_color(f.color), hash(f.align, hash(f.lineheight)))))))
+  th = hash(b, hash(r, h))
+  th == UInt(0) && (th = UInt(1))
+  rh = hash(qpx(r[3]), hash(qpx(r[4]), h))
+  rh == UInt(0) && (rh = UInt(1))
+  (NodeSnap(b, r, h, th, rh, false, true, nothing, nothing, EMPTY_SNAPS), false, false)
+end
+
+snap_node(ui::ConcreteText, clip::Rect4, win::Rect4, prev_cache::SnapCache, next_cache::SnapCache) =
+  snap_text(ui, clip)
+
+snap_node(ui::ConcreteRect, clip::Rect4, win::Rect4, prev_cache::SnapCache, next_cache::SnapCache) = begin
+  from = ui.from
+  has_above = from.above
+  r = (Float64(flt(ui.left)), Float64(flt(ui.top)), Float64(flt(ui.width)), Float64(flt(ui.height)))
+  if ui.reused && !has_above
+    hit = get(prev_cache, ui, nothing)
+    if hit !== nothing && hit[2].cacheable && hit[1] == clip && hit[2].rect == r
+      next_cache[ui] = hit
+      return (hit[2], hit[3], hit[4])
+    end
+  end
+  has_transform = from.rotate != 0 || from.scale != 1
+  sl, st, sr, sb = shadow_reach(ui)
+  raw_b = (r[1] - Float64(flt(sl)), r[2] - Float64(flt(st)),
+           r[3] + Float64(flt(sl + sr)), r[4] + Float64(flt(st + sb)))
+  src = from.from
+  custom_key = nothing
+  node_has_custom = false
+  if src !== nothing && has_custom_draw(src)
+    node_has_custom = true
+    pk = paint_key(src, ui)
+    if pk === :none
+      custom_key = nothing
+    else
+      custom_key = pk
+      pb = paint_bounds(src, ui)
+      if pb !== nothing
+        pb4 = (Float64(pb[1]), Float64(pb[2]), Float64(pb[3]), Float64(pb[4]))
+        raw_b = (raw_b[3] > 0.0 && raw_b[4] > 0.0) ? union_rect(raw_b, pb4) : pb4
+      end
+    end
+  end
+  eff_clip = has_above ? win : clip
+  b = intersect_rect(raw_b, eff_clip)
+  h = hash_container_style(from)
+  node_cacheable = !node_has_custom && !has_above
+  if from isa Image
+    node_cacheable = false
+    img = isempty(from.src) ? nothing : (has_image(from.src) || isfile(from.src) ? image_source(from.src) : nothing)
+    h = hash(from.src, hash(img === nothing ? UInt(0) : objectid(img), h))
+  elseif from isa Wedge
+    h = hash((from.inner, from.outer, from.start, from.sweep), h)
+  end
+  scroll_info = nothing
+  if from isa Scroll
+    node_cacheable = false
+    vis = scrollbar_visible(from)
+    geom = vis ? scrollbar_geometry(ui, from) : nothing
+    bar_sig = hash((vis, from.dragging, from.thumb_hover, sk_color(from.scrollbar_color), sk_color(from.scrollbar_track), geom))
+    scroll_info = (Float64(flt(from.offset)), Float64(flt(from.content_height)), Float64(flt(from.viewport)), vis, bar_sig)
+  end
+  child_clip = if from isa Scroll || from.clip
+    intersect_rect(r, eff_clip)
+  elseif from.clip_x
+    intersect_rect((r[1], eff_clip[2], r[3], eff_clip[4]), eff_clip)
+  else
+    eff_clip
+  end
+  n = length(ui.children)
+  kids = n == 0 ? EMPTY_SNAPS : Vector{NodeSnap}(undef, n)
+  has_always = custom_key === :always
+  ck_h = custom_key === :always ? UInt(0) : hash(custom_key)
+  si_h = scroll_info === nothing ? UInt(0) : hash(scroll_info)
+  th = hash(b, hash(r, hash(h, hash(ck_h, si_h))))
+  rh = hash(qpx(r[3]), hash(qpx(r[4]), hash(h, hash(ck_h, si_h))))
+  @inbounds for i in 1:n
+    ks, ka, kt = snap_node(ui.children[i], child_clip, win, prev_cache, next_cache)
+    kids[i] = ks
+    has_above |= ka
+    has_transform |= kt
+    node_cacheable &= ks.cacheable
+    if ks.tree_sig == UInt(0)
+      has_always = true
+    else
+      th = hash(ks.tree_sig, th)
+      rh = hash(qpx(ks.rect[1] - r[1]), hash(qpx(ks.rect[2] - r[2]), hash(ks.rel_sig, rh)))
+    end
+  end
+  tree_sig = has_always ? UInt(0) : (th == UInt(0) ? UInt(1) : th)
+  rel_sig = has_always ? UInt(0) : (rh == UInt(0) ? UInt(1) : rh)
+  transparent = custom_key === nothing && !(from isa Image) && !(from isa Wedge) && !(from isa Scroll) &&
+                alpha(from.background.color) == 0 && isempty(from.shadow) &&
+                isempty(from.border.top) && isempty(from.border.right) &&
+                isempty(from.border.bottom) && isempty(from.border.left) && isempty(from.border.between)
+  snap = NodeSnap(b, r, h, tree_sig, rel_sig, transparent, node_cacheable, custom_key, scroll_info, kids)
+  if node_cacheable && ui.from.from isa SemanticUI
+    next_cache[ui] = (clip, snap, has_above, has_transform)
+  end
+  (snap, has_above, has_transform)
+end
+
+push_dirty!(dirty::Vector{Rect4}, r::Rect4, clip::Rect4) = begin
+  c = intersect_rect(expand_rect(r, 1.0), clip)
+  (c[3] > 0.0 && c[4] > 0.0) && push!(dirty, c)
+  nothing
+end
+
+"Collect shifted leaf/block snaps inside a Scroll container, unwrapping single-child transparent wrapper boxes."
+unwrap_scroll_content(snap::NodeSnap, ui::ConcreteUI) = begin
+  s, u = snap, ui
+  while length(s.children) == 1 && u isa ConcreteRect && length(u.children) == 1 &&
+        s.custom_key === nothing && alpha(u.from.background.color) == 0 &&
+        isempty(u.from.border.top) && isempty(u.from.border.right) &&
+        isempty(u.from.border.bottom) && isempty(u.from.border.left) &&
+        isempty(u.from.border.between) && isempty(u.from.shadow)
+    s = @inbounds s.children[1]
+    u = @inbounds u.children[1]
+  end
+  (s, u)
+end
+
+@inline is_vertical_group(k::NodeSnap) =
+  k.transparent && length(k.children) > 1 &&
+  @inbounds(k.children[2].rect[2] >= k.children[1].rect[2] + k.children[1].rect[4] - 1.0)
+
+"Collect visible scroll items intersecting `[top, bot]`, descending through transparent vertical multi-child wrappers (e.g. a single CodeBlock wrapping visible lines) without splitting horizontal rows."
+collect_scroll_items!(out::Vector{NodeSnap}, snap::NodeSnap, top::Float64, bot::Float64) = begin
+  for k in snap.children
+    y0, y1 = k.rect[2], k.rect[2] + k.rect[4]
+    (y1 <= top || y0 >= bot) && continue
+    if is_vertical_group(k)
+      collect_scroll_items!(out, k, top, bot)
+    else
+      push!(out, k)
+    end
+  end
+  out
+end
+
+"Attempt a pixel-exact vertical scroll-blit for a `Scroll` node whose offset changed by `dy`."
+try_scroll_blit!(dirty::Vector{Rect4}, scroll_blits::Vector{Tuple{ConcreteRect,NTuple{6,Float64}}},
+                 prev::NodeSnap, cur::NodeSnap, cur_ui::ConcreteRect, clip::Rect4) = begin
+  isempty(scroll_blits) || return false
+  (prev.scroll_info !== nothing && cur.scroll_info !== nothing) || return false
+  (prev.rect == cur.rect && prev.bounds == cur.bounds && prev.self_sig == cur.self_sig) || return false
+  (prev.custom_key === nothing && cur.custom_key === nothing) || return false
+  # Scroll container must be clipped to its viewport and unobscured by clipping mismatch
+  vx, vy, vw, vh = cur.rect
+  (vw > 32.0 && vh > 32.0) || return false
+  (intersect_rect(cur.rect, clip) == cur.rect) || return false
+  dy = prev.scroll_info[1] - cur.scroll_info[1]   # scrolling down => offset grows => dy < 0 (content moves up)
+  (abs(dy) >= 1.0 && abs(dy) < vh * 0.85) || return false
+  (length(prev.children) == 1 && length(cur.children) == 1 && length(cur_ui.children) == 1) || return false
+  # Unwrap transparent layout wrappers to reach the list of scrolled blocks (e.g., Document)
+  ps, _ = unwrap_scroll_content(prev.children[1], cur_ui.children[1])
+  cs, cu = unwrap_scroll_content(cur.children[1], cur_ui.children[1])
+  # Check that wrapper itself has same visual properties and same horizontal box
+  (ps.self_sig == cs.self_sig && ps.rect[1] == cs.rect[1] && ps.rect[3] == cs.rect[3]) || return false
+  # Check wrapper custom_draw (e.g., Document caret/selection/line numbers)
+  extra_dirty = Rect4[]
+  if cs.custom_key === :always || ps.custom_key === :always
+    return false
+  elseif cs.custom_key != ps.custom_key
+    src = cu isa ConcreteRect ? cu.from.from : nothing
+    src === nothing && return false
+    sub = paint_dirty(src, cu, ps.custom_key, cs.custom_key)
+    sub === nothing && return false
+    for sr in sub
+      push!(extra_dirty, sr)
+    end
+  end
+  # Verify retained overlap band: every item in `cur_items` intersecting overlap matches a `prev_items` item at y - dy
+  ov_top = vy + max(0.0, dy)
+  ov_bot = vy + vh + min(0.0, dy)
+  ov_h = ov_bot - ov_top
+  ov_h > 0.0 || return false
+  src_top, src_bot = ov_top - dy, ov_bot - dy
+  c_kids = collect_scroll_items!(NodeSnap[], cs, ov_top, ov_bot)
+  p_kids = collect_scroll_items!(NodeSnap[], ps, src_top, src_bot)
+  matched_h = 0.0
+  total_h = 0.0
+  p_matched = falses(length(p_kids))
+  j_hint = 1
+  for ck in c_kids
+    cy0, cy1 = ck.rect[2], ck.rect[2] + ck.rect[4]
+    ih = min(cy1, ov_bot) - max(cy0, ov_top)
+    total_h += ih
+    target_y = cy0 - dy
+    found = false
+    if ck.rel_sig != UInt(0)
+      for idx in j_hint:length(p_kids)
+        pk = @inbounds p_kids[idx]
+        if abs(pk.rect[2] - target_y) < 1e-3 && pk.rect[1] == ck.rect[1] &&
+           pk.rel_sig == ck.rel_sig
+          found = true
+          @inbounds p_matched[idx] = true
+          j_hint = idx + 1
+          break
+        end
+        pk.rect[2] > target_y + 1.0 && break
+      end
+    end
+    if found
+      matched_h += ih
+    else
+      push!(extra_dirty, ck.bounds)
+    end
+  end
+  # Also dirty shifted positions of any old overlap blocks that disappeared
+  for idx in eachindex(p_kids)
+    @inbounds p_matched[idx] && continue
+    pk = @inbounds p_kids[idx]
+    (pk.bounds[3] <= 0.0 || pk.bounds[4] <= 0.0) && continue
+    push!(extra_dirty, (pk.bounds[1], pk.bounds[2] + dy, pk.bounds[3], pk.bounds[4]))
+  end
+  # Require at least 40% of overlap height to match rigidly to justify a scroll-blit
+  (total_h == 0.0 || matched_h >= total_h * 0.4) || return false
+  push!(scroll_blits, (cur_ui, (vx, vy, vw, vh, 0.0, dy)))
+  # Scrollbar strip (whenever scrollbar was or is visible)
+  if prev.scroll_info[4] || cur.scroll_info[4]
+    sw = Float64(flt(cur_ui.from.scrollbar_width + cur_ui.from.scrollbar_inset)) + 4.0
+    push_dirty!(dirty, (vx + vw - sw, vy, sw, vh), cur.rect)
+  end
+  for r in extra_dirty
+    push_dirty!(dirty, r, cur.rect)
+  end
+  true
+end
+
+diff_snaps!(dirty::Vector{Rect4}, scroll_blits::Vector{Tuple{ConcreteRect,NTuple{6,Float64}}},
+            prev::NodeSnap, cur::NodeSnap, cur_ui::ConcreteUI, clip::Rect4) = begin
+  # Fast O(1) skip for completely unchanged subtrees
+  if cur.tree_sig != UInt(0) && cur.tree_sig == prev.tree_sig &&
+     cur.bounds == prev.bounds && cur.rect == prev.rect && cur.scroll_info == prev.scroll_info
+    return nothing
+  end
+  # Check Scroll scroll-blit fast path before generic container diff
+  if cur_ui isa ConcreteRect && cur_ui.from isa Scroll &&
+     prev.scroll_info !== nothing && cur.scroll_info !== nothing &&
+     prev.scroll_info[1] != cur.scroll_info[1]
+    try_scroll_blit!(dirty, scroll_blits, prev, cur, cur_ui, clip) && return nothing
+  end
+  # If this node's own visual properties or box changed, dirty old + new bounds
+  if cur.rect != prev.rect || cur.bounds != prev.bounds || cur.self_sig != prev.self_sig
+    push_dirty!(dirty, prev.bounds, clip)
+    push_dirty!(dirty, cur.bounds, clip)
+    # No need to also diff children if both old and new full bounds are already dirtied and cover children,
+    # EXCEPT children outside `bounds` (unclipped containers) still need diffing when not clipped.
+    if cur_ui isa ConcreteRect && (cur_ui.from isa Scroll || cur_ui.from.clip)
+      return nothing
+    end
+  elseif cur.scroll_info != prev.scroll_info
+    # Scrollbar state changed (e.g. hover/drag/content height) without scroll-blit
+    if cur_ui isa ConcreteRect && cur_ui.from isa Scroll
+      vx, vy, vw, vh = cur.rect
+      sw = Float64(flt(cur_ui.from.scrollbar_width + cur_ui.from.scrollbar_inset)) + 4.0
+      push_dirty!(dirty, (vx + vw - sw, vy, sw, vh), clip)
+    else
+      push_dirty!(dirty, prev.bounds, clip)
+      push_dirty!(dirty, cur.bounds, clip)
+    end
+  end
+  # Custom draw check
+  if cur.custom_key === :always || prev.custom_key === :always
+    push_dirty!(dirty, prev.bounds, clip)
+    push_dirty!(dirty, cur.bounds, clip)
+  elseif cur.custom_key != prev.custom_key
+    src = cur_ui isa ConcreteRect ? cur_ui.from.from : nothing
+    sub = src !== nothing ? paint_dirty(src, cur_ui, prev.custom_key, cur.custom_key) : nothing
+    if sub !== nothing
+      for sr in sub
+        push_dirty!(dirty, sr, clip)
+      end
+    else
+      push_dirty!(dirty, prev.bounds, clip)
+      push_dirty!(dirty, cur.bounds, clip)
+    end
+  end
+  # Diff children
+  cur_ui isa ConcreteRect || return nothing
+  child_clip = if cur_ui.from isa Scroll || cur_ui.from.clip
+    intersect_rect(cur.rect, clip)
+  elseif cur_ui.from.clip_x
+    intersect_rect((cur.rect[1], clip[2], cur.rect[3], clip[4]), clip)
+  else
+    clip
+  end
+  pk, ck = prev.children, cur.children
+  np, nc = length(pk), length(ck)
+  if np == nc
+    @inbounds for i in 1:nc
+      diff_snaps!(dirty, scroll_blits, pk[i], ck[i], cur_ui.children[i], child_clip)
+    end
+  else
+    # Match unchanged prefix and suffix, dirty the middle span
+    head = 0
+    lim = min(np, nc)
+    while head < lim
+      p, c = @inbounds(pk[head + 1]), @inbounds(ck[head + 1])
+      (c.tree_sig != UInt(0) && c.tree_sig == p.tree_sig && c.bounds == p.bounds && c.rect == p.rect && c.scroll_info == p.scroll_info) || break
+      head += 1
+    end
+    tail = 0
+    while head + tail < lim
+      p, c = @inbounds(pk[np - tail]), @inbounds(ck[nc - tail])
+      (c.tree_sig != UInt(0) && c.tree_sig == p.tree_sig && c.bounds == p.bounds && c.rect == p.rect && c.scroll_info == p.scroll_info) || break
+      tail += 1
+    end
+    for i in (head + 1):(np - tail)
+      push_dirty!(dirty, @inbounds(pk[i].bounds), child_clip)
+    end
+    for i in (head + 1):(nc - tail)
+      push_dirty!(dirty, @inbounds(ck[i].bounds), child_clip)
+    end
+  end
+  nothing
+end
+
+"Merge overlapping dirty rectangles and cap at 4 disjoint rects."
+merge_dirty(dirty::Vector{Rect4}, W::Float64, H::Float64) = begin
+  isempty(dirty) && return dirty
+  win = (0.0, 0.0, W, H)
+  out = Rect4[]
+  for raw in dirty
+    r = intersect_rect(expand_rect(raw, 2.0), win)
+    (r[3] > 0.0 && r[4] > 0.0) || continue
+    merged = true
+    while merged
+      merged = false
+      for i in eachindex(out)
+        o = @inbounds out[i]
+        if rects_overlap(o, r, 2.0)
+          u = union_rect(o, r)
+          # Never merge L-shaped / perpendicular rects whose bounding union blows up empty area
+          if u[3] * u[4] <= o[3] * o[4] + r[3] * r[4] + 2048.0
+            r = u
+            deleteat!(out, i)
+            merged = true
+            break
+          end
+        end
+      end
+    end
+    push!(out, r)
+  end
+  while length(out) > 4
+    # Merge the pair whose union adds the least area
+    best_i, best_j, best_cost = 1, 2, Inf
+    for i in 1:length(out)-1, j in i+1:length(out)
+      u = union_rect(@inbounds(out[i]), @inbounds(out[j]))
+      cost = u[3] * u[4] - out[i][3] * out[i][4] - out[j][3] * out[j][4]
+      if cost < best_cost
+        best_i, best_j, best_cost = i, j, cost
+      end
+    end
+    out[best_i] = union_rect(out[best_i], out[best_j])
+    deleteat!(out, best_j)
+  end
+  out
+end
+
+node_paints(ui::ConcreteText, ::NodeSnap) = true
+node_paints(ui::ConcreteRect, snap::NodeSnap) = begin
+  f = ui.from
+  alpha(f.background.color) > 0 && return true
+  (!isempty(f.border.top) || !isempty(f.border.right) || !isempty(f.border.bottom) ||
+   !isempty(f.border.left) || !isempty(f.border.between)) && return true
+  isempty(f.shadow) || return true
+  (f isa Image || f isa Wedge) && return true
+  snap.custom_key !== nothing && return true
+  f isa Scroll && snap.scroll_info !== nothing && snap.scroll_info[4] && return true
+  false
+end
+
+"Collect painted bounds (and opacity flag) of all nodes drawn after `target` in painter's order that intersect `viewport`."
+collect_post_overlays!(out::Vector{Tuple{Rect4,Bool}}, ui::ConcreteUI, snap::NodeSnap, target::ConcreteRect,
+                       viewport::Rect4, seen::Base.RefValue{Bool}) = begin
+  if ui === target
+    seen[] = true
+    return nothing
+  end
+  if seen[] && node_paints(ui, snap)
+    b = intersect_rect(snap.bounds, viewport)
+    if b[3] > 0.0 && b[4] > 0.0
+      opaque = ui isa ConcreteRect && alpha(ui.from.background.color) >= 1.0 &&
+               ui.from.opacity >= 1.0 && ui.from.radius.tl == 0px && ui.from.radius.tr == 0px &&
+               ui.from.radius.br == 0px && ui.from.radius.bl == 0px && snap.rect == snap.bounds
+      push!(out, (b, opaque))
+    end
+  end
+  if ui isa ConcreteRect
+    @inbounds for i in eachindex(ui.children)
+      collect_post_overlays!(out, ui.children[i], snap.children[i], target, viewport, seen)
+    end
+  end
+  nothing
+end
+
+"Trim a scroll-blit region around opaque side panels and top/bottom overlays, and dirty any floating overlays drawn over the scroll."
+finalize_scroll_blit!(dirty::Vector{Rect4}, scene::ConcreteRect, cur_root::NodeSnap,
+                      target::ConcreteRect, sb::NTuple{6,Float64}, win::Rect4) = begin
+  vx, vy, vw, vh, _, dy = sb
+  vrect = (vx, vy, vw, vh)
+  overlays = Tuple{Rect4,Bool}[]
+  collect_post_overlays!(overlays, scene, cur_root, target, vrect, Ref(false))
+  # Pass 1: trim opaque full-height side panels (e.g. OutlinePane, Sidebar) out of the blitted width;
+  # since they are opaque and untouched by the blit, they do NOT need to be dirtied.
+  bx, bright = vx, vx + vw
+  for (ov, opaque) in overlays
+    opaque || continue
+    (ov[2] <= vy + 1.0 && ov[2] + ov[4] >= vy + vh - 1.0) || continue
+    if ov[1] <= bx + 1.0 && (ov[1] + ov[3]) - vx <= vw * 0.45
+      bx = max(bx, ov[1] + ov[3])
+    elseif ov[1] + ov[3] >= bright - 1.0 && (vx + vw) - ov[1] <= vw * 0.45
+      bright = min(bright, ov[1])
+    end
+  end
+  bw = bright - bx
+  if bw <= 32.0
+    push_dirty!(dirty, vrect, win)
+    return nothing
+  end
+  # Pass 2: trim top/bottom edge overlays that intersect [bx, bright]
+  by, bbot = vy, vy + vh
+  for (ov, _) in overlays
+    (ov[1] + ov[3] <= bx || ov[1] >= bright) && continue
+    if ov[2] <= by + 2.0 && (ov[2] + ov[4]) - vy <= vh * 0.25
+      by = max(by, ov[2] + ov[4] + 1.0)
+    elseif ov[2] + ov[4] >= bbot - 2.0 && (vy + vh) - ov[2] <= vh * 0.35
+      bbot = min(bbot, ov[2] - 1.0)
+    end
+  end
+  bh = bbot - by
+  if bh <= abs(dy) + 32.0
+    push_dirty!(dirty, vrect, win)
+    return nothing
+  end
+  band = (bx, by, bw, bh)
+  # Any pre-existing dirty rect from changed/disappeared overlays over `band` also gets copied by `dy`
+  n_existing = length(dirty)
+  for i in 1:n_existing
+    d = @inbounds dirty[i]
+    iv = intersect_rect(d, band)
+    (iv[3] > 0.0 && iv[4] > 0.0) || continue
+    push_dirty!(dirty, (iv[1], iv[2] + dy, iv[3], iv[4]), band)
+  end
+  by > vy && push_dirty!(dirty, (bx, vy, bw, by - vy), (bx, vy, bw, vh))
+  bbot < vy + vh && push_dirty!(dirty, (bx, bbot, bw, (vy + vh) - bbot), (bx, vy, bw, vh))
+  # Exposed strip at the entering edge of the trimmed band
+  if dy < 0.0
+    push_dirty!(dirty, (bx, bbot + dy - 2.0, bw, -dy + 2.0), (bx, vy, bw, vh))
+  else
+    push_dirty!(dirty, (bx, by, bw, dy + 2.0), (bx, vy, bw, vh))
+  end
+  # Any non-edge overlays intersecting the blitted band must be repainted at both their spot and their shifted spot
+  for (ov, _) in overlays
+    iv = intersect_rect(ov, band)
+    (iv[3] > 0.0 && iv[4] > 0.0) || continue
+    push_dirty!(dirty, iv, (bx, vy, bw, vh))
+    push_dirty!(dirty, (iv[1], iv[2] + dy, iv[3], iv[4]), (bx, vy, bw, vh))
+  end
+  (bx, by, bw, bh, 0.0, dy)
+end
+
+plan_paint!(window::AbstractWindow, id::UInt, size, scene::ConcreteRect, shown::Vector{Popup}, tool) = begin
+  W, H = Float64(flt(size[1])), Float64(flt(size[2]))
+  win = (0.0, 0.0, W, H)
+  if !skipping[]
+    delete!(_snaps, id)
+    return (nothing, nothing)
+  end
+  prev = get(_snaps, id, nothing)
+  prev_cache = prev === nothing ? _empty_snap_cache : prev.cache
+  next_cache = prev === nothing ? SnapCache() : empty!(prev.spare)
+  cur_root, has_above, has_transform = snap_node(scene, win, win, prev_cache, next_cache)
+  had_popups = !isempty(shown)
+  had_tool = tool_draws(tool, window)
+  _snaps[id] = WindowSnap((W, H), had_popups, had_tool, has_above, has_transform, cur_root, next_cache, prev === nothing ? SnapCache() : prev_cache)
+  if prev === nothing || prev.size != (W, H) ||
+     had_tool || prev.had_tool || had_popups || prev.had_popups ||
+     has_above || prev.has_above || has_transform || prev.has_transform
+    return (nothing, nothing)
+  end
+  dirty = Rect4[]
+  scroll_blits = Tuple{ConcreteRect,NTuple{6,Float64}}[]
+  diff_snaps!(dirty, scroll_blits, prev.root, cur_root, scene, win)
+  sb = if isempty(scroll_blits)
+    nothing
+  else
+    target_ui, raw_sb = scroll_blits[1]
+    finalize_scroll_blit!(dirty, scene, cur_root, target_ui, raw_sb, win)
+  end
+  merged = merge_dirty(dirty, W, H)
+  if sb === nothing && !isempty(merged)
+    area = sum(r -> r[3] * r[4], merged)
+    area > 0.65 * W * H && return (nothing, nothing)
+  end
+  (merged, sb)
+end
+
 frame(window::Window) = begin
   id = objectid(window)
   stats = frame_stats(window)
@@ -1165,17 +1809,26 @@ frame(window::Window) = begin
   t1 = time_ns()
   scene = resolve_layout(geo, app_size(t, window.size), id)
   t2 = time_ns()
+  prev_scene = get(_scenes, id, nothing)
   _scenes[id] = scene
-  delete!(_rects, id)
+  ri = get(_rects, id, nothing)
+  ps = popups(window)
+  if ri !== nothing && (prev_scene !== scene || ri.has_popups || !isempty(ps))
+    ri.dirty = true
+  end
   follow!(window, scene)
   # A copy, since a popup can open or close while the frame draws, as one from a background task can.
   # One that opens then has no place yet, so it waits for the next frame.
-  shown = collect(Popup, popups(window))
+  shown = isempty(ps) ? Popup[] : collect(Popup, ps)
   for popup in shown
     place!(popup, scene.size)
   end
+  if ri !== nothing && !isempty(shown)
+    ri.dirty = true
+  end
   update_hover!(window, scene)
-  pixels = drawing(window, scene) do ctx, size, scene
+  dirty, scroll_blit = plan_paint!(window, id, window.size, scene, shown, t)
+  pixels = drawing(window, scene; dirty=dirty, scroll_blit=scroll_blit) do ctx, size, scene
     draw(ctx, size, scene)
     t === nothing || draw_tool_under(ctx, window, t, scene)
     for popup in shown
@@ -1189,6 +1842,10 @@ frame(window::Window) = begin
   stats.layout = (t2 - t1) / 1e6
   stats.draw = (time_ns() - t2) / 1e6
   stats.elements = count_elements(scene)
+  W, H = Float64(flt(window.size[1])), Float64(flt(window.size[2]))
+  stats.dirty_rects = dirty === nothing ? -1 : length(dirty)
+  stats.dirty_area = dirty === nothing ? 1.0 : (W * H > 0 ? sum(r -> r[3] * r[4], dirty; init=0.0) / (W * H) : 0.0)
+  stats.scroll_blitted = scroll_blit !== nothing
   hurry!(window)
   pixels
 end
@@ -1213,6 +1870,7 @@ onclose(w::Window) = begin
   id = objectid(w)
   delete!(_popups, id)
   delete!(_scenes, id)
+  delete!(_snaps, id)
   delete!(_rects, id)
   delete!(_layout_cache, id)
   delete!(_tools, id)
@@ -1929,5 +2587,5 @@ onmouse(w::Window, e::MouseMove) = begin
 end
 
 export draw, ui, hittest, emit, handled, ontaken, rect, scene, clipboard, clipboard!, popup!, close_popup!, show_menu!, hide_menu!, show_tooltip!, hide_tooltip!, ishovered, cursor, open_url,
-       invalidate_layout!, set_tool!, clear_tool!, window_tool, app_size, draw_tool, draw_tool_under, tool_input, tool_cursor, inside, offset!,
+       invalidate_layout!, set_tool!, clear_tool!, window_tool, app_size, draw_tool, draw_tool_under, tool_draws, tool_input, tool_cursor, inside, offset!,
        frame_stats, FrameStats, semantic_source, viewport, redraw_in!, MouseScroll, Pinch, onpinch, placed!, click_starts!, click_ends!
