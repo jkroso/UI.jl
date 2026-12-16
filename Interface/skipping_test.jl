@@ -247,3 +247,35 @@ for seed in 1:4
   different === nothing || @info "with seed $seed the layouts first differ after change $different"
   @test different === nothing
 end
+
+@use "./Semantic/ListTree" => ListTreeMod
+@use "./draw" rect
+@use "./abstract" theme version
+
+# A memoized ListTree skips describe while unhovered, but still updates per-item hover backgrounds when moving between rows.
+let a = ListTreeMod.Item("Alpha"), b = ListTreeMod.Item("Beta"), c = ListTreeMod.Item("Gamma"),
+    tree = ListTreeMod.ListTree(a, b, c; memo_key=:fixed),
+    w = Window(tree, size=(200px, 200px))
+  move!(pos) = (p = Vec2{px}(pos[1], pos[2]); onmouse(w, MouseMove(p, w)); w.mouse = p)
+  mid(r) = (r.left + r.width / 2, r.top + r.height / 2)
+  # Start off the tree so it establishes its memo
+  move!((190px, 190px))
+  frame(w); frame(w)
+  @test version(tree) > 0
+  ra, rb, rc = rect(a), rect(b), rect(c)
+  @test rect(b).background_color != theme().hover
+  @test rect(c).background_color != theme().hover
+  # Move from off-tree onto the focused item (a), then across non-focused items (b -> c) and back off
+  move!(mid(ra)); frame(w)
+  @test rect(a).background_color == theme().select
+  move!(mid(rb)); frame(w)
+  @test rect(b).background_color == theme().hover
+  @test rect(c).background_color != theme().hover
+  move!(mid(rc)); frame(w)
+  @test rect(b).background_color != theme().hover
+  @test rect(c).background_color == theme().hover
+  move!((190px, 190px)); frame(w)
+  @test rect(c).background_color != theme().hover
+  @test version(tree) > 0
+  close(w)
+end

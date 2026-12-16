@@ -53,7 +53,7 @@ ItemGroup(label::String, children::TreeItem...) =
   memo_key::Any = nothing   # optional host-maintained memoization key for `inputs(::ListTree)`
 end
 
-inputs(tree::ListTree) = tree.memo_key
+inputs(tree::ListTree) = (tree.memo_key === nothing || ishovered(tree)) ? nothing : tree.memo_key
 
 ListTree(child::TreeItem, children::TreeItem...; settings...) = begin
   tree = ListTree(; settings...)
