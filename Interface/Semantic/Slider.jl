@@ -161,7 +161,7 @@ end
 integrate(s::Slider) = s.value
 
 # What `describe` reads, so that it only runs again when one of these changes
-inputs(s::Slider) = (s.value, s.min, s.max, s.format, s.glided)
+inputs(s::Slider) = (s.value, s.min, s.max, s.format === nothing ? UInt(0) : objectid(s.format), s.glided)
 
 # A slider made again in place of this one glides on from where it was
 carry!(new::Slider, old::Slider) = begin

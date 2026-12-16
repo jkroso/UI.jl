@@ -4,7 +4,7 @@
 @use "github.com/jkroso/Font.jl" ["units" px]
 @use "../Geometric"...
 @use "../Specific"... text_width
-@use "../abstract" SemanticUI WrapMode describe describe! theme scale handled integrate inputs sized carry! step_animation ease
+@use "../abstract" SemanticUI WrapMode describe describe! add_child! theme scale handled integrate inputs sized carry! step_animation ease
 @use "../draw" draw cursor ishovered redraw_in!
 @use Colors: @colorant_str, RGBA, red, green, blue
 
@@ -72,7 +72,10 @@ describe(rg::RadioGroup) = begin
   widths = [text_width(Text(l, size=sized(13pt, t), subfamily="Medium"), l) + 2CHOICE_X * k for l in rg.labels]
   lefts = [sum(widths[1:i-1], init=0px) + (i - 1) * BAR_PAD * k for i in 1:n]
   items = [describe!(RadioItem(group=rg, index=i, wide=widths[i])) for i in 1:n]
-  bar = Row(height(CHOICE_H * k), child_gap=BAR_PAD * k, items...)
+  bar = Row(height(CHOICE_H * k), child_gap=BAR_PAD * k)
+  for it in items
+    add_child!(bar, it)
+  end
   # A box counts its border as part of the space inside it, as it does its padding
   frame = (height((CHOICE_H + 2BAR_PAD + 2EDGE) * k), Alignment.Start, padding(BAR_PAD * k), radius(8px * k),
            border(EDGE * k, :solid, t.line))

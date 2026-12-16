@@ -677,7 +677,7 @@ end
 integrate(s::ElasticSlider) = s.value
 
 # What `describe` reads, so that it only runs again when one of these changes
-inputs(s::ElasticSlider) = (s.value, s.min, s.max, s.step, s.marks, s.format, s.label, s.show_value, s.start_icon,
+inputs(s::ElasticSlider) = (s.value, s.min, s.max, s.step, s.marks, s.format === nothing ? UInt(0) : objectid(s.format), s.label, s.show_value, s.start_icon,
                             s.end_icon, s.disabled, s.thumb, s.track, s.stretch, s.text_size, s.version, s.tag_opacity)
 
 # A slider made again in place of this one carries on moving from where it was

@@ -357,18 +357,25 @@ show it in, so that you can show a menu of your own with `show_menu!`.
 
     system_menu(window, ["Copy", "Paste", "-", "Insert" => ["Heading", "Table"]], (place...) -> println("chose ", place))
 """
-system_menu(w::AbstractWindow, items::Vector, onselect; at=w.mouse, off=(), ticked=()) = begin
+system_menu(w::AbstractWindow, @nospecialize(items::Vector), @nospecialize(onselect); at=w.mouse, @nospecialize(off=()), @nospecialize(ticked=())) = begin
   (Sys.isapple() && !isempty(w.glfw)) || return false
+  items_v = items isa Vector{Any} ? items : Any[x for x in items]
+  off_v = Any[x for x in off]
+  ticked_v = Any[x for x in ticked]
+  system_menu_impl!(w, items_v, onselect, (Float64(at[1].value), Float64(at[2].value)), off_v, ticked_v)
+end
+
+system_menu_impl!(w::AbstractWindow, items::Vector{Any}, @nospecialize(onselect), at::Tuple{Float64,Float64}, off::Vector{Any}, ticked::Vector{Any}) = begin
   on_choice[] = onselect
   empty!(choices)
   # Nothing draws while the menu is open. So draw now what changed just before it, like a mark on the thing the menu is for.
   Base.invokelatest(redraw, w)
   with_pool() do
-    menu = native_menu(items, off, (); ticked)
+    menu = native_menu(items, off, Int[]; ticked=ticked)
     # The menu goes in the window's own view, so it's dark when the window is.
     # The view measures up from its bottom edge, and the window measures down from its top.
     view = msg(nswindow(w), "contentView")
-    place = NSPoint(Float64(at[1].value), Float64((w.size[2] - at[2]).value))
+    place = NSPoint(at[1], Float64(w.size[2].value) - at[2])
     ccall((:objc_msgSend, libobjc), Bool, (Ptr{Cvoid}, Ptr{Cvoid}, Ptr{Cvoid}, NSPoint, Ptr{Cvoid}),
           menu, sel("popUpMenuPositioningItem:atLocation:inView:"), C_NULL, place, view)
   end
@@ -379,12 +386,12 @@ system_menu(w::AbstractWindow, items::Vector, onselect; at=w.mouse, off=(), tick
   true
 end
 
-"An NSMenu of `items`. `path` is the place of the item that opens it, or `()` for the menu itself."
-native_menu(items, off, path; ticked=()) = begin
+"An NSMenu of `items`. `path` is the place of the item that opens it, or `Int[]` for the menu itself."
+native_menu(items::Vector{Any}, off::Vector{Any}, path::Vector{Int}; ticked::Vector{Any}=Any[]) = begin
   menu = msg(msg(msg(cls("NSMenu"), "alloc"), "init"), "autorelease")
   send(menu, "setAutoenablesItems:", false)
   for (i, entry) in enumerate(items)
-    place = (path..., i)
+    place = isempty(path) ? (i,) : Tuple(vcat(path, i))
     title = entry isa Pair ? first(entry) : entry
     item = if title == "-"
       msg(cls("NSMenuItem"), "separatorItem")
@@ -392,9 +399,11 @@ native_menu(items, off, path; ticked=()) = begin
       # An item that opens a menu has nothing to tell when it's clicked
       action = entry isa Pair ? C_NULL : sel("choose:")
       made = ccall((:objc_msgSend, libobjc), Ptr{Cvoid}, (Ptr{Cvoid}, Ptr{Cvoid}, Ptr{Cvoid}, Ptr{Cvoid}, Ptr{Cvoid}),
-                   msg(cls("NSMenuItem"), "alloc"), sel("initWithTitle:action:keyEquivalent:"), nsstring(title), action, nsstring(""))
+                   msg(cls("NSMenuItem"), "alloc"), sel("initWithTitle:action:keyEquivalent:"), nsstring(string(title)), action, nsstring(""))
       if entry isa Pair
-        msg(made, "setSubmenu:", native_menu(last(entry), off, place; ticked))
+        sub = last(entry)
+        sub_v = sub isa Vector{Any} ? sub : Any[x for x in sub]
+        msg(made, "setSubmenu:", native_menu(sub_v, off, [path; i]; ticked=ticked))
       else
         msg(made, "setTarget:", target())
         push!(choices, place)
