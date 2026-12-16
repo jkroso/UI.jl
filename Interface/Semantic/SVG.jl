@@ -1,10 +1,10 @@
 @use "github.com/jkroso/Prospects.jl" @def
 @use "github.com/jkroso/MiniFB.jl" int flt
-@use "github.com/jkroso/MiniFB.jl/skia" sk_color
+@use "github.com/jkroso/MiniFB.jl/skia" sk_color with_fill_paint
 @use "github.com/jkroso/Font.jl" ["units" px]
 @use "../Geometric"...
 @use "../Specific"...
-@use "../abstract" SemanticUI describe paint_key
+@use "../abstract" SemanticUI describe paint_key paint_key_pure
 @use "../draw" draw
 @use Colors: Colorant, RGBA, N0f8, @colorant_str, red, green, blue, alpha
 @use Skia
@@ -79,18 +79,14 @@ render_svg(ctx, x::px, y::px, w::px, h::px, paths::Vector{SVGPath}, viewbox::NTu
   Skia.sk_canvas_translate(ctx, flt(x), flt(y))
   Skia.sk_canvas_scale(ctx, sx, sy)
   (vx != 0 || vy != 0) && Skia.sk_canvas_translate(ctx, -vx, -vy)
-  c = sk_color(color)
-  for sp in paths
-    p = Skia.sk_path_new()
-    Skia.sk_path_parse_svg_string(p, sp.d)
-    sp.evenodd && Skia.sk_path_set_filltype(p, Skia.SK_PATH_FILLTYPE_EVENODD)
-    paint = Skia.sk_paint_new()
-    Skia.sk_paint_set_antialias(paint, true)
-    Skia.sk_paint_set_color(paint, c)
-    Skia.sk_paint_set_style(paint, Skia.sk_paint_style_t(0))
-    Skia.sk_canvas_draw_path(ctx, p, paint)
-    Skia.sk_paint_delete(paint)
-    Skia.sk_path_delete(p)
+  with_fill_paint(color, true) do paint
+    for sp in paths
+      p = Skia.sk_path_new()
+      Skia.sk_path_parse_svg_string(p, sp.d)
+      sp.evenodd && Skia.sk_path_set_filltype(p, Skia.SK_PATH_FILLTYPE_EVENODD)
+      Skia.sk_canvas_draw_path(ctx, p, paint)
+      Skia.sk_path_delete(p)
+    end
   end
   Skia.sk_canvas_restore(ctx)
 end
@@ -100,5 +96,6 @@ render_svg(ctx, ui::ConcreteRect, paths::Vector{SVGPath}, viewbox::NTuple{4,Floa
 
 draw(ctx, size, ui::ConcreteRect, svg::SVG) = render_svg(ctx, ui, svg.paths, svg.viewbox, svg.color)
 paint_key(svg::SVG, ui) = (svg.paths, svg.viewbox, svg.color)
+paint_key_pure(::SVG) = true
 
 export SVG, SVGPath, parse_svg_file, render_svg

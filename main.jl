@@ -17,10 +17,10 @@ export padding, background, border, shadow, Shadow, BorderSide, BorderStyle, Rad
 
 export ConcreteText, ConcreteRect, font, skia_cap_height
 
-@use "./Interface/abstract" SemanticUI GeometricUI ConcreteUI WrapMode Theme light dark describe describe! integrate inputs paint_key paint_bounds paint_dirty version reuse! carry! add_child! detach! mixin! window_of focus onblur tabstop tabbed! with_theme theme handled
+@use "./Interface/abstract" SemanticUI GeometricUI ConcreteUI WrapMode Theme light dark describe describe! integrate inputs paint_key paint_bounds paint_dirty paint_key_pure version reuse! carry! add_child! detach! mixin! window_of focus onblur tabstop tabbed! with_theme theme handled
 
 export SemanticUI, GeometricUI, ConcreteUI, WrapMode, Theme, light, dark,
-       describe, describe!, integrate, inputs, paint_key, paint_bounds, paint_dirty, version, reuse!, carry!,
+       describe, describe!, integrate, inputs, paint_key, paint_bounds, paint_dirty, paint_key_pure, version, reuse!, carry!,
        add_child!, detach!, mixin!, window_of, focus, onblur, tabstop, tabbed!,
        with_theme, theme, handled
 

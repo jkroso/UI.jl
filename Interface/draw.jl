@@ -1,12 +1,12 @@
 @use "github.com/jkroso/Prospects.jl" Field @def
-@use "github.com/jkroso/MiniFB.jl/skia"... SkiaFont font_metrics text_bounds sk_color invalidate_surface!
+@use "github.com/jkroso/MiniFB.jl/skia"... SkiaFont font_metrics text_bounds sk_color invalidate_surface! with_fill_paint
 @use "github.com/jkroso/MiniFB.jl"... int KeyEvent flt onscroll onfiledrop
 @use "github.com/jkroso/Font.jl" cap_height ["units" px absolute]
 @use GeometryBasics: Vec2
 @use Colors: @colorant_str, RGBA, Colorant, alpha, red, green, blue
 @use Skia
 @use GLFW
-@use "./abstract" edits epoch ambient timed! theme with_theme Theme describe Root UITree SemanticUI GeometricUI ConcreteUI WrapMode mixin! window_of scale same semantic_parent handled sized focus tabstop tabbed! skipping paint_key paint_bounds paint_dirty
+@use "./abstract" edits epoch ambient timed! theme with_theme Theme describe Root UITree SemanticUI GeometricUI ConcreteUI WrapMode mixin! window_of scale same semantic_parent handled sized focus tabstop tabbed! skipping paint_key paint_bounds paint_dirty paint_key_pure
 @use "./Geometric"...
 @use "./Specific"... position!
 @use "./fonts" skia_font
@@ -154,12 +154,9 @@ even(r::Radius) = r.tl == r.tr == r.br == r.bl
 
 "Fill a Skia path with a colour"
 function fill_path(ctx, p, color)
-  paint = Skia.sk_paint_new()
-  Skia.sk_paint_set_antialias(paint, true)
-  Skia.sk_paint_set_color(paint, sk_color(color))
-  Skia.sk_paint_set_style(paint, Skia.sk_paint_style_t(0))
-  Skia.sk_canvas_draw_path(ctx, p, paint)
-  Skia.sk_paint_delete(paint)
+  with_fill_paint(color, true) do paint
+    Skia.sk_canvas_draw_path(ctx, p, paint)
+  end
 end
 
 """
@@ -366,14 +363,11 @@ end
 
 function draw_wedge(ctx, ui::ConcreteRect, w::Wedge)
   p = outline(ui)
-  paint = Skia.sk_paint_new()
-  Skia.sk_paint_set_antialias(paint, true)
   if alpha(w.background.color) > 0
-    Skia.sk_paint_set_color(paint, sk_color(w.background.color))
-    Skia.sk_paint_set_style(paint, Skia.sk_paint_style_t(0))
-    Skia.sk_canvas_draw_path(ctx, p, paint)
+    with_fill_paint(w.background.color, true) do paint
+      Skia.sk_canvas_draw_path(ctx, p, paint)
+    end
   end
-  Skia.sk_paint_delete(paint)
   isempty(w.border.top) || stroke_path(ctx, p, w.border.top)
   Skia.sk_path_delete(p)
 end
@@ -1329,7 +1323,7 @@ snap_node(ui::ConcreteRect, clip::Rect4, win::Rect4, prev_cache::SnapCache, next
   custom_key = nothing
   node_has_custom = false
   if src !== nothing && has_custom_draw(src)
-    node_has_custom = true
+    node_has_custom = !paint_key_pure(src)
     pk = paint_key(src, ui)
     if pk === :none
       custom_key = nothing

@@ -294,6 +294,12 @@ repaint `ui`'s full bounds.
 """
 paint_dirty(node, ui, prev, cur) = nothing
 
+"""
+True when `paint_key(node, ui)` depends only on `node`'s own memoized inputs and `ui`'s rect,
+so reused `ConcreteRect` subtrees containing `node` can hit `SnapCache` in O(1).
+"""
+paint_key_pure(node) = false
+
 "Set this to `false` to describe and lay out everything on every frame, whatever `inputs` say"
 const skipping = Ref(true)
 
