@@ -5,7 +5,7 @@
 @use "github.com/jkroso/Units.jl" Length
 @use "../Geometric"...
 @use "../Specific"... text_width font
-@use "../abstract" SemanticUI WrapMode describe integrate window_of focus theme scale handled sized tabstop tabbed! paint_key
+@use "../abstract" SemanticUI WrapMode describe inputs integrate window_of focus theme scale handled sized tabstop tabbed! paint_key
 @use "../draw" draw cursor rect clipboard clipboard! with_clip redraw_in!
 @use "../fonts" skia_font
 @use Colors: @colorant_str, Colorant, RGBA
@@ -41,6 +41,7 @@ field's own. For example `t -> [3 => colorant"red", length(t) - 3 => nothing]`.
   # `look(input, text)` returns the geometry around `text`, which shows what's
   # typed. Leave it as `nothing` for the standard bordered box.
   look::Any = nothing
+  pure_look::Bool = false     # true when `look(input, text)` depends only on `text` and `input`'s own fields
   colours::Any = nothing      # gives the colour of each piece of the text, or `nothing` for text of one colour
   scroll::px = 0px            # how far the text has moved left, to keep the caret in view
   last_click::Float64 = 0.0   # when it was last clicked, to tell a double click
@@ -95,9 +96,15 @@ follow_caret!(input::TextInput) = begin
   input.scroll = clamp(input.scroll, 0px, max(0px, width_to(input, length(input.text)) - room))
 end
 
+inputs(input::TextInput) = begin
+  (input.colours === nothing && (input.look === nothing || input.pure_look)) || return nothing
+  foc = focused(input)
+  vw = isempty(input.text) ? 0px : ((v = text_view(input); v === nothing ? 0px : v.width))
+  (input.text, input.placeholder, input.hidden, input.font_family, input.font_size,
+   input.color, input.placeholder_color, input.cursor, input.scroll, foc, vw)
+end
+
 describe(input::TextInput) = begin
-  # The caret blinks, so the window has to draw again while the field has the keyboard
-  focused(input) && redraw_in!(input, 0.5)
   input.look === nothing || return input.look(input, content(input))
   Row(width(grow=GrowType.Grow), height(36px * scale(theme(input))),
     padding(8px * scale(theme(input))),
@@ -331,8 +338,10 @@ focused(input::TextInput) = (w = window_of(input); w !== nothing && w.focus === 
 caret_shows(input::TextInput) = (elapsed = time() - input.last_action; elapsed < 0.5 || mod(elapsed - 0.5, 1.0) < 0.5)
 
 paint_key(input::TextInput, ui) = begin
-  input.colours !== nothing && return :always
   foc = focused(input)
+  # The caret blinks, so the window has to draw again while the field has the keyboard
+  foc && redraw_in!(input, 0.5)
+  input.colours !== nothing && return :always
   (input.text, input.cursor, input.anchor, input.scroll, foc, foc && caret_shows(input), ink(input))
 end
 

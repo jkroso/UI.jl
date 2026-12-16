@@ -494,9 +494,9 @@ end
 grow_heights!(::Text, ::ConcreteText) = nothing
 function grow_heights!(ui::Container, cui::ConcreteRect)
   if cui.reused
-    cui.reused = false
     # It's as tall as it was at the last layout, so everything in it is too
     cui.height == cui.final_height && return
+    cui.reused = false
     width, height = cui.width, cui.height
     build!(cui, ui, cui.init_x, cui.init_y, cui.rooted)
     cui.width = width

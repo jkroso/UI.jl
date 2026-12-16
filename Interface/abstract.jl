@@ -336,6 +336,16 @@ const changes = Ref(0)
 # registered under a name that's in use, this goes up and every kept layout is dropped
 const epoch = Ref(0)
 
+hash_inputs(mine, h::UInt) = hash(mine, h)
+hash_inputs(mine::Tuple, h::UInt) = begin
+  n = nfields(mine)
+  n <= 12 && return hash(mine, h)
+  @inbounds for i in 1:n
+    h = hash(getfield(mine, i), h)
+  end
+  h
+end
+
 "A node's inputs as one number, or 0 for a node that's described on every frame"
 signature(node::SemanticUI) = begin
   skipping[] || return UInt(0)
@@ -343,7 +353,7 @@ signature(node::SemanticUI) = begin
   mine === nothing && return UInt(0)
   # The count of method definitions is in it, so that code loaded again while the app runs, as
   # `examples/hot_reload.jl` does, describes everything again and a change to a `describe` shows
-  h = hash(mine, hash(Base.get_world_counter(), ambient(node)))
+  h = hash_inputs(mine, hash(Base.get_world_counter(), ambient(node)))
   child = getfield(node, :firstchild)
   while child !== nothing
     h = hash(objectid(child), h)
@@ -387,10 +397,21 @@ changed.
 function refresh!(node::SemanticUI, memo::Memo)
   changed = false
   for e in memo.embedded
+    old = e.geo
+    parent, prev, next = getfield(old, :parent), getfield(old, :prevsibling), getfield(old, :nextsibling)
     new = THEME[] === e.theme ? geometry(e.source) : with_theme(() -> geometry(e.source), e.theme)
-    if new !== e.geo
-      swap!(e.geo, new)
+    if new !== old
+      relink!(new, parent, prev, next)
+      if getfield(old, :parent) === parent
+        setfield!(old, :parent, nothing)
+        setfield!(old, :prevsibling, nothing)
+        setfield!(old, :nextsibling, nothing)
+      end
       e.geo = new
+      changed = true
+    elseif getfield(old, :parent) === nothing && parent !== nothing
+      # `describe` called `reuse!` on its own root (e.g. a Scroll), which detached `old` from `parent`.
+      relink!(old, parent, prev, next)
       changed = true
     end
     seen = version(e.source)
@@ -407,17 +428,13 @@ function refresh!(node::SemanticUI, memo::Memo)
   nothing
 end
 
-"Put `new` where `old` is in its parent"
-swap!(old::GeometricUI, new::GeometricUI) = begin
-  parent, prev, next = getfield(old, :parent), getfield(old, :prevsibling), getfield(old, :nextsibling)
+"Put `new` into `parent` between `prev` and `next`"
+relink!(new::GeometricUI, parent, prev, next) = begin
   setfield!(new, :parent, parent)
   setfield!(new, :prevsibling, prev)
   setfield!(new, :nextsibling, next)
   prev === nothing ? setfield!(parent, :firstchild, new) : setfield!(prev, :nextsibling, new)
   next === nothing || setfield!(next, :prevsibling, new)
-  setfield!(old, :parent, nothing)
-  setfield!(old, :prevsibling, nothing)
-  setfield!(old, :nextsibling, nothing)
   nothing
 end
 
@@ -481,6 +498,9 @@ semantic_parent(node) = begin
   node
 end
 
+"True for SemanticUI nodes used only as hit-test/event tags via `geo.from = node` (never described via `geometry`)."
+inline_tag(@nospecialize(node::SemanticUI)) = false
+
 """
 Semantic nodes made inside a `describe`, like an `Icon` in a button, belong to
 the node being described. Giving them that parent lets their clicks bubble up
@@ -492,8 +512,12 @@ adopt_inline!(@nospecialize(owner::SemanticUI), geo::UITree, count=Ref(0), found
     source = child isa GeometricUI ? getfield(child, :from) : nothing
     if source isa SemanticUI
       source !== owner && getfield(source, :parent) === nothing && setfield!(source, :parent, owner)
-      # When the owner's geometry is kept, it has to know whose geometry is in it
-      found === nothing || push!(found, Embedded(child, source, version(source), something(getfield(source, :inherited_theme), THEME[])))
+      if inline_tag(source)
+        adopt_inline!(owner, child, count, found)
+      else
+        # When the owner's geometry is kept, it has to know whose geometry is in it
+        found === nothing || push!(found, Embedded(child, source, version(source), something(getfield(source, :inherited_theme), THEME[])))
+      end
     else
       adopt_inline!(owner, child, count, found)
     end
@@ -575,8 +599,8 @@ mixin!(r::UITree, s::StyleNode) = begin
   setproperty!(r, field, mixin!(old, s))
   r   # so that `mixin!(node, a, b)` gives `b` to the node too, not to `a`
 end
-mixin!(r::UITree, d::UITree) = add_child!(r, d)
-mixin!(r::GeometricUI, d::SemanticUI) =
+mixin!(@nospecialize(r::UITree), @nospecialize(d::UITree)) = add_child!(r, d)
+mixin!(@nospecialize(r::GeometricUI), @nospecialize(d::SemanticUI)) =
   add_child!(r, convert(GeometricUI, d))
 """
 The field of a node that a style of type `S` goes in: a `Width` goes in
@@ -588,31 +612,32 @@ Base.@assume_effects :foldable propertyname(S::Type{<:StyleNode}) = Symbol(snake
 propertyname(s::StyleNode) = propertyname(typeof(s))
 propertyname(_, s) = propertyname(s)
 snake_case(s::AbstractString) = NamingConventions.convert(NamingConventions.PascalCase, NamingConventions.SnakeCase, s)
-add_child!(r::UITree, child::UITree) = begin
+add_child!(@nospecialize(r::UITree), @nospecialize(child::UITree)) = begin
   # Geometry that's used again was in last frame's tree, and still points at what was beside it there
   if child isa GeometricUI
     setfield!(child, :prevsibling, nothing)
     setfield!(child, :nextsibling, nothing)
   end
-  if isnothing(r.firstchild)
-    r.firstchild = child
+  fc = getfield(r, :firstchild)
+  if isnothing(fc)
+    setfield!(r, :firstchild, child)
   else
-    last = r.lastchild
-    last.nextsibling = child
-    child.prevsibling = last
+    last = lastsibling(fc)
+    setfield!(last, :nextsibling, child)
+    setfield!(child, :prevsibling, last)
   end
-  child.parent = r
+  setfield!(child, :parent, r)
 end
-detach!(node::UITree) = begin
-  parent = node.parent
+detach!(@nospecialize(node::UITree)) = begin
+  parent = getfield(node, :parent)
   isnothing(parent) && return node
-  prev = node.prevsibling
-  next = node.nextsibling
-  isnothing(prev) ? setfield!(parent, :firstchild, next) : (prev.nextsibling = next)
-  isnothing(next) || (next.prevsibling = prev)
-  node.parent = nothing
-  node.prevsibling = nothing
-  node.nextsibling = nothing
+  prev = getfield(node, :prevsibling)
+  next = getfield(node, :nextsibling)
+  isnothing(prev) ? setfield!(parent, :firstchild, next) : setfield!(prev, :nextsibling, next)
+  isnothing(next) || setfield!(next, :prevsibling, prev)
+  setfield!(node, :parent, nothing)
+  setfield!(node, :prevsibling, nothing)
+  setfield!(node, :nextsibling, nothing)
   node
 end
 

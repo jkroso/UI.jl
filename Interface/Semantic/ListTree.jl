@@ -4,7 +4,7 @@
 @use "github.com/jkroso/Font.jl" ["units" px pt]
 @use "../Geometric"...
 @use "../Specific"...
-@use "../abstract" adopt_theme! UITree SemanticUI describe mixin! add_child! describe! focus theme light scale handled sized paint_key
+@use "../abstract" adopt_theme! UITree SemanticUI describe inputs inline_tag mixin! add_child! describe! focus theme light scale handled sized paint_key
 @use "../draw" draw hittest ishovered cursor
 @use "./Icon" Icon
 @use Colors: @colorant_str
@@ -14,6 +14,8 @@
   selected::Bool = false
   left::px = 0px   # where its row was last drawn. It tells a click on a group's arrow from a click on its name.
 end
+
+inline_tag(::TreeItem) = true
 
 @def mutable struct Item <: TreeItem end
 
@@ -48,7 +50,10 @@ ItemGroup(label::String, children::TreeItem...) =
   # Draw an arrow before the name of each group. Without the arrows a name starts where its arrow
   # would, so start each name with an icon of your own: a click there opens and closes a group.
   arrows::Bool = true
+  memo_key::Any = nothing   # optional host-maintained memoization key for `inputs(::ListTree)`
 end
+
+inputs(tree::ListTree) = tree.memo_key
 
 ListTree(child::TreeItem, children::TreeItem...; settings...) = begin
   tree = ListTree(; settings...)

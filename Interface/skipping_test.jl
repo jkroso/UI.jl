@@ -1,7 +1,7 @@
 @use Test: @test
 @use "github.com/jkroso/Prospects.jl" @def
 @use "github.com/jkroso/MiniFB.jl" Window Keys
-@use "./abstract" SemanticUI describe inputs skipping add_child! detach! dark light with_theme
+@use "./abstract" SemanticUI describe inputs skipping add_child! detach! reuse! dark light with_theme
 @use "./Geometric"... parse_color
 @use "./Specific"...
 @use "./draw" frame rect scene ishovered redraw_in!
@@ -178,6 +178,19 @@ describe(c::Clock) = (ran!(c); redraw_in!(c, 1); Box(width(20px), height(20px)))
 let clock = Clock(), w = Window(Board(clock), size=(100px, 100px))
   frame(w); frame(w); frame(w)
   @test ran(clock) == 3
+end
+
+# An unmemoized child whose `describe` calls `reuse!` on its own root stays linked in a memoized parent
+@def mutable struct ScrolledPane <: SemanticUI
+  scroll::Scroll = Scroll(width(grow=GrowType.Grow), height(grow=GrowType.Grow))
+  label::String = "pane"
+end
+describe(p::ScrolledPane) = reuse!(p.scroll, Box(width(grow=GrowType.Grow), height(40px), Text(p.label)))
+let pane = ScrolledPane(), board = Board(pane), w = Window(board, size=(200px, 200px))
+  frame(w)
+  @test rect(pane) !== nothing
+  frame(w); frame(w)
+  @test rect(pane) !== nothing && rect(pane).height > 0px
 end
 
 # A window that skips what hasn't changed lays out exactly what one that describes everything does.

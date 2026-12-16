@@ -593,8 +593,8 @@ takes the place of the last one with its `key`.
 
     onkey(b::MoreButton, e::KeyPress{Keys.mouse_left}) = popup!(e.window, Settings(), anchor=rect(b), gap=4px)
 """
-popup!(window, content; anchor=window.mouse, placement=:below, gap=0px, width=nothing, key=:popup, input=true, modal=true,
-       onclose=nothing, theme=theme()) = begin
+popup!(window, @nospecialize(content); @nospecialize(anchor=window.mouse), placement=:below, gap=0px, width=nothing, key=:popup, input=true, modal=true,
+       @nospecialize(onclose=nothing), theme=theme()) = begin
   close_popup!(window, key)
   # A node of its own finds its window through a root, as the app's nodes do
   content isa UITree && content.parent === nothing && Root(content, window=window)
@@ -829,8 +829,8 @@ A menu that's taller than the window shows as many items as fit, and scrolls
 to the rest. It hangs under its node when a few items fit there, and goes
 above it when they don't and there's more room above.
 """
-show_menu!(window, items::Vector{String}, x, y, w; item_height=32px, onselect=nothing, theme=theme(), dividers=false, lift=1.0,
-           under=nothing, gap=0px, families=String[]) = begin
+show_menu!(window, items::Vector{String}, x, y, w; item_height=32px, @nospecialize(onselect=nothing), theme=theme(), dividers=false, lift=1.0,
+           @nospecialize(under=nothing), gap=0px, families=String[]) = begin
   list = MenuList(items=items, onselect=onselect, item_height=item_height, dividers=dividers, lift=lift, families=families)
   r = under === nothing ? nothing : rect(under)
   _, top, _, high = r === nothing ? box((x, y, w, 0px)) : box(r)
@@ -1102,11 +1102,22 @@ registered under a name that's already in use.
 """
 invalidate_layout!(w::AbstractWindow) = (delete!(_layout_cache, objectid(w)); epoch[] += 1; nothing)
 
+scroll_offsets_unchanged(ws) = begin
+  @inbounds for d in ws.dynamic
+    d.kind == DYN_SCROLL || continue
+    si = d.snap.scroll_info
+    si === nothing && return false
+    Float64(flt((d.ui.from::Scroll).offset)) == si[1] || return false
+  end
+  true
+end
+
 resolve_layout(geo::Container, size, window_id::UInt) = begin
   cached = get(_layout_cache, window_id, nothing)
   if cached !== nothing && cached[1] == objectid(geo) && cached[2] == size && cached[3] == edits[]
     cui = cached[4]
-    position!(geo, cui)
+    ws = get(_snaps, window_id, nothing)
+    (ws !== nothing && ws.scene === cui && scroll_offsets_unchanged(ws)) || position!(geo, cui)
     return cui
   end
   cui = describe(geo, size)
@@ -2259,21 +2270,32 @@ hover_chain(@nospecialize(target)) = begin
   chain
 end
 
+hovered_in(@nospecialize(node::SemanticUI), list) = begin
+  @inbounds for i in eachindex(list)
+    same(list[i], node) && return true
+  end
+  false
+end
+
 # What a window adds to the inputs of a node that says what its `describe` reads: whether the mouse
 # is over it, whether it has the keyboard, and the size the app is laid out at
 ambient(@nospecialize(node::SemanticUI)) = begin
   w = window_of(node)
   w === nothing && return UInt(0)
   id = objectid(w)
-  hovered = any(n -> same(n, node), get(_hovered, id, ()))
-  hash((hovered, w.focus === node, app_size(get(_tools, id, nothing), w.size)))
+  hov = get(_hovered, id, nothing)
+  hovered = hov !== nothing && hovered_in(node, hov)
+  t = get(_tools, id, nothing)
+  sz = t === nothing ? w.size : app_size(t, w.size)
+  hash(hovered, hash(w.focus === node, hash(sz)))
 end
 
 "True when the cursor is over `node` or one of its descendants"
 ishovered(@nospecialize(node::SemanticUI)) = begin
   w = window_of(node)
   w === nothing && return false
-  any(n -> same(n, node), get(_hovered, objectid(w), ()))
+  hov = get(_hovered, objectid(w), nothing)
+  hov !== nothing && hovered_in(node, hov)
 end
 
 """
