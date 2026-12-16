@@ -7,7 +7,7 @@
 @use GeometryBasics: Vec2, Vec
 @use Colors...
 @use "github.com/jkroso/MiniFB.jl"...
-@use "github.com/jkroso/MiniFB.jl/skia" font_metrics SkiaFont
+@use "github.com/jkroso/MiniFB.jl/skia" font_metrics measure_width SkiaFont
 @use Skia
 
 @Enum Axis x y
@@ -568,8 +568,7 @@ directly can't, for fonts like the macOS system font that the system adjusts
 for each size.
 """
 text_width(t::Text, s::AbstractString) = text_width(font(t), s)
-text_width(f::SkiaFont, s::Union{String,SubString{String}}) =
-  px(Skia.sk_font_measure_text(f.raw, pointer(s), UInt64(ncodeunits(s)), Skia.SK_TEXT_ENCODING_UTF8, C_NULL, C_NULL))
+text_width(f::SkiaFont, s::Union{String,SubString{String}}) = px(measure_width(f, s))
 text_width(f::SkiaFont, s::AbstractString) = text_width(f, String(s))
 
 "The Skia font that measures and draws `t`"

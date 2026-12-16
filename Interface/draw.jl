@@ -638,7 +638,9 @@ Move each popup that's beside a node to where the node is in `scene`, the
 layout of this frame. A popup whose node is gone or out of sight closes.
 """
 follow!(w, scene::ConcreteRect) = begin
-  tracked = [p for p in popups(w) if p.target !== nothing]
+  ps = popups(w)
+  isempty(ps) && return
+  tracked = [p for p in ps if p.target !== nothing]
   isempty(tracked) && return
   id = objectid(w)
   for popup in tracked
@@ -1212,7 +1214,7 @@ count_elements(::ConcreteUI) = 1
 
 const Rect4 = NTuple{4,Float64}
 
-struct NodeSnap
+mutable struct NodeSnap
   bounds::Rect4       # effective visual bounds (clipped to ancestor clips)
   rect::Rect4         # layout rect (left, top, width, height)
   self_sig::UInt      # hash of this node's own visual properties (excluding Scroll offset/scrollbar)
@@ -1226,14 +1228,31 @@ struct NodeSnap
 end
 
 const EMPTY_SNAPS = NodeSnap[]
+const EMPTY_RECTS = Rect4[]
 const SnapCache = IdDict{ConcreteUI,Tuple{Rect4,NodeSnap,Bool,Bool}}
 
-struct WindowSnap
+const DYN_CUSTOM = UInt8(1)
+const DYN_SCROLL = UInt8(2)
+const DYN_IMAGE = UInt8(3)
+
+struct DynamicNode
+  kind::UInt8
+  ui::ConcreteRect
+  snap::NodeSnap
+  clip::Rect4
+  paint_bounds::Union{Nothing,Rect4}
+end
+
+mutable struct WindowSnap
   size::Tuple{Float64,Float64}
   had_popups::Bool
   had_tool::Bool
   has_above::Bool
   has_transform::Bool
+  scene::ConcreteRect
+  elements::Int
+  fast_mutated::Bool
+  dynamic::Vector{DynamicNode}
   root::NodeSnap
   cache::SnapCache
   spare::SnapCache
@@ -1301,10 +1320,10 @@ snap_text(ui::ConcreteText, clip::Rect4) = begin
   (NodeSnap(b, r, h, th, rh, false, true, nothing, nothing, EMPTY_SNAPS), false, false)
 end
 
-snap_node(ui::ConcreteText, clip::Rect4, win::Rect4, prev_cache::SnapCache, next_cache::SnapCache) =
+snap_node(ui::ConcreteText, clip::Rect4, win::Rect4, prev_cache::SnapCache, next_cache::SnapCache, dyn::Vector{DynamicNode}) =
   snap_text(ui, clip)
 
-snap_node(ui::ConcreteRect, clip::Rect4, win::Rect4, prev_cache::SnapCache, next_cache::SnapCache) = begin
+snap_node(ui::ConcreteRect, clip::Rect4, win::Rect4, prev_cache::SnapCache, next_cache::SnapCache, dyn::Vector{DynamicNode}) = begin
   from = ui.from
   has_above = from.above
   r = (Float64(flt(ui.left)), Float64(flt(ui.top)), Float64(flt(ui.width)), Float64(flt(ui.height)))
@@ -1322,6 +1341,7 @@ snap_node(ui::ConcreteRect, clip::Rect4, win::Rect4, prev_cache::SnapCache, next
   src = from.from
   custom_key = nothing
   node_has_custom = false
+  custom_pb = nothing
   if src !== nothing && has_custom_draw(src)
     node_has_custom = !paint_key_pure(src)
     pk = paint_key(src, ui)
@@ -1332,6 +1352,7 @@ snap_node(ui::ConcreteRect, clip::Rect4, win::Rect4, prev_cache::SnapCache, next
       pb = paint_bounds(src, ui)
       if pb !== nothing
         pb4 = (Float64(pb[1]), Float64(pb[2]), Float64(pb[3]), Float64(pb[4]))
+        custom_pb = pb4
         raw_b = (raw_b[3] > 0.0 && raw_b[4] > 0.0) ? union_rect(raw_b, pb4) : pb4
       end
     end
@@ -1340,7 +1361,8 @@ snap_node(ui::ConcreteRect, clip::Rect4, win::Rect4, prev_cache::SnapCache, next
   b = intersect_rect(raw_b, eff_clip)
   h = hash_container_style(from)
   node_cacheable = !node_has_custom && !has_above
-  if from isa Image
+  is_img = from isa Image
+  if is_img
     node_cacheable = false
     img = isempty(from.src) ? nothing : (has_image(from.src) || isfile(from.src) ? image_source(from.src) : nothing)
     h = hash(from.src, hash(img === nothing ? UInt(0) : objectid(img), h))
@@ -1348,14 +1370,15 @@ snap_node(ui::ConcreteRect, clip::Rect4, win::Rect4, prev_cache::SnapCache, next
     h = hash((from.inner, from.outer, from.start, from.sweep), h)
   end
   scroll_info = nothing
-  if from isa Scroll
+  is_scroll = from isa Scroll
+  if is_scroll
     node_cacheable = false
     vis = scrollbar_visible(from)
     geom = vis ? scrollbar_geometry(ui, from) : nothing
     bar_sig = hash((vis, from.dragging, from.thumb_hover, sk_color(from.scrollbar_color), sk_color(from.scrollbar_track), geom))
     scroll_info = (Float64(flt(from.offset)), Float64(flt(from.content_height)), Float64(flt(from.viewport)), vis, bar_sig)
   end
-  child_clip = if from isa Scroll || from.clip
+  child_clip = if is_scroll || from.clip
     intersect_rect(r, eff_clip)
   elseif from.clip_x
     intersect_rect((r[1], eff_clip[2], r[3], eff_clip[4]), eff_clip)
@@ -1370,7 +1393,7 @@ snap_node(ui::ConcreteRect, clip::Rect4, win::Rect4, prev_cache::SnapCache, next
   th = hash(b, hash(r, hash(h, hash(ck_h, si_h))))
   rh = hash(qpx(r[3]), hash(qpx(r[4]), hash(h, hash(ck_h, si_h))))
   @inbounds for i in 1:n
-    ks, ka, kt = snap_node(ui.children[i], child_clip, win, prev_cache, next_cache)
+    ks, ka, kt = snap_node(ui.children[i], child_clip, win, prev_cache, next_cache, dyn)
     kids[i] = ks
     has_above |= ka
     has_transform |= kt
@@ -1384,11 +1407,20 @@ snap_node(ui::ConcreteRect, clip::Rect4, win::Rect4, prev_cache::SnapCache, next
   end
   tree_sig = has_always ? UInt(0) : (th == UInt(0) ? UInt(1) : th)
   rel_sig = has_always ? UInt(0) : (rh == UInt(0) ? UInt(1) : rh)
-  transparent = custom_key === nothing && !(from isa Image) && !(from isa Wedge) && !(from isa Scroll) &&
+  transparent = custom_key === nothing && !is_img && !(from isa Wedge) && !is_scroll &&
                 alpha(from.background.color) == 0 && isempty(from.shadow) &&
                 isempty(from.border.top) && isempty(from.border.right) &&
                 isempty(from.border.bottom) && isempty(from.border.left) && isempty(from.border.between)
   snap = NodeSnap(b, r, h, tree_sig, rel_sig, transparent, node_cacheable, custom_key, scroll_info, kids)
+  if node_has_custom
+    push!(dyn, DynamicNode(DYN_CUSTOM, ui, snap, eff_clip, custom_pb))
+  end
+  if is_scroll
+    push!(dyn, DynamicNode(DYN_SCROLL, ui, snap, eff_clip, nothing))
+  end
+  if is_img
+    push!(dyn, DynamicNode(DYN_IMAGE, ui, snap, eff_clip, nothing))
+  end
   if node_cacheable && ui.from.from isa SemanticUI
     next_cache[ui] = (clip, snap, has_above, has_transform)
   end
@@ -1524,9 +1556,10 @@ try_scroll_blit!(dirty::Vector{Rect4}, scroll_blits::Vector{Tuple{ConcreteRect,N
 end
 
 diff_snaps!(dirty::Vector{Rect4}, scroll_blits::Vector{Tuple{ConcreteRect,NTuple{6,Float64}}},
-            prev::NodeSnap, cur::NodeSnap, cur_ui::ConcreteUI, clip::Rect4) = begin
-  # Fast O(1) skip for completely unchanged subtrees
-  if cur.tree_sig != UInt(0) && cur.tree_sig == prev.tree_sig &&
+            prev::NodeSnap, cur::NodeSnap, cur_ui::ConcreteUI, clip::Rect4, trust_dyn_sig::Bool=true) = begin
+  # Fast O(1) skip for completely unchanged subtrees (skip only cacheable subtrees if prev was fast-mutated)
+  if (trust_dyn_sig || (prev.cacheable && cur.cacheable)) &&
+     cur.tree_sig != UInt(0) && cur.tree_sig == prev.tree_sig &&
      cur.bounds == prev.bounds && cur.rect == prev.rect && cur.scroll_info == prev.scroll_info
     return nothing
   end
@@ -1585,7 +1618,7 @@ diff_snaps!(dirty::Vector{Rect4}, scroll_blits::Vector{Tuple{ConcreteRect,NTuple
   np, nc = length(pk), length(ck)
   if np == nc
     @inbounds for i in 1:nc
-      diff_snaps!(dirty, scroll_blits, pk[i], ck[i], cur_ui.children[i], child_clip)
+      diff_snaps!(dirty, scroll_blits, pk[i], ck[i], cur_ui.children[i], child_clip, trust_dyn_sig)
     end
   else
     # Match unchanged prefix and suffix, dirty the middle span
@@ -1758,28 +1791,136 @@ finalize_scroll_blit!(dirty::Vector{Rect4}, scene::ConcreteRect, cur_root::NodeS
   (bx, by, bw, bh, 0.0, dy)
 end
 
+"O(dynamic leaves) fast-path dirty planner when `prev.scene === scene` (idle, caret blink, hover-unchanged)."
+try_fast_plan_paint!(prev::WindowSnap, W::Float64, H::Float64) = begin
+  dirty = nothing
+  # Pass 1: verify no Scroll offset/size, Image handle, or custom paint_bounds changed (any of those needs full snap/diff)
+  dyn = prev.dynamic
+  n = length(dyn)
+  new_keys = Vector{Any}(undef, n)
+  changed = false
+  @inbounds for k in 1:n
+    d = dyn[k]
+    if d.kind == DYN_SCROLL
+      from = d.ui.from::Scroll
+      old_si = d.snap.scroll_info
+      off = Float64(flt(from.offset))
+      ch = Float64(flt(from.content_height))
+      vp = Float64(flt(from.viewport))
+      (old_si !== nothing && old_si[1] == off && old_si[2] == ch && old_si[3] == vp) || return nothing
+      vis = scrollbar_visible(from)
+      geom = vis ? scrollbar_geometry(d.ui, from) : nothing
+      bar_sig = hash((vis, from.dragging, from.thumb_hover, sk_color(from.scrollbar_color), sk_color(from.scrollbar_track), geom))
+      if vis != old_si[4] || bar_sig != old_si[5]
+        new_keys[k] = (off, ch, vp, vis, bar_sig)
+        changed = true
+      else
+        new_keys[k] = old_si
+      end
+    elseif d.kind == DYN_IMAGE
+      from = d.ui.from::Image
+      img = isempty(from.src) ? nothing : (has_image(from.src) || isfile(from.src) ? image_source(from.src) : nothing)
+      h = hash(from.src, hash(img === nothing ? UInt(0) : objectid(img), hash_container_style(from)))
+      h == d.snap.self_sig || return nothing
+      new_keys[k] = nothing
+    else
+      src = d.ui.from.from
+      pk = paint_key(src, d.ui)
+      new_pk = pk === :none ? nothing : pk
+      old_pk = d.snap.custom_key
+      if new_pk !== :always && new_pk !== nothing && new_pk != old_pk
+        pb = paint_bounds(src, d.ui)
+        pb4 = pb === nothing ? nothing : (Float64(pb[1]), Float64(pb[2]), Float64(pb[3]), Float64(pb[4]))
+        pb4 == d.paint_bounds || return nothing
+      end
+      new_keys[k] = new_pk
+      if new_pk === :always || old_pk === :always || new_pk != old_pk
+        changed = true
+      end
+    end
+  end
+  changed || return (EMPTY_RECTS, nothing)
+  dirty = Rect4[]
+  @inbounds for k in 1:n
+    d = dyn[k]
+    if d.kind == DYN_SCROLL
+      new_si = new_keys[k]
+      if new_si != d.snap.scroll_info
+        from = d.ui.from::Scroll
+        vx, vy, vw, vh = d.snap.rect
+        sw = Float64(flt(from.scrollbar_width + from.scrollbar_inset)) + 4.0
+        push_dirty!(dirty, (vx + vw - sw, vy, sw, vh), d.clip)
+        d.snap.scroll_info = new_si
+        prev.fast_mutated = true
+      end
+    elseif d.kind == DYN_CUSTOM
+      new_pk = new_keys[k]
+      old_pk = d.snap.custom_key
+      if new_pk === :always || old_pk === :always
+        push_dirty!(dirty, d.snap.bounds, d.clip)
+        d.snap.custom_key = new_pk
+        prev.fast_mutated = true
+      elseif new_pk != old_pk
+        src = d.ui.from.from
+        sub = paint_dirty(src, d.ui, old_pk, new_pk)
+        if sub !== nothing
+          for sr in sub
+            push_dirty!(dirty, sr, d.clip)
+          end
+        else
+          push_dirty!(dirty, d.snap.bounds, d.clip)
+        end
+        d.snap.custom_key = new_pk
+        prev.fast_mutated = true
+      end
+    end
+  end
+  merged = merge_dirty(dirty, W, H)
+  if !isempty(merged)
+    area = sum(r -> r[3] * r[4], merged)
+    area > 0.65 * W * H && return (nothing, nothing)
+  end
+  (merged, nothing)
+end
+
 plan_paint!(window::AbstractWindow, id::UInt, size, scene::ConcreteRect, shown::Vector{Popup}, tool) = begin
   W, H = Float64(flt(size[1])), Float64(flt(size[2]))
   win = (0.0, 0.0, W, H)
   if !skipping[]
     delete!(_snaps, id)
-    return (nothing, nothing)
+    return (nothing, nothing, count_elements(scene))
   end
   prev = get(_snaps, id, nothing)
-  prev_cache = prev === nothing ? _empty_snap_cache : prev.cache
-  next_cache = prev === nothing ? SnapCache() : empty!(prev.spare)
-  cur_root, has_above, has_transform = snap_node(scene, win, win, prev_cache, next_cache)
   had_popups = !isempty(shown)
   had_tool = tool_draws(tool, window)
-  _snaps[id] = WindowSnap((W, H), had_popups, had_tool, has_above, has_transform, cur_root, next_cache, prev === nothing ? SnapCache() : prev_cache)
+  if prev !== nothing && prev.scene === scene && prev.size == (W, H) &&
+     !had_tool && !prev.had_tool && !had_popups && !prev.had_popups
+    fast = try_fast_plan_paint!(prev, W, H)
+    if fast !== nothing
+      if isempty(fast[1])
+        return (fast[1], fast[2], prev.elements)
+      elseif !prev.has_above && !prev.has_transform
+        return (fast[1], fast[2], prev.elements)
+      else
+        return (nothing, nothing, prev.elements)
+      end
+    end
+  end
+  prev_cache = prev === nothing ? _empty_snap_cache : prev.cache
+  next_cache = prev === nothing ? SnapCache() : empty!(prev.spare)
+  dyn = DynamicNode[]
+  cur_root, has_above, has_transform = snap_node(scene, win, win, prev_cache, next_cache, dyn)
+  elems = (prev !== nothing && prev.scene === scene) ? prev.elements : count_elements(scene)
+  trust_dyn_sig = prev === nothing ? true : !prev.fast_mutated
+  _snaps[id] = WindowSnap((W, H), had_popups, had_tool, has_above, has_transform, scene, elems, false, dyn, cur_root, next_cache, prev === nothing ? SnapCache() : prev_cache)
   if prev === nothing || prev.size != (W, H) ||
      had_tool || prev.had_tool || had_popups || prev.had_popups ||
      has_above || prev.has_above || has_transform || prev.has_transform
-    return (nothing, nothing)
+    return (nothing, nothing, elems)
   end
   dirty = Rect4[]
   scroll_blits = Tuple{ConcreteRect,NTuple{6,Float64}}[]
-  diff_snaps!(dirty, scroll_blits, prev.root, cur_root, scene, win)
+  diff_snaps!(dirty, scroll_blits, prev.root, cur_root, scene, win, trust_dyn_sig)
   sb = if isempty(scroll_blits)
     nothing
   else
@@ -1789,9 +1930,9 @@ plan_paint!(window::AbstractWindow, id::UInt, size, scene::ConcreteRect, shown::
   merged = merge_dirty(dirty, W, H)
   if sb === nothing && !isempty(merged)
     area = sum(r -> r[3] * r[4], merged)
-    area > 0.65 * W * H && return (nothing, nothing)
+    area > 0.65 * W * H && return (nothing, nothing, elems)
   end
-  (merged, sb)
+  (merged, sb, elems)
 end
 
 frame(window::Window) = begin
@@ -1821,7 +1962,7 @@ frame(window::Window) = begin
     ri.dirty = true
   end
   update_hover!(window, scene)
-  dirty, scroll_blit = plan_paint!(window, id, window.size, scene, shown, t)
+  dirty, scroll_blit, elems = plan_paint!(window, id, window.size, scene, shown, t)
   pixels = drawing(window, scene; dirty=dirty, scroll_blit=scroll_blit) do ctx, size, scene
     draw(ctx, size, scene)
     t === nothing || draw_tool_under(ctx, window, t, scene)
@@ -1835,7 +1976,7 @@ frame(window::Window) = begin
   stats.describe = (t1 - t0) / 1e6
   stats.layout = (t2 - t1) / 1e6
   stats.draw = (time_ns() - t2) / 1e6
-  stats.elements = count_elements(scene)
+  stats.elements = elems
   W, H = Float64(flt(window.size[1])), Float64(flt(window.size[2]))
   stats.dirty_rects = dirty === nothing ? -1 : length(dirty)
   stats.dirty_area = dirty === nothing ? 1.0 : (W * H > 0 ? sum(r -> r[3] * r[4], dirty; init=0.0) / (W * H) : 0.0)
