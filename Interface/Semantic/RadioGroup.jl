@@ -17,6 +17,8 @@ const BAR_PAD = 2px     # between the line round the bar and the choices, and be
 const CORNER = 6px      # how round a choice's corners are. The bar's corners are rounder by the
                         # gap round the choices, so that the two curves follow each other.
 const EDGE = 1px        # how thick the line round the bar is
+const FACE = "Light"    # the weight of a label
+const PICKED_FACE = ""  # the weight of the picked choice's label, a step heavier: the font's usual weight
 
 @def mutable struct RadioGroup <: SemanticUI
   selected::Int = 1
@@ -80,7 +82,7 @@ describe(item::RadioItem) = begin
   Box(width(preferred=item.wide, grow=GrowType.None), height(g.choice_h * k), Alignment.Center, radius(g.corner * k),
       (picked || !ishovered(item) ? () : (background(t.hover),))...,
     # The label is in a box of its own, so it stays in the middle and doesn't grow into the spare room
-    Box(Text(g.labels[item.index], size=sized(13pt, t), subfamily=picked ? "Medium" : "",
+    Box(Text(g.labels[item.index], size=sized(13pt, t), subfamily=picked ? PICKED_FACE : FACE,
              color=picked ? thumb_text(t) : t.dim, wrap=WrapMode.none)))
 end
 
@@ -90,7 +92,7 @@ describe(rg::RadioGroup) = begin
   n = length(rg.labels)
   h, pad = rg.choice_h * k, rg.bar_pad * k
   # Each choice is as wide as its label is when it's picked, so no choice moves when the pick does
-  widths = [text_width(Text(l, size=sized(13pt, t), subfamily="Medium"), l) + 2rg.choice_x * k for l in rg.labels]
+  widths = [text_width(Text(l, size=sized(13pt, t), subfamily=PICKED_FACE), l) + 2rg.choice_x * k for l in rg.labels]
   lefts = [sum(widths[1:i-1], init=0px) + (i - 1) * pad for i in 1:n]
   items = [describe!(RadioItem(group=rg, index=i, wide=widths[i])) for i in 1:n]
   bar = Row(height(h), child_gap=pad)
