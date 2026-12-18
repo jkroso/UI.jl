@@ -321,11 +321,16 @@ function handler(target, type) {
 }
 
 function handlers(proto, types = HANDLED) {
+  // JavaScriptCore passes `undefined` as `this` to strict accessors on `globalThis` when accessed as bare identifiers (e.g. `onresize = f`)
+  const fallback = proto === global ? global : null
   for (const type of types) {
     Object.defineProperty(proto, 'on' + type.toLowerCase(), {
       configurable: true, enumerable: true,
-      get() { return handler(this, type) },
-      set(f) { (this[HANDLERS] || (this[HANDLERS] = {}))[type] = typeof f === 'function' ? f : null },
+      get() { return handler(this ?? fallback, type) },
+      set(f) {
+        const target = this ?? fallback
+        ;(target[HANDLERS] || (target[HANDLERS] = {}))[type] = typeof f === 'function' ? f : null
+      },
     })
   }
 }

@@ -330,6 +330,14 @@ end
     b.dispatchEvent(new Event('stop', {bubbles: true}))
     b.onclick = () => got.push('property'); b.click()
     got.join()""") == "1 false,stopped,property"
+  # Global event handler properties read and write without a `window.` prefix
+  @test js(l, """got = []
+    onresize = () => got.push('resized')
+    onresize()
+    dispatchEvent(new Event('resize'))
+    var same = onresize === window.onresize
+    onresize = null;
+    [got.join(), same, onresize === null].join('|')""") == "resized,resized|true|true"
   # A script that throws in a listener doesn't stop the others
   js(l, "got = []; b.addEventListener('y', () => { throw new Error('bad listener') }); b.addEventListener('y', () => got.push('second')); b.dispatchEvent(new Event('y'))")
   @test js(l, "got.join()") == "second" && any(t -> occursin("bad listener", t), lines(l, :error))
