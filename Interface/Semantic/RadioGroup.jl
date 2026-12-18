@@ -6,13 +6,27 @@
 @use "../Specific"... text_width
 @use "../abstract" SemanticUI WrapMode describe describe! add_child! theme scale handled integrate inputs sized carry! step_animation ease
 @use "../draw" draw cursor ishovered redraw_in!
+@use "./Slider" KNOB
 @use Colors: @colorant_str, RGBA, red, green, blue
+
+# These are the sizes when the theme's text has its usual size. A RadioGroup can be given
+# others, like `RadioGroup(labels=l, choice_h=34px, choice_x=20px)`.
+const CHOICE_H = 26px   # how high each choice is
+const CHOICE_X = 14px   # inside a choice, on each side of its label
+const BAR_PAD = 2px     # between the line round the bar and the choices, and between two choices
+const CORNER = 6px      # how round a choice's corners are. The bar's corners are rounder by the
+                        # gap round the choices, so that the two curves follow each other.
+const EDGE = 1px        # how thick the line round the bar is
 
 @def mutable struct RadioGroup <: SemanticUI
   selected::Int = 1
   labels::Vector{String} = String[]
   # Called after a click picks a choice. `group.selected` is the new choice.
   onchange::Function = group -> nothing
+  choice_h::Any = CHOICE_H
+  choice_x::Any = CHOICE_X
+  bar_pad::Any = BAR_PAD
+  corner::Any = CORNER
   # The choice that was picked before the last click, so that the raised choice can slide
   # from there, how far it has slid, from 0 to 1, and when it last moved
   was::Int = 0
@@ -39,45 +53,52 @@ end
 
 # A RadioGroup is a bar of choices side by side, like a Mac's segmented control. A thin line
 # goes round the bar, and the page shows through behind the choices. The one that's picked
-# is raised: it has the background that components put text on, and a soft shadow. When a
-# click picks another choice, the raised part slides across to it.
-# These are the sizes when the theme's text has its usual size.
-const CHOICE_H = 26px   # of each choice
-const BAR_PAD = 2px     # between the line round the bar and the choices, and between two choices
-const EDGE = 1px        # how thick the line round the bar is
-const CHOICE_X = 14px   # inside a choice, on each side of its label
+# is raised: it has the background that components put text on, and a soft shadow. On a dark
+# page the raised part is light, as a slider's knob is, and its label is dark. When a click
+# picks another choice, the raised part slides across to it.
 const LIFT = RGBA(0.16, 0.1, 0.03, 0.3)   # the colour of the shadow under the picked choice
 const DARK_LIFT = RGBA(0, 0, 0, 0.6)      # the shadow on a dark page, where a light one wouldn't show
 const SLIDE = 0.24      # seconds the raised part takes to slide to a new choice
 
+"Whether the theme's components are on a dark page"
+isdark(t) = (red(t.surface) + green(t.surface) + blue(t.surface)) / 3 < 0.5
+
 "The shadow under the picked choice, for a page with the theme's colours"
-lift(t) = (red(t.surface) + green(t.surface) + blue(t.surface)) / 3 < 0.5 ? DARK_LIFT : LIFT
+lift(t) = isdark(t) ? DARK_LIFT : LIFT
+
+"The colour of the raised part under the picked choice"
+thumb(t) = isdark(t) ? KNOB : t.surface
+
+"The colour of the picked choice's label, which is on the raised part"
+thumb_text(t) = isdark(t) ? t.surface : t.text
 
 describe(item::RadioItem) = begin
   t = theme(item)
   k = scale(t)
-  picked = item.index == item.group.selected
-  Box(width(preferred=item.wide, grow=GrowType.None), height(CHOICE_H * k), Alignment.Center, radius(6px * k),
+  g = item.group
+  picked = item.index == g.selected
+  Box(width(preferred=item.wide, grow=GrowType.None), height(g.choice_h * k), Alignment.Center, radius(g.corner * k),
       (picked || !ishovered(item) ? () : (background(t.hover),))...,
     # The label is in a box of its own, so it stays in the middle and doesn't grow into the spare room
-    Box(Text(item.group.labels[item.index], size=sized(13pt, t), subfamily=picked ? "Medium" : "",
-             color=picked ? t.text : t.dim, wrap=WrapMode.none)))
+    Box(Text(g.labels[item.index], size=sized(13pt, t), subfamily=picked ? "Medium" : "",
+             color=picked ? thumb_text(t) : t.dim, wrap=WrapMode.none)))
 end
 
 describe(rg::RadioGroup) = begin
   t = theme(rg)
   k = scale(t)
   n = length(rg.labels)
+  h, pad = rg.choice_h * k, rg.bar_pad * k
   # Each choice is as wide as its label is when it's picked, so no choice moves when the pick does
-  widths = [text_width(Text(l, size=sized(13pt, t), subfamily="Medium"), l) + 2CHOICE_X * k for l in rg.labels]
-  lefts = [sum(widths[1:i-1], init=0px) + (i - 1) * BAR_PAD * k for i in 1:n]
+  widths = [text_width(Text(l, size=sized(13pt, t), subfamily="Medium"), l) + 2rg.choice_x * k for l in rg.labels]
+  lefts = [sum(widths[1:i-1], init=0px) + (i - 1) * pad for i in 1:n]
   items = [describe!(RadioItem(group=rg, index=i, wide=widths[i])) for i in 1:n]
-  bar = Row(height(CHOICE_H * k), child_gap=BAR_PAD * k)
+  bar = Row(height(h), child_gap=pad)
   for it in items
     add_child!(bar, it)
   end
   # A box counts its border as part of the space inside it, as it does its padding
-  frame = (height((CHOICE_H + 2BAR_PAD + 2EDGE) * k), Alignment.Start, padding(BAR_PAD * k), radius(8px * k),
+  frame = (height(h + 2pad + 2EDGE * k), Alignment.Start, padding(pad), radius((rg.corner + rg.bar_pad) * k),
            border(EDGE * k, :solid, t.line))
   n == 0 && return Stack(frame..., bar)
   to = clamp(rg.selected, 1, n)
@@ -91,8 +112,8 @@ describe(rg::RadioGroup) = begin
   x = lefts[from] + (lefts[to] - lefts[from]) * d
   w = widths[from] + (widths[to] - widths[from]) * d
   Stack(frame...,
-    Box(width(preferred=w, grow=GrowType.None), height(CHOICE_H * k), offset_x=x, radius(6px * k),
-        background(t.surface), shadow(0px, 1px * k, 3px * k, lift(t))),
+    Box(width(preferred=w, grow=GrowType.None), height(h), offset_x=x, radius(rg.corner * k),
+        background(thumb(t)), shadow(0px, 1px * k, 3px * k, lift(t))),
     bar)
 end
 
@@ -100,13 +121,13 @@ end
 integrate(rg::RadioGroup) = isempty(rg.labels) ? nothing : rg.labels[clamp(rg.selected, 1, length(rg.labels))]
 
 # What `describe` reads, so that it only runs again when one of these changes
-inputs(rg::RadioGroup) = (rg.labels, rg.selected, rg.slid)
+inputs(rg::RadioGroup) = (rg.labels, rg.selected, rg.slid, rg.choice_h, rg.choice_x, rg.bar_pad, rg.corner)
 
 # A group made again in place of this one, as when the code that made it runs again, slides on from where it was
 carry!(new::RadioGroup, old::RadioGroup) = begin
   new.was, new.slid, new.stepped = old.was, old.slid, old.stepped
   new
 end
-inputs(item::RadioItem) = (item.index, item.group.selected, item.group.labels, item.wide)
+inputs(item::RadioItem) = (item.index, item.group.selected, item.group.labels, item.wide, item.group.choice_h, item.group.corner)
 
 export RadioGroup
