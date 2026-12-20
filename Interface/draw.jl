@@ -100,8 +100,12 @@ work. Outside a clip context this always returns false."
   Skia.sk_canvas_quick_reject_rect(ctx, rect)
 end
 
-"How far a node's shadow reaches past its left, top, right and bottom edges"
+"How far a node's shadow (or text glyph overhang) reaches past its left, top, right and bottom edges"
 shadow_reach(ui::ConcreteUI) = (0px, 0px, 0px, 0px)
+shadow_reach(ui::ConcreteText)::NTuple{4,px} = begin
+  pad = max(2px, ui.from.size * 0.5)
+  (pad * 0.5, pad, pad * 0.5, pad)
+end
 shadow_reach(ui::ConcreteRect)::NTuple{4,px} = begin
   from = ui.from
   from isa Container || return (0px, 0px, 0px, 0px)
@@ -455,8 +459,26 @@ draw_here(ctx, size, ui::ConcreteRect) = begin
   end
 end
 
+"Optional scoped hooks called before and after drawing a container whose `from.from` is `source`."
+draw_enter(ctx, ui::ConcreteRect, source) = nothing
+draw_exit(ctx, ui::ConcreteRect, source, saved) = nothing
+
 "Draw a container and what's in it where it was laid out"
 draw_rect(ctx, size, ui::ConcreteRect) = begin
+  src = ui.from.from
+  saved = src === nothing ? nothing : draw_enter(ctx, ui, src)
+  if saved === nothing
+    draw_rect_body(ctx, size, ui)
+  else
+    try
+      draw_rect_body(ctx, size, ui)
+    finally
+      draw_exit(ctx, ui, src, saved)
+    end
+  end
+end
+
+draw_rect_body(ctx, size, ui::ConcreteRect) = begin
   from = ui.from
   (;background, radius) = from
   isempty(from.shadow) || draw_shadow(ctx, ui, from.shadow)

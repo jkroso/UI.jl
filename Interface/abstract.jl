@@ -309,6 +309,7 @@ ambient(node) = UInt(0)
 "A semantic node whose geometry is part of another node's geometry"
 mutable struct Embedded
   geo::GeometricUI      # its geometry, where it sits in the other node's
+  parent::GeometricUI   # the container in the owner's geometry that holds `geo`
   source::SemanticUI
   seen::Int             # the `version` its geometry had when the other node last looked
   theme::Theme          # the theme it was described with there
@@ -336,6 +337,12 @@ const changes = Ref(0)
 # registered under a name that's in use, this goes up and every kept layout is dropped
 const epoch = Ref(0)
 
+# When true (default), `signature` hashes `Base.get_world_counter()` so hot-reloaded methods
+# invalidate memoized geometries automatically. Apps that run `Core.eval` in background sandboxes
+# (sheets, agent REPLs) can set `track_world[] = false` and bump `epoch[]` when UI code reloads.
+const track_world = Ref(true)
+@inline memo_world() = track_world[] ? Base.get_world_counter() : UInt(epoch[])
+
 hash_inputs(mine, h::UInt) = hash(mine, h)
 hash_inputs(mine::Tuple, h::UInt) = begin
   n = nfields(mine)
@@ -353,7 +360,7 @@ signature(node::SemanticUI) = begin
   mine === nothing && return UInt(0)
   # The count of method definitions is in it, so that code loaded again while the app runs, as
   # `examples/hot_reload.jl` does, describes everything again and a change to a `describe` shows
-  h = hash_inputs(mine, hash(Base.get_world_counter(), ambient(node)))
+  h = hash_inputs(mine, hash(memo_world(), ambient(node)))
   child = getfield(node, :firstchild)
   while child !== nothing
     h = hash(objectid(child), h)
@@ -388,6 +395,10 @@ function geometry(node::SemanticUI)
   result
 end
 
+"Optional scoped hooks called before and after refreshing a memoized node's embedded children."
+refresh_enter(node::SemanticUI) = nothing
+refresh_exit(node::SemanticUI, saved) = nothing
+
 """
 A node's geometry is being used again. Look at each node whose geometry is in
 it. One that has changed is described again, and its new geometry takes the
@@ -395,10 +406,36 @@ place of its old. `node.stale` says afterwards whether anything in the geometry
 changed.
 """
 function refresh!(node::SemanticUI, memo::Memo)
+  saved = refresh_enter(node)
+  if saved === nothing
+    refresh_body!(node, memo)
+  else
+    try
+      refresh_body!(node, memo)
+    finally
+      refresh_exit(node, saved)
+    end
+  end
+end
+
+function refresh_body!(node::SemanticUI, memo::Memo)
   changed = false
   for e in memo.embedded
     old = e.geo
-    parent, prev, next = getfield(old, :parent), getfield(old, :prevsibling), getfield(old, :nextsibling)
+    parent = e.parent
+    stolen = getfield(old, :parent) !== parent
+    if !stolen
+      prev, next = getfield(old, :prevsibling), getfield(old, :nextsibling)
+    else
+      prev = nothing
+      cur = getfield(parent, :firstchild)
+      while cur !== nothing && cur !== old
+        prev = cur
+        cur = getfield(cur, :nextsibling)
+      end
+      next = getfield(old, :nextsibling)
+      next !== nothing && getfield(next, :parent) !== parent && (next = nothing)
+    end
     new = THEME[] === e.theme ? geometry(e.source) : with_theme(() -> geometry(e.source), e.theme)
     if new !== old
       relink!(new, parent, prev, next)
@@ -409,10 +446,13 @@ function refresh!(node::SemanticUI, memo::Memo)
       end
       e.geo = new
       changed = true
-    elseif getfield(old, :parent) === nothing && parent !== nothing
+    elseif getfield(old, :parent) === nothing
       # `describe` called `reuse!` on its own root (e.g. a Scroll), which detached `old` from `parent`.
       relink!(old, parent, prev, next)
       changed = true
+    elseif stolen
+      # `old` was temporarily adopted elsewhere (e.g. offscreen measurement); heal its parent link.
+      relink!(old, parent, prev, next)
     end
     seen = version(e.source)
     seen == e.seen || (changed = true; e.seen = seen)
@@ -516,7 +556,7 @@ adopt_inline!(@nospecialize(owner::SemanticUI), geo::UITree, count=Ref(0), found
         adopt_inline!(owner, child, count, found)
       else
         # When the owner's geometry is kept, it has to know whose geometry is in it
-        found === nothing || push!(found, Embedded(child, source, version(source), something(getfield(source, :inherited_theme), THEME[])))
+        found === nothing || push!(found, Embedded(child, geo, source, version(source), something(getfield(source, :inherited_theme), THEME[])))
       end
     else
       adopt_inline!(owner, child, count, found)
