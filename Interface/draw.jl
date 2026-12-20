@@ -1,6 +1,6 @@
 @use "github.com/jkroso/Prospects.jl" Field @def
 @use "github.com/jkroso/MiniFB.jl/skia"... SkiaFont font_metrics text_bounds sk_color invalidate_surface! with_fill_paint
-@use "github.com/jkroso/MiniFB.jl"... int KeyEvent flt onscroll onfiledrop
+@use "github.com/jkroso/MiniFB.jl"... int KeyEvent flt onscroll onfiledrop on_time wake!
 @use "github.com/jkroso/Font.jl" cap_height ["units" px absolute]
 @use GeometryBasics: Vec2
 @use Colors: @colorant_str, RGBA, Colorant, alpha, red, green, blue
@@ -1164,8 +1164,19 @@ window_tool(w::AbstractWindow) = get(_tools, objectid(w), nothing)
 # time, like one that animates, asks for the next frame on each frame until it
 # stops changing. The window then wakes that soon, and when the node stops
 # asking, it goes back to the wake it had.
+#
+# A node whose `draw` changes with time while its size stays the same, like a
+# ring that turns, asks to be painted again instead: see `repaint_in!`. When
+# the window wakes for that alone, it paints those nodes where the last frame
+# put them, and doesn't describe or lay out anything.
 const _soon = Dict{UInt, Float64}()
 const _hurried = Dict{UInt, Tuple{Float64,Float64}}()   # the wake the window had, and the wake it was given
+const _repaint = Dict{UInt, Vector{SemanticUI}}()       # the nodes that asked to be painted again
+const _paint_soon = Dict{UInt, Float64}()               # how soon the first of them asked
+const _turn_soon = Dict{UInt, Float64}()                # how soon the tasks of the main thread asked for a turn
+const _turns = Dict{UInt, Float64}()                    # how often the last frame that described the window asked for turns
+const _full_at = Dict{UInt, Float64}()                  # the `time()` when the window must be described again
+const _started = Dict{UInt, Float64}()                  # the `time()` when its last frame started
 
 "Ask the window that shows `node` to draw again within `seconds`"
 redraw_in!(node::UITree, seconds) = begin
@@ -1178,16 +1189,77 @@ redraw_in!(node::UITree, seconds) = begin
   nothing
 end
 
-"Make the window wake as soon as a node asked it to in this frame, or give it back its own wake"
-hurry!(w::AbstractWindow) = begin
+"""
+Ask the window that shows `node` to paint it again within `seconds`, where the
+last frame put it. For a node whose `draw` changes with time while its size
+stays the same, like a ring that turns. The window doesn't describe or lay out
+anything for it, so this costs little. Call it from the node's `draw`, and the
+node goes on changing for as long as the window shows it.
+"""
+repaint_in!(node::SemanticUI, seconds) = begin
+  w = window_of(node)
+  w === nothing && return
   id = objectid(w)
+  asked = get!(() -> SemanticUI[], _repaint, id)
+  any(n -> n === node, asked) || push!(asked, node)
+  _paint_soon[id] = min(get(_paint_soon, id, Inf), Float64(seconds))
+  nothing
+end
+
+"""
+Wake the window that shows `node` within `seconds`, so that the tasks of the
+main thread get a turn, as one that reads what another program prints needs.
+The window draws nothing new for it unless the app says it's `outdated`. Asked
+in `describe`, it goes on waking that often till a frame describes the window
+again: the frames between only paint, and `describe` doesn't run in them.
+"""
+wake_in!(node::UITree, seconds) = begin
+  # What the tasks change, the `describe` that asks reads, so it can't be skipped when the window is described
+  timed!()
+  w = window_of(node)
+  w === nothing && return
+  id = objectid(w)
+  _turn_soon[id] = min(get(_turn_soon, id, Inf), Float64(seconds))
+  nothing
+end
+
+"""
+True when the app `ui` has changed in a way that its window doesn't show yet,
+though no input came, and nothing asked for a frame or called `stale!`: as
+when a task has read more of what another program prints. A window asks this
+before a frame that would only paint what asked with `repaint_in!`, and when
+it's true, it describes, lays out and draws all of itself.
+"""
+outdated(ui) = false
+
+"""
+Make the window wake as soon as a node asked it to in this frame, or give it
+back its own wake. `painted` says the frame only painted again what asked to
+be: what was asked of a frame before it still stands.
+"""
+hurry!(w::AbstractWindow, painted::Bool=false) = begin
+  id = objectid(w)
+  start = get(_started, id, time())
   soon = pop!(_soon, id, nothing)
+  paint = pop!(_paint_soon, id, nothing)
+  turn = pop!(_turn_soon, id, nothing)
+  if painted
+    kept = get(_turns, id, nothing)
+    turn = turn === nothing ? kept : kept === nothing ? turn : min(turn, kept)
+  else
+    turn === nothing ? delete!(_turns, id) : (_turns[id] = turn)
+  end
   last = get(_hurried, id, nothing)
-  if soon !== nothing
-    # The app may set the wake on each frame. If it didn't, the wake is still the one given last frame.
-    had = last !== nothing && w.wake == last[2] ? last[1] : w.wake
+  # The app may set the wake on each frame. If it didn't, the wake is still the one given last frame.
+  had = last !== nothing && w.wake == last[2] ? last[1] : w.wake
+  # When the window must next be described: the app's own wake, or what a node asked for
+  full = painted ? get(_full_at, id, Inf) : had > 0 ? start + had : Inf
+  soon === nothing || (full = min(full, start + soon))
+  full == Inf ? delete!(_full_at, id) : (_full_at[id] = full)
+  if soon !== nothing || paint !== nothing || turn !== nothing || painted && full < Inf
+    next = min(full, paint === nothing ? Inf : start + paint, turn === nothing ? Inf : start + turn)
     # MiniFB reads a wake of 0 as "wait for input", so a node that asks for a frame at once gets one a moment later
-    w.wake = max(had > 0 ? min(had, soon) : soon, 0.001)
+    w.wake = max(next - start, 0.001)
     _hurried[id] = (had, w.wake)
   elseif last !== nothing
     delete!(_hurried, id)
@@ -1204,6 +1276,7 @@ end
   dirty_rects::Int = -1
   dirty_area::Float64 = 1.0
   scroll_blitted::Bool = false
+  painted::Bool = false   # it only painted again what asked with `repaint_in!`
 end
 
 const _stats = Dict{UInt, FrameStats}()
@@ -1946,8 +2019,68 @@ plan_paint!(window::AbstractWindow, id::UInt, size, scene::ConcreteRect, shown::
   (merged, sb, elems)
 end
 
+"""
+True when the window `w` can paint again only what asked with `repaint_in!`:
+it woke for that alone, it shows the layout of its last frame, and its app
+isn't `outdated`. A frame that a node asked for, or the window's own wake,
+isn't due yet.
+"""
+paints_only(w::Window, id::UInt, now::Float64) = begin
+  on_time(w) || return false
+  snap = get(_snaps, id, nothing)
+  (snap === nothing || get(_scenes, id, nothing) !== snap.scene) && return false
+  snap.size == (Float64(flt(w.size[1])), Float64(flt(w.size[2]))) || return false
+  # The timer that woke the window can come a moment early, and a frame that's due then is due now
+  now < get(_full_at, id, Inf) - 0.002 || return false
+  !Base.invokelatest(outdated, ui(w))
+end
+
+"""
+Paint the nodes that asked with `repaint_in!` again, where the last frame put
+them, and nothing else of the window. Where a popup or the tool is over one,
+it's painted over it again.
+"""
+repaint!(window::Window, id::UInt) = begin
+  t0 = time_ns()
+  snap = _snaps[id]
+  scene = snap.scene
+  asked = pop!(_repaint, id, SemanticUI[])
+  dirty = Rect4[]
+  for d in snap.dynamic
+    d.kind == DYN_CUSTOM && any(n -> n === d.ui.from.from, asked) && push_dirty!(dirty, d.snap.bounds, d.clip)
+  end
+  # A node that's turned or scaled can be painted outside its bounds
+  isempty(dirty) || !snap.has_transform || (dirty = nothing)
+  t = get(_tools, id, nothing)
+  shown = Popup[p for p in popups(window) if p.scene !== nothing]
+  pixels = drawing(window, scene; dirty=dirty, scroll_blit=nothing) do ctx, size, scene
+    draw(ctx, size, scene)
+    t === nothing || draw_tool_under(ctx, window, t, scene)
+    for popup in shown
+      draw(ctx, popup.scene.size, popup.scene)
+    end
+    t === nothing || draw_tool(ctx, window, t, scene)
+  end
+  stats = frame_stats(window)
+  stats.describe = stats.layout = 0.0
+  stats.draw = (time_ns() - t0) / 1e6
+  W, H = snap.size
+  stats.dirty_rects = dirty === nothing ? -1 : length(dirty)
+  stats.dirty_area = dirty === nothing ? 1.0 : (W * H > 0 ? sum(r -> r[3] * r[4], dirty; init=0.0) / (W * H) : 0.0)
+  stats.scroll_blitted = false
+  stats.painted = true
+  hurry!(window, true)
+  pixels
+end
+
 frame(window::Window) = begin
   id = objectid(window)
+  now = time()
+  paints = paints_only(window, id, now)
+  _started[id] = now
+  paints && return repaint!(window, id)
+  # The nodes that asked to be painted again were the last frame's. Those that this one paints ask again.
+  delete!(_repaint, id)
   stats = frame_stats(window)
   t = get(_tools, id, nothing)
   t0 = time_ns()
@@ -1992,6 +2125,7 @@ frame(window::Window) = begin
   stats.dirty_rects = dirty === nothing ? -1 : length(dirty)
   stats.dirty_area = dirty === nothing ? 1.0 : (W * H > 0 ? sum(r -> r[3] * r[4], dirty; init=0.0) / (W * H) : 0.0)
   stats.scroll_blitted = scroll_blit !== nothing
+  stats.painted = false
   hurry!(window)
   pixels
 end
@@ -2022,6 +2156,12 @@ onclose(w::Window) = begin
   delete!(_tools, id)
   delete!(_soon, id)
   delete!(_hurried, id)
+  delete!(_repaint, id)
+  delete!(_paint_soon, id)
+  delete!(_turn_soon, id)
+  delete!(_turns, id)
+  delete!(_full_at, id)
+  delete!(_started, id)
   delete!(_stats, id)
   delete!(_hovered, id)
   delete!(_cursor_shape, id)
@@ -2365,7 +2505,7 @@ update_hover!(w::Window, scene::ConcreteRect, pos=w.mouse) = begin
   # A node that `describe` makes afresh on each frame is still the node it was
   length(chain) == length(old) && (isempty(chain) || same(chain[1], old[1])) && return false
   # The hover style changes the next frame, so make sure there is one
-  isempty(w.glfw) || GLFW.PostEmptyEvent()
+  isempty(w.glfw) || wake!()
   true
 end
 
