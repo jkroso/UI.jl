@@ -3,7 +3,7 @@
 # it does anything on other systems.
 
 @use GLFW
-@use "github.com/jkroso/MiniFB.jl" AbstractWindow Keys KeyPress KeyRelease onkey redraw onfiledrop stale!
+@use "github.com/jkroso/MiniFB.jl" AbstractWindow Keys KeyPress KeyRelease onkey redraw onfiledrop stale! cursor_pos wake!
 @use "./objc" libobjc cls sel msg send get_value nsstring jstring with_pool
 @use "github.com/jkroso/Font.jl/units" px
 
@@ -528,12 +528,23 @@ end
 # takes that data too. It keeps the data in a file of its own, and the app
 # hears about that file through `onfiledrop`, as it hears about a file from
 # the Finder.
+#
+# Other apps promise a file, and write it only once they know where it goes.
+# Photos makes a JPEG of a photo, with its edits, as it does for a drop on the
+# Finder. Mail saves an attachment, and Safari a picture. The window takes the
+# promise, and the app that made it writes each file into a new temporary
+# folder. Then the app of the window hears about the file through
+# `onfiledrop`, with `window.mouse` where the promise was dropped. Photos puts
+# the path of its own copy of the photo beside the promise too, so a promise
+# comes first.
 
 "Each kind of data that a drop can hold, and the ending of the file that keeps it"
 const DROPPED_DATA = ["public.vcard" => ".vcf"]
 const dropped = Dict{Ptr{Cvoid},WeakRef}()   # each NSWindow that takes these drops, and the window it's for
-# GLFW's own method for a drop keeps this name once `watch_drops!` has put `dropped_on` in its place
+# GLFW's own methods for a drop keep these names once `watch_drops!` has put `dropped_on` and `drag_entered` in their place
 const GLFW_DROP = "glfwPerformDragOperation:"
+const GLFW_ENTER = "glfwDraggingEntered:"
+const copy_operation, generic_operation = UInt(1), UInt(4)   # NSDragOperationCopy, NSDragOperationGeneric
 
 "True when the pasteboard `board` holds data of the kind `kind`"
 holds(board, kind) = msg(board, "availableTypeFromArray:", msg(cls("NSArray"), "arrayWithObject:", nsstring(kind))) != C_NULL
@@ -557,11 +568,107 @@ dropped_file(board) = begin
   nothing
 end
 
+"Where each drop of promised files was dropped, by the temporary folder that its files go into: the window, and the place in it"
+const promised = Dict{String,Tuple{WeakRef,Any}}()
+
+"The promises of files that the pasteboard `board` of a drop holds, as an NSArray, or C_NULL when it holds none"
+promises(board) = begin
+  kinds = msg(cls("NSArray"), "arrayWithObject:", cls("NSFilePromiseReceiver"))
+  found = ccall((:objc_msgSend, libobjc), Ptr{Cvoid}, (Ptr{Cvoid}, Ptr{Cvoid}, Ptr{Cvoid}, Ptr{Cvoid}),
+                board, sel("readObjectsForClasses:options:"), kinds, C_NULL)
+  found == C_NULL || get_value(UInt, found, "count") == 0 ? C_NULL : found
+end
+
+"""
+Take the promises of files that the pasteboard `board` of a drop on the window
+`w` holds, if it holds any. The app that made them writes the files into a new
+temporary folder, and `promise_kept` passes each one on. It's false when the
+pasteboard holds no promise.
+"""
+take_promises!(w, board, at) = begin
+  found = promises(board)
+  found == C_NULL && return false
+  dir = mktempdir()
+  filter!(p -> p.second[1].value !== nothing, promised)   # windows that have gone
+  promised[dir] = (WeakRef(w), at)
+  into = msg(cls("NSURL"), "fileURLWithPath:", nsstring(dir))
+  # On the main queue, so that `promise_kept` runs on the thread that draws the window
+  queue, options, reader = msg(cls("NSOperationQueue"), "mainQueue"), msg(cls("NSDictionary"), "dictionary"), reader_block()
+  for i in 0:get_value(UInt, found, "count")-1
+    receiver = ccall((:objc_msgSend, libobjc), Ptr{Cvoid}, (Ptr{Cvoid}, Ptr{Cvoid}, UInt), found, sel("objectAtIndex:"), i)
+    ccall((:objc_msgSend, libobjc), Cvoid, (Ptr{Cvoid}, Ptr{Cvoid}, Ptr{Cvoid}, Ptr{Cvoid}, Ptr{Cvoid}, Ptr{Cvoid}),
+          receiver, sel("receivePromisedFilesAtDestination:options:operationQueue:reader:"), into, options, queue, reader)
+  end
+  true
+end
+
+"""
+macOS calls this on the main thread when an app has written a file that it
+promised, at `url`, or couldn't write it. The window that the promise was
+dropped on hears about the file through `onfiledrop`, with its mouse where the
+promise was dropped.
+"""
+promise_kept(block::Ptr{Cvoid}, url::Ptr{Cvoid}, error::Ptr{Cvoid})::Cvoid = begin
+  try
+    if error != C_NULL
+      @warn "An app couldn't write the file that it promised" reason=with_pool(() -> jstring(msg(error, "localizedDescription")))
+      return
+    end
+    path = with_pool(() -> jstring(msg(url, "path")))
+    got = get(promised, dirname(path), nothing)
+    w = got === nothing ? nothing : got[1].value
+    (w === nothing || !ispath(path)) && return
+    was = w.mouse
+    w.mouse = got[2]
+    stale!(w)   # the window draws again, as it does after a file is dropped
+    try
+      invokelatest(onfiledrop, w.ui, w, [path])
+    finally
+      w.mouse = was
+    end
+    wake!()   # the loop may be waiting for input, and this came from no input
+  catch err
+    # An error mustn't go back into macOS's own code
+    @error "Couldn't take a file that an app promised" exception=(err, catch_backtrace())
+  end
+  nothing
+end
+
+# The block that macOS calls as each promised file is written: what's known of it, and its size in bytes
+const promise_block = Ref{Tuple{Ptr{Cvoid},Int32,Int32,Ptr{Cvoid},Ptr{Cvoid}}}()
+const promise_block_size = Ref((UInt(0), UInt(32)))
+
+"""
+The block that macOS calls as each promised file is written. It's made again
+each time, as its pointers are those of the process that runs, and a built
+app's are those of the process that built it. Each time it's the same.
+"""
+reader_block() = begin
+  global_block = Base.Libc.Libdl.dlsym(Base.Libc.Libdl.dlopen("/usr/lib/libSystem.B.dylib"), :_NSConcreteGlobalBlock)
+  promise_block[] = (global_block, Int32(1 << 28), Int32(0), @cfunction(promise_kept, Cvoid, (Ptr{Cvoid}, Ptr{Cvoid}, Ptr{Cvoid})),
+                     Base.unsafe_convert(Ptr{Cvoid}, promise_block_size))
+  Base.unsafe_convert(Ptr{Cvoid}, promise_block)
+end
+
+"""
+macOS calls this on the window's view as a drag comes onto it. GLFW's answer
+is the generic operation. An app that only lets what it drags be copied, as
+Photos does, gets the answer copy, so that the drop isn't refused.
+"""
+drag_entered(self::Ptr{Cvoid}, cmd::Ptr{Cvoid}, sender::Ptr{Cvoid})::UInt =
+  drag_answer(ccall((:objc_msgSend, libobjc), UInt, (Ptr{Cvoid}, Ptr{Cvoid}, Ptr{Cvoid}), self, sel(GLFW_ENTER), sender),
+              get_value(UInt, sender, "draggingSourceOperationMask"))
+
+"The operation that the window answers for a drag: GLFW's answer `op`, unless the app that drags doesn't allow it and allows a copy"
+drag_answer(op, allowed) = op & allowed == 0 && allowed & copy_operation != 0 ? copy_operation : op
+
 "macOS calls this on the window's view when something is dropped on it"
 dropped_on(self::Ptr{Cvoid}, cmd::Ptr{Cvoid}, sender::Ptr{Cvoid})::Bool = begin
   try
     ref = get(dropped, msg(self, "window"), nothing)
     w = ref === nothing ? nothing : ref.value
+    # Promised files come later. The place of the drop is where the mouse is now.
+    w === nothing || with_pool(() -> take_promises!(w, msg(sender, "draggingPasteboard"), cursor_pos(w))) && return true
     path = w === nothing ? nothing : with_pool(() -> dropped_file(msg(sender, "draggingPasteboard")))
     if path !== nothing
       stale!(w)   # the window draws again, as it does after a file is dropped
@@ -578,28 +685,39 @@ dropped_on(self::Ptr{Cvoid}, cmd::Ptr{Cvoid}, sender::Ptr{Cvoid})::Bool = begin
 end
 
 """
-Put `dropped_on` in the place of the method that the views of `class` have for
-a drop. The method that was there keeps the name in `GLFW_DROP`. It's false
-when the class has no such method.
+Put the function at `f` in the place of the method called `name` that the
+views of `class` have. The method that was there keeps the name `kept`. It's
+false when the class has no such method.
 """
-swap_drop!(class) = begin
-  drop = sel("performDragOperation:")
-  method = ccall((:class_getInstanceMethod, libobjc), Ptr{Cvoid}, (Ptr{Cvoid}, Ptr{Cvoid}), class, drop)
+swap_method!(class, name, kept, f) = begin
+  method = ccall((:class_getInstanceMethod, libobjc), Ptr{Cvoid}, (Ptr{Cvoid}, Ptr{Cvoid}), class, sel(name))
   method == C_NULL && return false
   types = ccall((:method_getTypeEncoding, libobjc), Cstring, (Ptr{Cvoid},), method)
   # A name is given only once, and the class outlives this file when the file is loaded again. So the
-  # name always means GLFW's method, and never a `dropped_on` that an earlier load put there.
-  ccall((:class_addMethod, libobjc), Bool, (Ptr{Cvoid}, Ptr{Cvoid}, Ptr{Cvoid}, Cstring), class, sel(GLFW_DROP),
+  # name always means GLFW's method, and never a function that an earlier load put there.
+  ccall((:class_addMethod, libobjc), Bool, (Ptr{Cvoid}, Ptr{Cvoid}, Ptr{Cvoid}, Cstring), class, sel(kept),
         ccall((:method_getImplementation, libobjc), Ptr{Cvoid}, (Ptr{Cvoid},), method), types)
-  ccall((:class_replaceMethod, libobjc), Ptr{Cvoid}, (Ptr{Cvoid}, Ptr{Cvoid}, Ptr{Cvoid}, Cstring), class, drop,
-        @cfunction(dropped_on, Bool, (Ptr{Cvoid}, Ptr{Cvoid}, Ptr{Cvoid})), types)
+  ccall((:class_replaceMethod, libobjc), Ptr{Cvoid}, (Ptr{Cvoid}, Ptr{Cvoid}, Ptr{Cvoid}, Cstring), class, sel(name), f, types)
+  true
+end
+
+"""
+Put `dropped_on` in the place of the method that the views of `class` have for
+a drop, and `drag_entered` in the place of the one for a drag that comes onto
+the view. The methods that were there keep the names in `GLFW_DROP` and
+`GLFW_ENTER`. It's false when the class has no method for a drop.
+"""
+swap_drop!(class) = begin
+  swap_method!(class, "performDragOperation:", GLFW_DROP, @cfunction(dropped_on, Bool, (Ptr{Cvoid}, Ptr{Cvoid}, Ptr{Cvoid}))) || return false
+  swap_method!(class, "draggingEntered:", GLFW_ENTER, @cfunction(drag_entered, UInt, (Ptr{Cvoid}, Ptr{Cvoid}, Ptr{Cvoid})))
   true
 end
 
 """
 Have the window take a drop that holds data and no file, like a contact from
-the Contacts app. `onfiledrop` then gets the path of a file that keeps the
-data. Call it once the window is open.
+the Contacts app, or a file that an app promises, like a photo from Photos.
+`onfiledrop` then gets the path of a file that keeps the data, or of the
+file that the app wrote. Call it once the window is open.
 """
 watch_drops!(w::AbstractWindow) = begin
   (Sys.isapple() && !isempty(w.glfw)) || return w
@@ -607,9 +725,10 @@ watch_drops!(w::AbstractWindow) = begin
   with_pool() do
     view = msg(win, "contentView")
     swap_drop!(ccall((:object_getClass, libobjc), Ptr{Cvoid}, (Ptr{Cvoid},), view)) || return
-    # The view takes what it took before, and these kinds of data too
+    # The view takes what it took before, these kinds of data, and promises of files
     kinds = msg(cls("NSMutableArray"), "arrayWithArray:", msg(view, "registeredDraggedTypes"))
     foreach(((kind, _),) -> msg(kinds, "addObject:", nsstring(kind)), DROPPED_DATA)
+    msg(kinds, "addObjectsFromArray:", msg(cls("NSFilePromiseReceiver"), "readableDraggedTypes"))
     msg(view, "registerForDraggedTypes:", kinds)
   end
   filter!(p -> p.second.value !== nothing, dropped)   # windows that have gone
