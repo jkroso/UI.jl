@@ -55,6 +55,20 @@ let soft = Box(width(100px), height(100px), padding(30px), Box(width(40px), heig
   @test shade(50, 50) == 0
 end
 
+# A box with even corners casts its shadow by a quicker way than one with uneven
+# corners. The two look the same: here one corner differs by too little to see.
+let cast(r, spread) = begin
+    box = Box(width(400px), height(300px), padding(60px),
+              Box(width(280px), height(180px), r, shadow(3, 5, 36, "black", spread=spread)))
+    reinterpret.(UInt32, drawing(draw, (400px, 300px), describe(box, (400px, 300px)), scale=(2f0, 2f0)))
+  end
+  for spread in (0px, 6px, -6px)
+    quick, slow = cast(radius(9px), spread), cast(radius(9px, 9px, 9px, 9.001px), spread)
+    @test any(!=(0), quick)
+    @test maximum(abs(Int(a >> 24) - Int(b >> 24)) for (a, b) in zip(quick, slow)) <= 2
+  end
+end
+
 # A box that's turned, grown or faded is drawn that way, with what's in it, and its layout stays as it was.
 # This black bar is 80×20px in the middle of a 100×100px box.
 bar(; kw...) = Box(width(100px), height(100px), Box(width(80px), height(20px), background("black"); kw...))

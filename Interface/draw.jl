@@ -122,10 +122,12 @@ function outline(ui::ConcreteRect, grow=0px)
   from = ui.from
   from isa Wedge && return wedge_path(wedge_circle(ui)..., from.inner, from.outer, from.start, from.sweep)
   (;tl, tr, br, bl) = from.radius
-  # Like CSS, a square corner stays square when the shadow spreads
-  grown(r) = r > 0px ? max(0px, r + grow) : 0px
-  box_path(ui.left - grow, ui.top - grow, ui.width + 2grow, ui.height + 2grow, grown(tl), grown(tr), grown(br), grown(bl))
+  box_path(ui.left - grow, ui.top - grow, ui.width + 2grow, ui.height + 2grow,
+           grown(tl, grow), grown(tr, grow), grown(br, grow), grown(bl, grow))
 end
+
+"A corner's radius once its box has `grow` added to each side. Like CSS, a square corner stays square."
+grown(r, grow) = r > 0px ? max(0px, r + grow) : 0px
 
 "A Skia path around a box. Each corner has its own radius, in the order top left, top right, bottom right, bottom left."
 function box_path(left, top, w, h, tl, tr, br, bl)
@@ -224,10 +226,20 @@ function draw_shadow(ctx, ui::ConcreteRect, s::Shadow)
     blur = Skia.sk_maskfilter_new_blur_with_flags(Skia.SK_BLUR_STYLE_NORMAL, flt(s.blur / 2), true)
     Skia.sk_paint_set_maskfilter(paint, blur)
   end
-  cast = outline(ui, s.spread)
   Skia.sk_canvas_translate(ctx, flt(s.x), flt(s.y))
-  Skia.sk_canvas_draw_path(ctx, cast, paint)
-  Skia.sk_path_delete(cast)
+  from, grow = ui.from, s.spread
+  if !(from isa Wedge) && even(from.radius)
+    # Skia blurs only the corners and edges of a rounded box and stretches them.
+    # It blurs the whole area of a path, which took 12ms for a table's shadow.
+    rect = Ref(Skia.sk_rect_t(flt(ui.left - grow), flt(ui.top - grow),
+                              flt(ui.left + ui.width + grow), flt(ui.top + ui.height + grow)))
+    r = flt(grown(from.radius.tl, grow))
+    Skia.sk_canvas_draw_round_rect(ctx, rect, r, r, paint)
+  else
+    cast = outline(ui, grow)
+    Skia.sk_canvas_draw_path(ctx, cast, paint)
+    Skia.sk_path_delete(cast)
+  end
   blur == C_NULL || Skia.sk_maskfilter_unref(blur)
   Skia.sk_paint_delete(paint)
   Skia.sk_canvas_restore(ctx)
