@@ -11,13 +11,85 @@
 @use Colors: @colorant_str, Colorant, RGBA
 @use GeometryBasics: Vec2
 
+"One change to a field's text: the text before and after it, where its caret was, and when it was last added to"
+struct TypedChange
+  before::String
+  after::String
+  caret_before::Int
+  caret_after::Int
+  at::Float64
+  by::Int          # how many characters longer it made the text: 1 for a letter, -1 for a Backspace
+end
+
+"The changes that Cmd-Z takes back, and the ones it took back, which Cmd-Shift-Z makes again. The newest is last in both."
+struct Typing
+  done::Vector{TypedChange}
+  undone::Vector{TypedChange}
+end
+Typing() = Typing(TypedChange[], TypedChange[])
+
+"How long a pause ends a run of typing, in seconds"
+const TYPING_PAUSE = 1.0
+"How many changes a field keeps"
+const TYPING_KEPT = 200
+
+"""
+Change the text of `field` with `f`, and keep the change for Cmd-Z. `field` is
+any node with a `text`, a `cursor`, an `anchor` and a `typed::Typing`.
+"""
+change!(f, field) = begin
+  before, caret = field.text, max(field.cursor, field.anchor)
+  f()
+  after = field.text
+  after == before && return nothing
+  (; done, undone) = field.typed
+  empty!(undone)
+  by = length(after) - length(before)
+  last = isempty(done) ? nothing : done[end]
+  # Letters typed one after another are one change, and so are Backspaces
+  if last !== nothing && last.after == before && last.by == by && abs(by) == 1 && time() - last.at < TYPING_PAUSE
+    done[end] = TypedChange(last.before, after, last.caret_before, field.cursor, time(), by)
+  else
+    push!(done, TypedChange(before, after, caret, field.cursor, time(), by))
+    length(done) > TYPING_KEPT && popfirst!(done)
+  end
+  nothing
+end
+
+"Forget the typing in `field`, because the app has saved it: from now Cmd-Z is for the nodes above"
+forget_typing!(field) = (empty!(field.typed.done); empty!(field.typed.undone); nothing)
+
+"""
+Take back the last change typed in `field`, or with `again` make the last one
+taken back again. False when there's none. Text that the app has put in the
+field since isn't typing, so the changes before it are forgotten.
+"""
+undo_typing!(field; again=false) = begin
+  from, to = again ? (field.typed.undone, field.typed.done) : (field.typed.done, field.typed.undone)
+  isempty(from) && return false
+  c = from[end]
+  (again ? c.before : c.after) == field.text || (forget_typing!(field); return false)
+  push!(to, pop!(from))
+  field.text = again ? c.after : c.before
+  field.cursor = field.anchor = again ? c.caret_after : c.caret_before
+  field.last_action = time()
+  true
+end
+
 """
 A field for one line of text. It takes the characters the keyboard types, so it
 works with any keyboard layout. Left, Right, Home and End move the caret, and
 Shift selects with them. Option moves a word at a time, and Cmd goes to an end
 of the line. Cmd-A selects everything, and Cmd-C, Cmd-X and Cmd-V copy, cut and
 paste. A double click selects a word. Text that's longer than the field moves
-sideways to keep the caret in view.
+sideways to keep the caret in view. Cmd-Z takes back what was typed, a run of
+typing at a time, and Cmd-Shift-Z puts it back. When there's no typing to take
+back, the key goes on up to the nodes above, which may have an undo of their
+own. An app that has saved the text calls `forget_typing!(input)`.
+
+`pressed(input, key, window)` is told of each key pressed in it, before the
+field acts on it. It returns `handled` to take the key, as a field of a number
+does with Up and Down.
 
 Its text can have more than one colour, as code has: `colours(text)` gives
 the colour of each piece of the text, from the first character, as pairs of
@@ -46,6 +118,8 @@ field's own. For example `t -> [3 => colorant"red", length(t) - 3 => nothing]`.
   scroll::px = 0px            # how far the text has moved left, to keep the caret in view
   last_click::Float64 = 0.0   # when it was last clicked, to tell a double click
   picked_word::Bool = false   # the last click was a double click, which selected a word
+  pressed::Any = nothing      # told of each key before the field acts on it: (input, key, window). `handled` takes it
+  typed::Typing = Typing()    # what Cmd-Z takes back
 end
 
 "The colour of the typed text and the caret"
@@ -134,7 +208,10 @@ selection(input::TextInput) = ((lo, hi) = selection_range(input); head(tail(inpu
 
 delete_selection!(input::TextInput) = begin
   lo, hi = selection_range(input)
-  input.text = head(input.text, lo) * tail(input.text, hi)
+  change!(input) do
+    input.text = head(input.text, lo) * tail(input.text, hi)
+    input.cursor = lo
+  end
   input.cursor = lo
   input.anchor = lo
   touch!(input)
@@ -142,9 +219,11 @@ end
 
 "Put `s` where the caret is, in place of anything that's selected"
 type!(input::TextInput, s::AbstractString) = begin
-  has_selection(input) && delete_selection!(input)
-  input.text = head(input.text, input.cursor) * s * tail(input.text, input.cursor)
-  input.cursor += length(s)
+  lo, hi = selection_range(input)
+  change!(input) do
+    input.text = head(input.text, lo) * s * tail(input.text, hi)
+    input.cursor = lo + length(s)
+  end
   input.anchor = input.cursor
   touch!(input)
 end
@@ -211,16 +290,19 @@ handle_key!(input::TextInput, key, window) = begin
   word = word_mod in window.keys
   edge = Sys.isapple() && cmd
   n = length(input.text)
-  if cmd && key == Keys.a
+  # With Shift these are another shortcut, which the nodes above may have
+  if cmd && !shift && key == Keys.a
     input.anchor = 0
     move!(input, n, true)
-  elseif cmd && key == Keys.c
+  elseif cmd && !shift && key == Keys.c
     has_selection(input) && !input.hidden && clipboard!(window, selection(input))
-  elseif cmd && key == Keys.x
+  elseif cmd && !shift && key == Keys.x
     has_selection(input) && !input.hidden && (clipboard!(window, selection(input)); delete_selection!(input))
   elseif cmd && key == Keys.v
     # A field holds one line, so the lines of what's pasted are joined with spaces
     type!(input, replace(clipboard(window), r"\r?\n|\r" => " "))
+  elseif cmd && key == Keys.z
+    undo_typing!(input; again=shift) || return nothing
   elseif key == Keys.left
     if edge
       move!(input, 0, shift)
@@ -314,7 +396,10 @@ onkey(input::TextInput, e::KeyPress{Keys.mouse_left}) = begin
   input.last_click = time()
   handled
 end
-onkey(input::TextInput, e::KeyPress{K}) where K = handle_key!(input, K, e.window)
+onkey(input::TextInput, e::KeyPress{K}) where K = begin
+  input.pressed !== nothing && input.pressed(input, K, e.window) === handled && return handled
+  handle_key!(input, K, e.window)
+end
 # Dragging selects from where the button went down. After a double click the word stays selected.
 onmouse(input::TextInput, e::MouseMove) = begin
   Keys.mouse_left in e.window.keys || return
@@ -384,4 +469,4 @@ paint_pieces(ctx, input::TextInput, left, baseline) = begin
   nothing
 end
 
-export TextInput, describe
+export TextInput, describe, Typing, change!, forget_typing!, undo_typing!

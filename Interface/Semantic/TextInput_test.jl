@@ -141,3 +141,43 @@ let pieces = t -> [3 => colorant"rgb(220,0,0)", 1 => nothing, length(t) - 4 => c
   input.text = ""
   @test !TextInputs.coloured(input)
 end
+
+# Cmd-Z takes back typing, a run at a time, and Cmd-Shift-Z puts it back. With none left, the node above gets the key
+let above = String[], input = TextInput(text="Tap"), w = Window(Fields(input), size=(140px, 40px))
+  @eval onkey(f::Fields, e::KeyPress{Keys.z}) = (push!($above, Keys.shft in e.window.keys ? "redo" : "undo"); handled)
+  press(k, held...) = begin
+    foreach(h -> w.keys |= h, held)
+    invokelatest(onkey, w, KeyPress{k}(0, w))
+    foreach(h -> w.keys ⊻= h, held)
+  end
+  cmd = TextInputs.command
+  frame(w); focus(input)
+  input.cursor = input.anchor = 3
+  for c in " two"; ontype(w, Typed(c, w)) end
+  press(Keys.backspace); press(Keys.backspace)
+  @test input.text == "Tap t"
+  press(Keys.z, cmd)
+  @test input.text == "Tap two" && input.cursor == 7
+  press(Keys.z, cmd)
+  @test input.text == "Tap" && input.cursor == 3 && isempty(above)
+  press(Keys.z, cmd)
+  @test above == ["undo"] && input.text == "Tap"
+  press(Keys.z, cmd, Keys.shft); press(Keys.z, cmd, Keys.shft); press(Keys.z, cmd, Keys.shft)
+  @test input.text == "Tap t" && above == ["undo", "redo"]
+  # Text the app has put in isn't typing, and nor is what it has saved
+  input.text = "Sink"
+  press(Keys.z, cmd)
+  @test input.text == "Sink" && above[end] == "undo"
+  input.cursor = input.anchor = 4
+  ontype(w, Typed('s', w))
+  TextInputs.forget_typing!(input)
+  press(Keys.z, cmd)
+  @test input.text == "Sinks" && length(above) == 4
+  # Cmd-Shift-A isn't select all
+  press(Keys.a, cmd, Keys.shft)
+  @test input.anchor == input.cursor
+  # The app may take a key before the field does
+  input.pressed = (f, k, _) -> k == Keys.backspace ? handled : nothing
+  press(Keys.backspace)
+  @test input.text == "Sinks"
+end

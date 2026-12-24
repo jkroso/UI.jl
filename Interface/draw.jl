@@ -2200,6 +2200,7 @@ onclose(w::Window) = begin
   delete!(_hovered, id)
   delete!(_cursor_shape, id)
   delete!(_captured, id)
+  delete!(_last_press, id)
   delete!(_clicks, id)
   delete!(_scroll_drag, id)
   delete!(_hovered_scroll, id)
@@ -2678,7 +2679,20 @@ sync_mouse!(w::Window) = begin
   scene === nothing || update_hover!(w, scene, pos)
 end
 
+# The last key or button that went down in each window, and its keycode
+const _last_press = Dict{UInt, Tuple{Any,Int}}()
+
+"""
+The last key or mouse button that went down in window `w`, and its keycode, or
+`nothing`. A node told that a key came up can tell a tap of that key alone from
+a shortcut: in a shortcut another key went down after it, even one that a field
+took. The keycode tells keys apart that `Keys` has one name for, as the Cmd at
+the right of the space bar and the one at the left.
+"""
+last_press(w) = get(_last_press, objectid(w), nothing)
+
 onkey(w::Window, e) = begin
+  note_press!(w, e)
   route_key(w, e)
   # An open window is told what each key types. One that isn't open, as in a test, has no keyboard
   # to ask, so its keys type what they would on a US keyboard.
@@ -2688,6 +2702,9 @@ onkey(w::Window, e) = begin
   end
   nothing
 end
+
+note_press!(w, e::KeyPress{K}) where K = (_last_press[objectid(w)] = (K, e.keycode); nothing)
+note_press!(w, e) = nothing
 
 "Give a key or mouse button event to the part of the window it's for"
 route_key(w::Window, e) = begin
@@ -2927,6 +2944,6 @@ onmouse(w::Window, e::MouseMove) = begin
   end
 end
 
-export draw, ui, hittest, emit, handled, ontaken, rect, scene, clipboard, clipboard!, popup!, close_popup!, show_menu!, hide_menu!, show_tooltip!, hide_tooltip!, ishovered, cursor, open_url,
+export draw, ui, hittest, last_press, emit, handled, ontaken, rect, scene, clipboard, clipboard!, popup!, close_popup!, show_menu!, hide_menu!, show_tooltip!, hide_tooltip!, ishovered, cursor, open_url,
        invalidate_layout!, set_tool!, clear_tool!, window_tool, app_size, draw_tool, draw_tool_under, tool_draws, tool_input, tool_cursor, inside, offset!,
        frame_stats, FrameStats, semantic_source, viewport, redraw_in!, MouseScroll, Pinch, onpinch, placed!, click_starts!, click_ends!
