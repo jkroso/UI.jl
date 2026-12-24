@@ -7,6 +7,7 @@
 @use "../draw" frame clipboard clipboard! emit
 @use "./TextInput" TextInput text_view width_to
 @use "./TextInput" => TextInputs
+@use "../testing" save_png pixels
 @use GeometryBasics: Vec2
 
 # A layout is made once. A semantic node around the field has it described again on each frame.
@@ -99,8 +100,22 @@ let first = TextInput(text="one"), second = TextInput(text="two words"), kept = 
   @test w.focus === nothing
 end
 
+# A field shows its selection only while it has the keyboard, and keeps it for when it comes back
+let first = TextInput(text="one"), second = TextInput(text="two"), w = Window(Fields(first, second), size=(140px, 80px))
+  top() = (path = joinpath(mktempdir(), "fields.png"); save_png(path, w); p = pixels(path); p[1:size(p, 1) ÷ 2, :])
+  frame(w)
+  focus(second); frame(w)
+  plain = top()
+  press(k) = (onkey(w, KeyPress{k}(0, w)); frame(w))
+  press(Keys.tab)
+  @test w.focus === first && (first.anchor, first.cursor) == (0, 3)
+  @test top() != plain
+  press(Keys.tab)
+  @test w.focus === second && (first.anchor, first.cursor) == (0, 3)
+  @test top() == plain
+end
+
 # Text can have a colour for each piece of it, as code has, and the caret and the selection work as they do in text of one colour
-@use "../testing" save_png pixels
 @use Colors: @colorant_str
 let pieces = t -> [3 => colorant"rgb(220,0,0)", 1 => nothing, length(t) - 4 => colorant"rgb(0,0,220)"]
   input = TextInput(text="RED BLUE", font_size=20px, colours=pieces)

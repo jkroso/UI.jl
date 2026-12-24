@@ -355,7 +355,8 @@ draw(ctx, size, ui::ConcreteRect, input::TextInput) = begin
   # The selection and the caret are cut off where the text is
   with_clip(ctx, view.left - 1px, top, view.width + 2px, bottom - top) do
     coloured(input) && paint_pieces(ctx, input, ct.left, baseline)
-    if has_selection(input)
+    # Only the field with the keyboard shows its selection, so that Tab doesn't leave a trail of them
+    if focused(input) && has_selection(input)
       lo, hi = selection_range(input)
       x = ct.left + width_to(input, lo)
       rectangle(ctx, x, top, ct.left + width_to(input, hi) - x, bottom - top, background=RGBA(0.26, 0.52, 0.96, 0.3), border=0px)
