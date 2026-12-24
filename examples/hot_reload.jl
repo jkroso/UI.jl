@@ -430,8 +430,11 @@ drop_half_loaded!(before_mods) = begin
   dropped
 end
 
-"Run `ex` in `src`'s module, as if Julia were including the file. Return whether it worked."
-run!(src, line, ex) = begin
+"""
+Run `ex` in `src`'s module, as if Julia were including the file. Return whether
+it worked. With `full`, an error is printed with its whole trace.
+"""
+run!(src, line, ex; full=false) = begin
   before_mods = Set(keys(Kip.modules))
   try
     with_logger(Quiet(current_logger())) do
@@ -442,7 +445,7 @@ run!(src, line, ex) = begin
     true
   catch e
     dropped = drop_half_loaded!(before_mods)
-    report("$(short(src.path)):$(line.line) failed", e, catch_backtrace(), dropped)
+    report("$(short(src.path)):$(line.line) failed", e, catch_backtrace(), dropped; full)
     false
   end
 end
@@ -674,8 +677,16 @@ end
 
 # --- the window --------------------------------------------------------------
 
-"Print an error, and the places in the watched files it went through"
-report(what, e, bt, extra=String[]) = begin
+"""
+Print an error, and the places in the watched files it went through. With
+`full`, print the time and the whole trace. An error in Julia's own code or in
+this file goes through no watched file, so the short form can't say where it was.
+"""
+report(what, e, bt, extra=String[]; full=false) = begin
+  if full && bt !== nothing
+    text = sprint((io, x) -> showerror(io, x, bt), e)
+    return say(stderr, Libc.strftime("%H:%M:%S ", time()), what, ":\n  ", replace(text, "\n" => "\n  "))
+  end
   say(stderr, what, ":\n  ", replace(sprint(showerror, e), "\n" => "\n  "))
   bt === nothing && return
   frames = unique(f -> (f.file, f.line), [f for f in stacktrace(bt) if haskey(sources, string(f.file)) || string(f.file) in extra])
@@ -691,6 +702,27 @@ window_error(what, e, bt) = begin
   msg == last_problem[] && return
   last_problem[] = msg
   report(what, e, bt)
+end
+
+# What went wrong the last time that hot reload looked at the files
+const last_check = Ref("")
+"""
+Call `f`, which looks at the files or loads them. An error in it is hot
+reload's own, not the app's, so print all of it and keep the window open.
+Return whether it worked. The watcher asks again while a file is still to be
+loaded, so an error that comes back each time is printed once.
+"""
+check_files(f) = try
+  f()
+  true
+catch e
+  e isa InterruptException && rethrow()
+  msg = sprint(showerror, e)
+  if msg != last_check[]
+    last_check[] = msg
+    report("Hot reload couldn't look at the files", e, catch_backtrace(); full=true)
+  end
+  false
 end
 
 const shown = Base.IdSet{Any}()
@@ -768,7 +800,7 @@ MiniFB.redraw(w::MiniFB.Window) = begin
       say("The window opened again in $(round(time() - closed[], digits=1)) s")
     end
   end
-  saved[] && reload!()
+  saved[] && check_files(reload!) && (last_check[] = "")
   restart[] && return
   n_before = length(Kip.modules)
   try
@@ -779,7 +811,7 @@ MiniFB.redraw(w::MiniFB.Window) = begin
     window_error("The window couldn't draw, so it shows its last picture until you save a fix", e, bt)
   end
   # After the frame, since drawing it can load files, and the window may not draw again for a while
-  track_new!()
+  check_files(track_new!)
 end
 
 "The block in `src` that opens its window when the file is run on its own"
@@ -822,7 +854,7 @@ end
 
 while true
   restart[] = false
-  ok = run!(sources[entry], opener(sources[entry])...)
+  ok = run!(sources[entry], opener(sources[entry])...; full=true)
   empty!(shown)
   restart[] && continue
   ok && break
@@ -830,5 +862,5 @@ while true
   while !saved[]
     sleep(0.25)
   end
-  reload!()
+  check_files(reload!)
 end

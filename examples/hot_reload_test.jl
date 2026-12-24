@@ -391,3 +391,31 @@ end
   @test !any(sources[joinpath(dir, "flow.jl")].failed)
   @test ask(dir, "flow.jl", :z2) == 77
 end
+
+"What `f()` prints to stderr"
+complaint(f) = mktemp() do path, io
+  redirect_stderr(f, io)
+  flush(io)
+  read(path, String)
+end
+
+@testset "an error while hot reload looks at the files is printed in full, once, and goes no further" begin
+  last_check[] = ""
+  broken() = Base.uv_error("write", Base.UV_EPIPE)
+  worked = Ref(true)
+  said = complaint(() -> worked[] = check_files(broken))
+  @test !worked[]
+  @test occursin("broken pipe (EPIPE)", said)
+  @test occursin("uv_error", said) && occursin("broken", said)   # Julia's own code, which isn't watched
+  @test occursin(r"^\d\d:\d\d:\d\d ", said)
+  @test complaint(() -> check_files(broken)) == ""                # the same again
+  @test check_files(() -> nothing)
+  @test_throws InterruptException check_files(() -> throw(InterruptException()))
+end
+
+@testset "an error that closes the window is printed with its whole trace" begin
+  src = Source("/tmp/none.jl", @__MODULE__, 0.0, [])
+  ex = :(Base.uv_error("write", Base.UV_EPIPE))
+  @test occursin("uv_error", complaint(() -> run!(src, LineNumberNode(1), ex; full=true)))
+  @test !occursin("uv_error", complaint(() -> run!(src, LineNumberNode(1), ex)))
+end
