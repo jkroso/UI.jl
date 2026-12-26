@@ -13,6 +13,7 @@ UI.jl turns data into pixels in steps. `describe(data)` makes semantic nodes, `d
 - `Interface/Geometric/main.jl`: `Row`, `Column`, `Box`, `Stack`, `Scroll`, `Text`, `Image` and the style helpers.
 - `Interface/draw.jl`: the frame, events, `rect`, `popup!`, menus, tooltips, `redraw_in!`.
 - `Interface/Semantic/`: the ready-made components, one file each, with a `_test.jl` beside most.
+- `Interface/Web/`: a web engine: HTML, CSS, scripts and WebGL, drawn with Skia. `main.jl` doesn't load it, so load `Interface/Web/browser` or `Interface/Web/view` yourself. `Interface/Web/app_name.jl` says how an app gives its name.
 - `Interface/testing.jl`: helpers that click and type in a window that isn't on the screen.
 - `examples/`: `05_click_counter.jl` is the smallest app. `22_todo_list.jl` shows the whole pipeline. `26_finder.jl` is a full app.
 
