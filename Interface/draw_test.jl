@@ -152,6 +152,31 @@ let w = Window(Page(Dropdown(options=["a", "b"]), Dropdown(options=["c", "d"])),
   @test !update_hover!(w, scene(), label)
 end
 
+# When the mouse leaves the window nothing in it is hovered, on the next frames too, until it's back
+@use "github.com/jkroso/MiniFB.jl" onmouseleave
+@use GeometryBasics: Vec2
+@use "./draw" frame
+@def mutable struct Leaf <: SemanticUI end
+describe(::Leaf) = Box(width(100px), height(40px))
+let leaf = Leaf(), w = Window(Page(leaf), size=(300px, 100px))
+  frame(w)
+  go(pos) = (onmouse(w, MouseMove(Vec2{px}(pos...), w)); w.mouse = Vec2{px}(pos...); frame(w))
+  go((50px, 20px))
+  @test ishovered(leaf)
+  onmouseleave(w)
+  @test !ishovered(leaf)
+  frame(w)
+  @test !ishovered(leaf) && w.mouse == Vec2{px}(50px, 20px)
+  go((-5px, 20px))                                # macOS can still say where it is outside
+  @test !ishovered(leaf)
+  go((50px, 20px))
+  @test ishovered(leaf)
+  # Back with a click and no move before it, as when the click brings the window to the front
+  onmouseleave(w)
+  onkey(w, KeyPress{Keys.mouse_left}(0, w)); frame(w)
+  @test ishovered(leaf)
+end
+
 # A tool, like a button that it draws over the app, says the cursor first where it wants one,
 # and leaves the rest of the window to the app
 @use "./draw" set_tool! clear_tool! tool_cursor _cursor_shape

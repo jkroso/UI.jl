@@ -2299,6 +2299,7 @@ onclose(w::Window) = begin
   delete!(_started, id)
   delete!(_stats, id)
   delete!(_hovered, id)
+  delete!(_mouse_away, id)
   delete!(_cursor_shape, id)
   delete!(_captured, id)
   delete!(_last_press, id)
@@ -2626,9 +2627,25 @@ set_cursor!(w::Window, shape::Symbol) = begin
   isempty(w.glfw) || (w.cursor = cursor_shape(resolved))
 end
 
+# The windows that the mouse has left. `w.mouse` is still where it was last seen,
+# since a popup opens there, but nothing under that point is hovered.
+const _mouse_away = Set{UInt}()
+
+"The mouse left the window, so nothing in it is hovered until it comes back"
+onmouseleave(w::Window) = begin
+  id = objectid(w)
+  push!(_mouse_away, id)
+  hide_tooltip!(w)
+  scene = get(_scenes, id, nothing)
+  scene === nothing && return
+  update_scroll_hover!(w, scene, Vec2{px}(-1px, -1px))
+  update_hover!(w, scene)
+  nothing
+end
+
 update_hover!(w::Window, scene::ConcreteRect, pos=w.mouse) = begin
   id = objectid(w)
-  chain = hover_chain(hittest(w, scene, pos))
+  chain = id in _mouse_away ? SemanticUI[] : hover_chain(hittest(w, scene, pos))
   old = get(_hovered, id, SemanticUI[])
   # A node can change its cursor while the mouse stays over it, e.g. when a key goes down.
   # An open menu is over the rest of the window: a hand over its items, and an arrow everywhere else.
@@ -2810,7 +2827,10 @@ note_press!(w, e) = nothing
 "Give a key or mouse button event to the part of the window it's for"
 route_key(w::Window, e) = begin
   id = objectid(w)
-  is_mouse_button(e) && sync_mouse!(w)
+  if is_mouse_button(e)
+    delete!(_mouse_away, id)     # a click can be the first sign that the mouse is back
+    sync_mouse!(w)
+  end
   t = get(_tools, id, nothing)
   t !== nothing && tool_input(t, w, e) && return
   if is_mouse_button(e)
@@ -3013,6 +3033,8 @@ end
 
 onmouse(w::Window, e::MouseMove) = begin
   id = objectid(w)
+  x, y = e.position
+  0px <= x < w.size[1] && 0px <= y < w.size[2] && delete!(_mouse_away, id)
   t = get(_tools, id, nothing)
   t !== nothing && tool_input(t, w, e) && return
   drag_scroll!(w, e.position) && return
