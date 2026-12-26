@@ -1,5 +1,8 @@
 # UI.jl
 
+<img src="examples/29_soft_calendar.gif" width="360" alt="A calendar card made with UI.jl. A click on a day slides a raised marker to it, and a click on Month opens the week into the whole month.">
+
+This is [`examples/29_soft_calendar.jl`](examples/29_soft_calendar.jl), one of the examples.
 
 ```
 Data -> SemanticUI -> GeometricUI -> ConcreteUI -> Pixels ───────┐
