@@ -990,3 +990,76 @@ end
   @test isapprox(stops_e[1][2], ph.top; atol=0.5) && isapprox(stops_e[1][3], ph.tall; atol=0.5)
   close(w)
 end
+
+@testset "blank pages with script errors show a helpful hint" begin
+  mktempdir() do dir
+    vite = joinpath(dir, "index.html")
+    write(vite, """<!doctype html><title>App</title><body><div id="root"></div><script type="module" src="/src/main.tsx"></script></body>""")
+    built = joinpath(dir, "dist.html")
+    write(built, """<!doctype html><title>App</title><body><div id="root"></div><script type="module" src="/assets/index.js"></script></body>""")
+    bare = joinpath(dir, "bare.html")
+    write(bare, """<!doctype html><title>App</title><body><div id="root"></div><script type="module">import React from 'react'</script></body>""")
+    ok = joinpath(dir, "ok.html")
+    write(ok, """<!doctype html><title>OK</title><body><p>Hello world</p></body>""")
+
+    # Local Vite entry HTML: explains it needs a dev server and shows the failed module error
+    b = Browser(address=vite, wide=700px, high=420px)
+    w = Window(b, size=(700px, 420px))
+    frame(w); frame(w)
+    @test b.hint !== nothing
+    @test b.hint.heading == "This page needs a dev server"
+    @test occursin("/src/main.tsx", b.hint.html) && occursin("file:///src/main.tsx", b.hint.html)
+    @test !isempty(b.hint.page.words) && Browsers.under(b) == "#fafafa"
+    shot(w, "blank-hint-light.png")
+
+    # Dark mode switches the hint palette cleanly
+    b.dark = true
+    frame(w)
+    @test b.hint !== nothing && Browsers.under(b) == "#1c1c1e"
+    shot(w, "blank-hint-dark.png")
+    b.dark = false
+
+    # Local built HTML with root-relative asset path: explains it needs a web server
+    go!(b, built)
+    frame(w); frame(w)
+    @test b.hint !== nothing && b.hint.heading == "This page needs a web server"
+    @test occursin("/assets/index.js", b.hint.html)
+
+    # Local HTML importing a bare package name: explains it needs a dev server
+    go!(b, bare)
+    frame(w); frame(w)
+    @test b.hint !== nothing && b.hint.heading == "This page needs a dev server"
+    @test occursin("import map", b.hint.html)
+
+    # Navigating to a working page clears the hint
+    go!(b, ok)
+    frame(w); frame(w)
+    @test b.hint === nothing
+    close(w)
+  end
+
+  # Generic blank page with runtime error shows the error; once content appears, the hint disappears
+  b = Browser(html="""<!doctype html><body><div id="root"></div><script>throw new Error("boom")</script></body>""", wide=600px, high=360px)
+  w = Window(b, size=(600px, 360px))
+  frame(w); frame(w)
+  @test b.hint !== nothing && b.hint.heading == "This page didn't render"
+  @test occursin("boom", b.hint.html)
+  Live.evaluate(b.view.live, "document.getElementById('root').textContent = 'Loaded'")
+  Browsers.wake!(b); frame(w)
+  @test b.hint === nothing
+  close(w)
+
+  # Non-blank page with a script error does NOT cover the page with a hint
+  b2 = Browser(html="""<!doctype html><body><p>Visible content</p><script>throw new Error("boom")</script></body>""", wide=600px, high=360px)
+  w2 = Window(b2, size=(600px, 360px))
+  frame(w2); frame(w2)
+  @test b2.hint === nothing
+  close(w2)
+
+  # Intentionally empty page with no script error shows no hint
+  b3 = Browser(html="""<!doctype html><body><div id="root"></div><script>window.x = 1</script></body>""", wide=600px, high=360px)
+  w3 = Window(b3, size=(600px, 360px))
+  frame(w3); frame(w3)
+  @test b3.hint === nothing
+  close(w3)
+end

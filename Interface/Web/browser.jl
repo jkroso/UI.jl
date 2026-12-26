@@ -163,6 +163,7 @@ end
   drag::Symbol = :none      # what a drag with the button down selects: the page's words (:words), the letters of the field (:field), or nothing
   dragged::Float64 = 0.0    # when a drag above or below the view last scrolled the page
   dark::Bool = false        # lay pages out for a screen in dark mode, so a page that can be dark is: see `page`'s `dark`
+  hint::Any = nothing       # the error hint shown when a page rendered blank after a script error, or nothing
 end
 
 # --- which page shows -----------------------------------------------------------------------
@@ -275,6 +276,108 @@ sorry(address; drawn=true) = """<!DOCTYPE html><meta charset="utf-8"><title>No p
   <p style="margin:0 0 6px">$(drawn ? "The site didn't answer, or it has no page at this address." : "The page came, and something in it stopped the engine that draws it.")</p>
   <p style="margin:0;font-size:13px;color:#8a8a8a;overflow-wrap:anywhere">$(escaped(address))</p></div></body>"""
 
+const DRAWN_ITEM = Union{Web.Paint.Fill, Web.Paint.Edge, Web.Paint.Glyphs, Web.Paint.Picture, Web.Paint.Sketch,
+                         Web.Paint.Moving, Web.Paint.Backing, Web.Paint.Ring, Web.Paint.Shadow, Web.Paint.Stroke,
+                         Web.Paint.Widget, Web.Paint.Drawing, Web.Paint.Subframe}
+
+"True when `p` drew nothing visible: no words, shapes, pictures, borders or backgrounds inside the page"
+blank_page(p) = isempty(p.words) && !any(x -> x isa DRAWN_ITEM, p.list.items)
+
+"The `src` attributes of <script> elements in `doc` that could be JavaScript or a module"
+script_srcs(doc) = begin
+  out = String[]
+  visit(e) = for c in e.children
+    c isa Element || continue
+    if c.tag == "script"
+      type = lowercase(strip(attr(c, "type")))
+      src = String(strip(attr(c, "src")))
+      !isempty(src) && (type == "module" || type in SCRIPT) && push!(out, src)
+    end
+    visit(c)
+  end
+  visit(doc.root)
+  out
+end
+
+"True when `src` is a root-relative path (like `/src/main.tsx`), not protocol-relative (`//...`)"
+root_relative(src::AbstractString) = startswith(src, '/') && !startswith(src, "//")
+
+"True when `src` points to a source file that browsers don't run directly (TypeScript or JSX)"
+compiled_script(src::AbstractString) = occursin(r"\.(?:tsx|ts|jsx)(?:$|[?#])"i, src)
+
+clip_error(s::AbstractString) = (t = replace(strip(s), r"\s+" => " "); length(t) > 240 ? first(t, 239) * "…" : t)
+
+"A page explaining why a page rendered blank after one or more script errors"
+hint_html(heading::AbstractString, body::AbstractString, errors::Vector{String}) = begin
+  lines = join(["<div class=\"err\">$(escaped(e))</div>" for e in errors], "")
+  """<!DOCTYPE html><meta charset="utf-8"><title>$(escaped(heading))</title>
+  <style>
+    body { margin: 0; min-height: 100vh; display: grid; place-items: center; font: 15px/22px system-ui; color: #3c3c3c; background: #fafafa; }
+    .card { max-width: 500px; padding: 24px; text-align: center; }
+    h1 { font-size: 20px; line-height: 28px; margin: 0 0 8px; color: #1d1d1f; font-weight: 600; }
+    p { margin: 0 0 14px; }
+    code { font: 13px/18px ui-monospace, Menlo, monospace; background: rgba(0,0,0,0.06); padding: 1px 5px; border-radius: 4px; }
+    .errors { margin-top: 12px; padding: 10px 12px; border-radius: 6px; background: rgba(0,0,0,0.04); text-align: left; font: 12px/18px ui-monospace, Menlo, monospace; color: #6e6e73; overflow-wrap: anywhere; }
+    .err + .err { margin-top: 6px; padding-top: 6px; border-top: 1px solid rgba(0,0,0,0.06); }
+    @media (prefers-color-scheme: dark) {
+      body { color: #c7c7cc; background: #1c1c1e; }
+      h1 { color: #f5f5f7; }
+      code { background: rgba(255,255,255,0.1); }
+      .errors { background: rgba(255,255,255,0.06); color: #98989d; }
+      .err + .err { border-top-color: rgba(255,255,255,0.08); }
+    }
+  </style>
+  <body><div class="card"><h1>$(escaped(heading))</h1><p>$(body)</p><div class="errors">$(lines)</div></div></body>"""
+end
+
+"The heading, explanation HTML and error lines to show when `b` rendered blank after a script error, or nothing"
+blank_hint(b::Browser) = begin
+  (loading(b) || b.failed || Fetch.coming(b.files) > 0) && return nothing
+  p = b.view.page
+  (p === nothing || !blank_page(p)) && return nothing
+  l = live(b)
+  (l === nothing || !isempty(l.scripts.pending)) && return nothing
+  errors = unique(String[clip_error(msg) for (lvl, msg) in l.scripts.log if lvl == :error && !isempty(strip(msg))])
+  isempty(errors) && return nothing
+  local_file = Fetch.path(b.shown) !== nothing
+  srcs = local_file ? script_srcs(l.doc) : String[]
+  ts_i = findfirst(compiled_script, srcs)
+  root_i = findfirst(root_relative, srcs)
+  bare_import = any(e -> occursin("import map doesn't name", e), errors)
+  heading, body = if local_file && ts_i !== nothing
+    ("This page needs a dev server",
+     "It loads <code>$(escaped(srcs[ts_i]))</code>, which needs a dev server like Vite. Press ⌘L to open its server address, or ⌘E to view the HTML.")
+  elseif local_file && bare_import
+    ("This page needs a dev server",
+     "Its scripts import packages by name, which needs a dev server or bundler. Press ⌘L to open its server address, or ⌘E to view the HTML.")
+  elseif local_file && root_i !== nothing
+    ("This page needs a web server",
+     "It loads <code>$(escaped(srcs[root_i]))</code> from a server root, which doesn't work as a local file. Press ⌘L to open a server address, or ⌘E to view the HTML.")
+  else
+    ("This page didn't render",
+     "Nothing was drawn because a script failed while the page ran. Press ⌘E to view the HTML.")
+  end
+  (; heading, body, errors=errors[1:min(end, 3)])
+end
+
+"Update `b.hint` to match the current page, laying out the hint page only when its inputs changed"
+update_hint!(b::Browser) = begin
+  info = blank_hint(b)
+  if info === nothing
+    b.hint = nothing
+    return nothing
+  end
+  key = (info, b.wide, Float64(flt(b.high)), b.zoom, b.dark)
+  b.hint !== nothing && b.hint.key == key && return b.hint.page
+  html = hint_html(info.heading, info.body, info.errors)
+  page = Web.page(html; wide=Float64(flt(b.wide)), high=Float64(flt(b.high)), zoom=b.zoom, dark=b.dark)
+  b.hint = (; key, info..., html, page)
+  page
+end
+
+"The laid-out page currently shown in `b`: its error hint when blank after a script error, otherwise the page itself"
+shown_page(b::Browser) = b.hint === nothing ? b.view.page : b.hint.page
+
 "The HTML that shows what came from an address: the page itself, or a page with the picture or the text that came"
 page_of(got::Fetch.Got) = begin
   type = got.type
@@ -332,7 +435,7 @@ show!(b::Browser, c::Coming) = begin
   v.load = Fetch.loader(b.files, c.base)
   v.allowed = address -> Fetch.readable(b.files, address, c.base)
   restart!(v)
-  b.made, b.rest = nothing, 0.0
+  b.made, b.rest, b.hint = nothing, 0.0, nothing
   b.shown, b.failed, b.title = c.base, c.failed, title_of(c.html)
   b.offset, b.field, b.caret, b.anchor, b.down = 0.0, nothing, 0, 0, nothing
   b.picked, b.drag = (0, 0), :none
@@ -407,7 +510,7 @@ of its page: what the page's `theme-color` says, or the one colour along the
 top edge of what shows. Nothing before the page shows, and when its top edge
 has no one colour. See `Web.tint`.
 """
-tint(b::Browser) = (p = b.view.page; p === nothing ? nothing : Web.tint(p, scrolled(b)))
+tint(b::Browser) = (p = shown_page(b); p === nothing ? nothing : Web.tint(p, b.hint === nothing ? scrolled(b) : 0.0))
 
 "Generation bumped whenever an in-place composited animation or style update mutates the current page's display list"
 visual_gen(b::Browser) = (l = live(b); l === nothing ? 0 : Live.COMPOSITE_GEN[])
@@ -418,10 +521,11 @@ down the view, or nothing: before the page shows, and where the edge has no
 one colour, like a picture there. See `Paint.side_colour`.
 """
 side_colour(b::Browser, from, to) = begin
-  p = b.view.page
+  p = shown_page(b)
   p === nothing && return nothing
   z = p.zoom
-  Web.Paint.side_colour(p.list, scrolled(b) / z, from / z, to / z; vh=Float64(flt(b.high)) / z)
+  s = b.hint === nothing ? scrolled(b) : 0.0
+  Web.Paint.side_colour(p.list, s / z, from / z, to / z; vh=Float64(flt(b.high)) / z)
 end
 
 describe(b::Browser) = begin
@@ -443,7 +547,7 @@ describe(b::Browser) = begin
     catch err
       # A page that can't be laid out says so, and the view goes on
       b.say(:error, sprint(showerror, err))
-      v.html, v.scripts, b.failed = sorry(b.shown; drawn=false), false, true
+      v.html, v.scripts, b.failed, b.hint = sorry(b.shown; drawn=false), false, true, nothing
       restart!(v)
       page!(v)
     end
@@ -453,6 +557,7 @@ describe(b::Browser) = begin
   else
     redraw_in!(b, max(0.0, b.rest - time()))
   end
+  update_hint!(b)
   b.offset = clamp(b.offset, 0.0, reach(b))
   lock!(b)
   edge_scroll!(b)
@@ -468,7 +573,7 @@ background, as in a browser, when it has one that hides what's under it.
 Else white.
 """
 under(b::Browser) = begin
-  p = b.view.page
+  p = shown_page(b)
   c = p === nothing ? 0x00000000 : p.list.background
   c >> 24 == 0xff ? "#" * string(c & 0x00ffffff, base=16, pad=6) : "white"
 end
@@ -489,6 +594,17 @@ const THUMB = 0x59000000      # the bar at the right that says where the window 
 const COMING = 0xff2a78d6     # the line at the top while a page is on its way
 
 draw(ctx, size, ui::ConcreteRect, b::Browser) = begin
+  if b.hint !== nothing
+    p = b.hint.page
+    left, top, wide, high = Float64(flt(ui.left)), Float64(flt(ui.top)), Float64(flt(ui.width)), Float64(flt(ui.height))
+    with_clip(ctx, ui.left, ui.top, ui.width, ui.height) do
+      Web.draw(ctx, p; x=left, y=top, top=0.0, bottom=high, scroll=0.0)
+      if loading(b)
+        patch(ctx, left, top, wide * (1 - exp(-(time() - b.coming.since + 0.15) / 1.5)), 2, COMING)
+      end
+    end
+    return
+  end
   p = b.view.page
   p === nothing && return
   e = field(b)
