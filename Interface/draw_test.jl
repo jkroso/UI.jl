@@ -377,6 +377,7 @@ end
 
 # A menu is an ordinary node in a popup. A click on an item picks it, and a click outside closes it.
 @use "./draw" show_menu! popup! popups hide_menu! show_tooltip! close_popup! arrow_point
+@use "./abstract" focus
 "Something to click in a popup"
 @def mutable struct Hit <: SemanticUI end
 describe(::Hit) = Box(width(grow=GrowType.Grow), height(30px))
@@ -479,6 +480,33 @@ let picked = Int[], w = Window(Page(Dropdown(options=["a", "b"])), size=(300px, 
   press(Keys.escape)                                 # closes the menu, and not the list
   @test !dropdown.open && only(popups(w)).key == :found
   close_popup!(w, :found); frame(w)
+  # It's told about a click outside it, but not about one on it or on its anchor
+  away = Ref(0)
+  popup!(w, Hit(), anchor=(100px, 100px, 40px, 20px), placement=:bottom, width=80px, key=:found, modal=false, onaway=() -> away[] += 1); frame(w)
+  click(found.left.value + 5, found.top.value + 5); click(110, 110)
+  @test away[] == 0
+  click(20, 190)
+  @test away[] == 1 && length(popups(w)) == 1
+  close_popup!(w, :found); empty!(hits); frame(w)
+
+  # A list that opened over a form closes on a click in the form, which goes on to what's under it. The form stays
+  closed = Symbol[]
+  form() = popup!(w, Hit(), anchor=(10px, 10px), width=200px, key=:form, onclose=() -> push!(closed, :form))
+  list() = (popup!(w, Hit(), anchor=(20px, 20px, 30px, 10px), gap=20px, width=60px, key=:list, onclose=() -> push!(closed, :list)); frame(w))
+  form(); list()
+  focus(popups(w)[2].content)
+  click(180, 25)
+  @test closed == [:list] && only(popups(w)).key == :form && hits == [1]
+  @test w.focus === only(popups(w)).content          # the keyboard isn't left in the list that's gone
+  # A click on what the list hangs off only closes it
+  list(); click(25, 25)
+  @test closed == [:list, :list] && only(popups(w)).key == :form && hits == [1]
+  # A click in the list leaves both, and one outside both closes both
+  list(); click(25, 60)
+  @test length(popups(w)) == 2 && hits == [1, 1]
+  click(280, 190)
+  @test isempty(popups(w)) && closed[3:end] == [:form, :list]
+  empty!(hits)
   # One that's put below the right end of its anchor ends where the anchor ends
   popup!(w, Box(width(90px), height(20px)), anchor=(100px, 100px, 40px, 20px), placement=:below_end, gap=2px, key=:end, modal=false); frame(w)
   ends = only(popups(w)).scene

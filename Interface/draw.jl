@@ -638,6 +638,7 @@ end
   width::Union{Nothing,px} = nothing
   input::Bool = true
   modal::Bool = true
+  onaway::Any = nothing     # what a click outside a popup that isn't modal, and outside its anchor, calls
   onclose::Any = nothing
   theme::Theme = theme()
   scene::Union{Nothing,ConcreteRect} = nothing   # where its last layout put it
@@ -660,7 +661,10 @@ box(r::Union{Tuple{Any,Any},Vec2}) = (inpx(r[1]), inpx(r[2]), 0px, 0px)
 Show `content` floating over the app in `window`. `content` is a semantic node
 or a layout. It gets clicks, mouse moves and key presses like any other node,
 and key presses go to it before they go to the node that has the keyboard. A
-click outside it, or Escape, closes it and calls `onclose()`.
+click outside it, or Escape, closes it and calls `onclose()`. When one popup
+opens another, as a form does with a field's list, a click in the form closes
+the list and goes on to what's under it. A click on what the list hangs off only
+closes the list.
 
 `anchor` is what it's put beside: a place `(x, y)`, a rectangle
 `(left, top, width, height)`, what `rect(node)` returns, or a node. Without one
@@ -679,13 +683,15 @@ goes through it and it never closes by itself. `modal=false` makes it a list
 that goes with a text field, like the things that a search found: it takes the
 mouse while the mouse is over it, and no more. The keys still go to the node
 that has the keyboard, a click outside it goes to the app, and the app closes
-it with `close_popup!`. A window shows one popup for each `key`, so a new one
+it with `close_popup!`. `onaway()` is called for a click outside such a list and
+outside its anchor, before the click goes where it's going, so the app can close
+the list then. A window shows one popup for each `key`, so a new one
 takes the place of the last one with its `key`.
 
     onkey(b::MoreButton, e::KeyPress{Keys.mouse_left}) = popup!(e.window, Settings(), anchor=rect(b), gap=4px)
 """
 popup!(window, @nospecialize(content); @nospecialize(anchor=window.mouse), placement=:below, gap=0px, width=nothing, key=:popup, input=true, modal=true,
-       @nospecialize(onclose=nothing), theme=theme()) = begin
+       @nospecialize(onclose=nothing), @nospecialize(onaway=nothing), theme=theme()) = begin
   close_popup!(window, key)
   # A node of its own finds its window through a root, as the app's nodes do
   content isa UITree && content.parent === nothing && Root(content, window=window)
@@ -695,7 +701,7 @@ popup!(window, @nospecialize(content); @nospecialize(anchor=window.mouse), place
     anchor = r === nothing ? (0px, 0px) : r
   end
   popup = Popup(key=key, content=content, anchor=box(anchor), target=target, placement=placement, gap=gap, width=width,
-                input=input, modal=modal, onclose=onclose, theme=theme)
+                input=input, modal=modal, onclose=onclose, onaway=onaway, theme=theme)
   push!(get!(Vector{Popup}, _popups, objectid(window)), popup)
   popup
 end
@@ -712,6 +718,44 @@ dismiss!(window, popup::Popup) = begin
   filter!(p -> p !== popup, _popups[objectid(window)])
   popup.onclose === nothing || popup.onclose()
   nothing
+end
+
+"True when `pos` is in the rectangle `(left, top, width, height)`"
+in_box((left, top, w, h), pos) = left <= pos[1] <= left + w && top <= pos[2] <= top + h
+
+"Tell each popup that isn't modal about a click outside it and its anchor, when it asked to know"
+tell_away!(w, pos) = for p in collect(popups(w))
+  p.onaway === nothing || p.modal || p.scene === nothing || inside(p.scene, pos) || in_box(p.anchor, pos) || p.onaway()
+end
+
+"""
+Close the modal popups that opened over `popup`, because the user clicked in
+`popup`: a field's list over the form that the field is in. Returns true when
+the click is on what one of them hangs off, which is a click to close it and no
+more.
+"""
+close_over!(w, popup::Popup, pos) = begin
+  popup.modal || return false   # a list that goes with a field, or a message, isn't what opened them
+  ps = collect(popups(w))
+  i = findfirst(p -> p === popup, ps)
+  over = filter(p -> p.input && p.modal, ps[i+1:end])
+  for p in over
+    dismiss!(w, p)
+    # The keyboard isn't left in a field of a popup that's gone
+    if popup.content isa UITree && w.focus !== nothing && within(w.focus, p.content)
+      focus(popup.content)
+    end
+  end
+  any(p -> in_box(p.anchor, pos), over)
+end
+
+"True when `node` is `top` or under it"
+within(node, top) = begin
+  while node !== nothing
+    node === top && return true
+    node = hasproperty(node, :parent) ? node.parent : nothing
+  end
+  false
 end
 
 "True when the middle of `node`, which `r` is the rectangle of, is in sight: nothing covers it and it isn't scrolled away"
@@ -2770,8 +2814,10 @@ route_key(w::Window, e) = begin
   t = get(_tools, id, nothing)
   t !== nothing && tool_input(t, w, e) && return
   if is_mouse_button(e)
+    tell_away!(w, w.mouse)
     popup = popup_at(w, w.mouse)
     if popup !== nothing
+      close_over!(w, popup, w.mouse) && return
       # A click in a popup goes to the node under it, and never to the app behind
       target = hittest(popup.scene, w.mouse)
       target === nothing || (_captured[id] = target; emit(target, e))
