@@ -55,6 +55,45 @@ let soft = Box(width(100px), height(100px), padding(30px), Box(width(40px), heig
   @test shade(50, 50) == 0
 end
 
+# An inside shadow is drawn in its box only, over the box's colour. This white box is at 30–70px
+# each way, and its shadow is 10px lower, so only the top 10px of the box are black
+let sunk(sh) = begin
+    box = Box(width(100px), height(100px), padding(30px), Box(width(40px), height(40px), background("white"), sh))
+    reinterpret.(UInt32, drawing(draw, (100px, 100px), describe(box, (100px, 100px)), scale=(1f0, 1f0)))
+  end
+  black, white = 0xff000000, 0xffffffff
+  pixels = sunk(shadow(0, 10, 0, "black", inset=true))
+  @test pixels[35, 50] == black      # under the top edge
+  @test pixels[45, 50] == white      # past the end of the shadow
+  @test pixels[65, 50] == white      # the bottom edge casts none
+  @test pixels[25, 50] == 0          # above the box
+  @test pixels[75, 50] == 0          # below it
+  # `spread` takes the shadow further in from every edge
+  pixels = sunk(shadow(0, 0, 0, "black", inset=true, spread=5px))
+  @test pixels[50, 33] == pixels[50, 68] == pixels[33, 50] == pixels[68, 50] == black
+  @test pixels[50, 38] == pixels[50, 50] == white
+  # A blur fades it towards the middle of the box
+  pixels = sunk(shadow(0, 0, 12, "black", inset=true))
+  light(y, x) = pixels[y, x] & 0xff
+  @test light(32, 50) < light(38, 50) < light(50, 50)
+  @test pixels[25, 50] == 0
+end
+
+# A box with even corners gets its inside shadow by a quicker way than one with uneven
+# corners. The two look the same: here one corner differs by too little to see.
+let sunk(r, spread) = begin
+    box = Box(width(400px), height(300px), padding(60px),
+              Box(width(280px), height(180px), r, background("white"), shadow(3, 5, 36, "black", spread=spread, inset=true)))
+    reinterpret.(UInt32, drawing(draw, (400px, 300px), describe(box, (400px, 300px)), scale=(2f0, 2f0)))
+  end
+  for spread in (0px, 6px, -6px)
+    quick, slow = sunk(radius(9px), spread), sunk(radius(9px, 9px, 9px, 9.001px), spread)
+    @test any(p -> p & 0xff < 0x80, quick)
+    @test maximum(abs(Int(a & 0xff) - Int(b & 0xff)) for (a, b) in zip(quick, slow)) <= 3
+    @test maximum(abs(Int(a >> 24) - Int(b >> 24)) for (a, b) in zip(quick, slow)) <= 3
+  end
+end
+
 # A box with even corners casts its shadow by a quicker way than one with uneven
 # corners. The two look the same: here one corner differs by too little to see.
 let cast(r, spread) = begin

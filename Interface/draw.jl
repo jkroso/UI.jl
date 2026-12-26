@@ -110,7 +110,7 @@ shadow_reach(ui::ConcreteRect)::NTuple{4,px} = begin
   from = ui.from
   from isa Container || return (0px, 0px, 0px, 0px)
   s = from.shadow::Shadow
-  isempty(s) && return (0px, 0px, 0px, 0px)
+  (isempty(s) || s.inset) && return (0px, 0px, 0px, 0px)
   # A blur fades out over 3 sigma, and sigma is half of the blur
   sx, sy = s.x, s.y
   grow = s.spread + 1.5 * s.blur
@@ -237,6 +237,61 @@ function draw_shadow(ctx, ui::ConcreteRect, s::Shadow)
     Skia.sk_canvas_draw_round_rect(ctx, rect, r, r, paint)
   else
     cast = outline(ui, grow)
+    Skia.sk_canvas_draw_path(ctx, cast, paint)
+    Skia.sk_path_delete(cast)
+  end
+  blur == C_NULL || Skia.sk_maskfilter_unref(blur)
+  Skia.sk_paint_delete(paint)
+  Skia.sk_canvas_restore(ctx)
+end
+
+"""
+Draw the shadow that a node's edge casts inside it. What casts it is all that's
+outside the node's shape, moved and blurred, and only the part that falls in
+the node shows. `spread` takes the edge that casts it further in.
+"""
+function draw_inset_shadow(ctx, ui::ConcreteRect, s::Shadow)
+  Skia.sk_canvas_save(ctx)
+  shape = outline(ui)
+  Skia.sk_canvas_clip_path_with_operation(ctx, shape, Skia.SK_CLIP_OP_INTERSECT, true)
+  Skia.sk_path_delete(shape)
+  paint = Skia.sk_paint_new()
+  Skia.sk_paint_set_antialias(paint, true)
+  blur = C_NULL
+  if s.blur > 0px
+    blur = Skia.sk_maskfilter_new_blur_with_flags(Skia.SK_BLUR_STYLE_NORMAL, flt(s.blur / 2), true)
+    Skia.sk_paint_set_maskfilter(paint, blur)
+  end
+  from, shrink = ui.from, s.spread
+  if !(from isa Wedge) && even(from.radius)
+    # Skia blurs a rounded box quicker than it blurs a path: see `draw_shadow`. So fill the
+    # node with the shadow's colour on a layer of its own, and rub out of it a blurred box
+    # the shape of the floor that the shadow doesn't reach. examples/29_soft_calendar.jl has
+    # 11 of these shadows. While its parts move, a frame of its window draws in 2.4–4ms this
+    # way, and in 4.7–6.8ms when each is drawn as a path, as below.
+    box = Ref(Skia.sk_rect_t(flt(ui.left), flt(ui.top), flt(ui.left + ui.width), flt(ui.top + ui.height)))
+    Skia.sk_canvas_save_layer(ctx, box, C_NULL)
+    Skia.sk_canvas_draw_color(ctx, sk_color(s.color), Skia.SK_BLEND_MODE_SRC)
+    if ui.width > 2shrink && ui.height > 2shrink
+      Skia.sk_paint_set_color(paint, 0xff000000)
+      Skia.sk_paint_set_blend_mode(paint, Skia.SK_BLEND_MODE_DSTOUT)
+      Skia.sk_canvas_translate(ctx, flt(s.x), flt(s.y))
+      floor = Ref(Skia.sk_rect_t(flt(ui.left + shrink), flt(ui.top + shrink),
+                                 flt(ui.left + ui.width - shrink), flt(ui.top + ui.height - shrink)))
+      r = flt(grown(from.radius.tl, -shrink))
+      Skia.sk_canvas_draw_round_rect(ctx, floor, r, r, paint)
+    end
+    Skia.sk_canvas_restore(ctx)
+  else
+    Skia.sk_paint_set_color(paint, sk_color(s.color))
+    Skia.sk_canvas_translate(ctx, flt(s.x), flt(s.y))
+    # A box that reaches past the node on every side, with the node's shape cut out of it
+    cast = outline(ui, -shrink)
+    reach = abs(s.x) + abs(s.y) + abs(shrink) + 2s.blur + 2px
+    around = Ref(Skia.sk_rect_t(flt(ui.left - reach), flt(ui.top - reach),
+                                flt(ui.left + ui.width + reach), flt(ui.top + ui.height + reach)))
+    Skia.sk_path_add_rect(cast, around, Skia.SK_PATH_DIRECTION_CW)
+    Skia.sk_path_set_filltype(cast, Skia.SK_PATH_FILLTYPE_EVENODD)
     Skia.sk_canvas_draw_path(ctx, cast, paint)
     Skia.sk_path_delete(cast)
   end
@@ -493,7 +548,8 @@ end
 draw_rect_body(ctx, size, ui::ConcreteRect) = begin
   from = ui.from
   (;background, radius) = from
-  isempty(from.shadow) || draw_shadow(ctx, ui, from.shadow)
+  sunk = from.shadow.inset && !isempty(from.shadow)
+  isempty(from.shadow) || sunk || draw_shadow(ctx, ui, from.shadow)
   if from isa Wedge
     draw_wedge(ctx, ui, from)
   elseif alpha(background.color) > 0
@@ -506,6 +562,7 @@ draw_rect_body(ctx, size, ui::ConcreteRect) = begin
     end
   end
   from isa Image && draw_image(ctx, ui, from)
+  sunk && draw_inset_shadow(ctx, ui, from.shadow)
   if from isa Scroll
     with_clip(() -> draw_children(ctx, ui), ctx, ui.left, ui.top, ui.width, ui.height)
   elseif from.clip
@@ -1420,7 +1477,7 @@ end
   end
   sh = from.shadow
   if !isempty(sh)
-    h = hash(sh.x, hash(sh.y, hash(sh.blur, hash(sh.spread, hash(sk_color(sh.color), h)))))
+    h = hash(sh.x, hash(sh.y, hash(sh.blur, hash(sh.spread, hash(sk_color(sh.color), hash(sh.inset, h))))))
   end
   h
 end

@@ -89,6 +89,11 @@ container's shape and corner radius. `x` and `y` move it right and down, `blur`
 softens its edge and `spread` makes it bigger on every side. None of it shows
 through the container, even if the container's background is see-through.
 A container that clips its children cuts off their shadows at its edges.
+
+With `inset` the shadow is inside the container, as if its edge stood above its
+floor: the edge casts the shadow onto the background, under the children. `x`
+and `y` then move it right and down from the left and top edges, and `spread`
+takes it further in from every edge.
 """
 @def struct Shadow <: StyleNode
   x::px=0px
@@ -96,6 +101,7 @@ A container that clips its children cuts off their shadows at its edges.
   blur::px=0px
   spread::px=0px
   color::Colorant=transparent
+  inset::Bool=false
 end
 
 Base.isempty(s::Shadow) = alpha(s.color) == 0
@@ -125,10 +131,11 @@ end
 """
 `shadow(0, 4, 12)` casts a soft shadow 4px below a container. The arguments are
 how far it moves right and down, then how much it blurs. They're in the order
-that CSS's `box-shadow` has them.
+that CSS's `box-shadow` has them. `inset=true` puts the shadow inside the
+container, which makes it look sunk into the page.
 """
-shadow(x, y, blur=0px, color=RGBA(0, 0, 0, 0.25); spread=0px) =
-  Shadow(parse_length(x), parse_length(y), parse_length(blur), parse_length(spread), parse_color(color))
+shadow(x, y, blur=0px, color=RGBA(0, 0, 0, 0.25); spread=0px, inset=false) =
+  Shadow(parse_length(x), parse_length(y), parse_length(blur), parse_length(spread), parse_color(color), inset)
 width(args...; kwargs...) = Width(args..., ; kwargs...)
 height(args...; kwargs...) = Height(args...; kwargs...)
 
