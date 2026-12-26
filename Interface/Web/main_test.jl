@@ -587,6 +587,9 @@ end
     <input type="range"><input type="radio"><meter value=".5"></meter><input type="color" value="#ff0000"><video width="80" height="40"></video><audio controls></audio><input type="file"></p>"""; wide=400)
   @test count(i -> i isa Paint.Drawing, q.list.items) == 1 && count(i -> i isa Paint.Widget, q.list.items) == 6
   @test filesize(Web.save(q, joinpath(mktempdir(), "forms.png"))) > 500
+  # A list of choices has its arrows, unless the page says that it draws its own
+  arrows(css) = count(i -> i isa Paint.Widget && i.kind == :select, Web.page("""<!DOCTYPE html><select style="$css"><option>one</select>"""; wide=300).list.items)
+  @test arrows("") == 1 && arrows("appearance:none") == 0 && arrows("-webkit-appearance:none") == 0 && arrows("appearance:auto") == 1
   # A single-line <input> vertically centers its text/placeholder inside its content box
   ci = laid("""<!DOCTYPE html><body style="margin:0"><div style="display:flex;height:32px;align-items:center"><input id="q" type="text" placeholder="Search" style="height:100%;border:0;padding:0;font:13px Helvetica"></div></body>""")
   qi = ci.box("q")

@@ -670,7 +670,8 @@ control(e::Element, s::Style, env, link) = begin
       return b
     end
     chosen = findfirst(o -> haskey(o.attrs, "selected"), options)
-    return field(e, s, isempty(options) ? "" : label(options[something(chosen, 1)]), link; widget=:select)
+    # A page that says `appearance: none` draws the arrows itself
+    return field(e, s, isempty(options) ? "" : label(options[something(chosen, 1)]), link; widget=s.appearance == :none ? :none : :select)
   elseif tag == "progress"
     most = amount(e, "max", 1.0)
     return piece(e, s, link; natural=(160.0, 16.0), widget=:progress, value=haskey(e.attrs, "value") && most > 0 ? clamp(amount(e, "value", 0.0) / most, 0, 1) : NaN)
