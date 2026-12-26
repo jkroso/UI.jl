@@ -1,10 +1,10 @@
-# Tests for WebGL: web/gl.jl, which gives a <canvas> of a page's scripts a
+# Tests for WebGL: gl.jl, which gives a <canvas> of a page's scripts a
 # context of WebGL 2 or WebGL 1 with OpenGL. Run them with
-# `julia -O0 --project=. test/web_gl_test.jl`. They need the graphics card of
+# `julia -O0 --project=. Interface/Web/gl_test.jl`. They need the graphics card of
 # this Mac, and no window.
 
 @use Test: @test, @testset
-@use "../web/live" => Live
+@use "./live" => Live
 
 js(l, code) = Live.evaluate(l, code)
 lines(l, level=:error) = [text for (lv, text) in l.scripts.log if lv == level]
@@ -53,7 +53,7 @@ const QUAD = """
     gl.clearColor(1, 0.5, 0, 1); gl.clear(gl.COLOR_BUFFER_BIT)
     window.cleared = [read(gl, 0, 0), seen(0, 0)]""")
   @test lines(l) == []
-  @test js(l, "facts") == Any[true, "WebGL 2.0 (OpenGL ES 3.0 Ladder)", true, true, 64, true, Any[0, 0, 64, 64], true, nothing, 0]
+  @test js(l, "facts") == Any[true, "WebGL 2.0 (OpenGL ES 3.0 UI.jl)", true, true, 64, true, Any[0, 0, 64, 64], true, nothing, 0]
   @test js(l, "cleared") == Any[Any[255, 128, 0, 255], Any[255, 128, 0, 255]]
 end
 
@@ -139,7 +139,7 @@ end
     gl.drawArrays(gl.TRIANGLES, 0, 3)
     window.facts = [gl instanceof WebGLRenderingContext, gl.getParameter(gl.VERSION), typeof vao.createVertexArrayOES, read(gl, 30, 30), gl.getError()]""")
   @test lines(l) == []
-  @test js(l, "facts") == Any[true, "WebGL 1.0 (OpenGL ES 2.0 Ladder)", "function", Any[0, 255, 255, 255], 0]
+  @test js(l, "facts") == Any[true, "WebGL 1.0 (OpenGL ES 2.0 UI.jl)", "function", Any[0, 255, 255, 255], 0]
 end
 
 @testset "a canvas changes size" begin

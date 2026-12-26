@@ -63,6 +63,7 @@
 
 @use Random: RandomDevice
 @use Base64: base64decode, base64encode
+@use "./app_name" APP
 @use "./jsc" => JS
 @use "./jsc" Context Object ScriptError Raw
 @use "./dom" Node Element Text Document document attr text VOID RAW shadow shadow_host set_shadow! set_shadow_adopted! attr_order
@@ -734,6 +735,7 @@ end
 "The Julia functions that window.jl calls, by name. Each takes and gives numbers, strings and lists of them."
 natives(s::Scripts, pictures=nothing) = begin
   Dict{String,Any}(
+    "app" => APP[],
     "root" => () -> number(s, s.doc.root),
     "quirks" => () -> s.doc.mode == :quirks,
     "flush" => Raw((c, a) -> replay!(s, c, a)),

@@ -1,15 +1,15 @@
-# Tests for the scripts of a page: web/jsc.jl, which runs JavaScript with
-# JavaScriptCore, web/script.jl and web/window.jl, which give a script the
-# page, and web/live.jl, which lays the page out again after a script changes
-# it. Run them with `julia -O0 --project=. test/web_script_test.jl`. They use
+# Tests for the scripts of a page: jsc.jl, which runs JavaScript with
+# JavaScriptCore, script.jl and window.jl, which give a script the
+# page, and live.jl, which lays the page out again after a script changes
+# it. Run them with `julia -O0 --project=. Interface/Web/script_test.jl`. They use
 # the fonts of this Mac and no web.
 
 @use Test: @test, @testset, @test_throws
-@use "../web/jsc" => JS
-@use "../web/dom" => Dom
-@use "../web/script" => Script
-@use "../web/live" => Live
-@use "../web/main" => Web
+@use "./jsc" => JS
+@use "./dom" => Dom
+@use "./script" => Script
+@use "./live" => Live
+@use "./main" => Web
 
 "The page that `html` writes, with its scripts run"
 running(html; kw...) = Live.live(html; wide=400, kw...)
@@ -1307,9 +1307,9 @@ end
   @test js(l_bin, "JSON.stringify(window._stream)") == "[103,108,84,70,2,0,0,0,255,128,254,1]"
   close(l_bin)
 
-  # HTMLVideoElement metadata, events, play/pause/seek backed by web/video.jl
-  if Sys.isapple() && isfile(joinpath(@__DIR__, "web_clip.mp4"))
-    clip_bytes = read(joinpath(@__DIR__, "web_clip.mp4"))
+  # HTMLVideoElement metadata, events, play/pause/seek backed by video.jl
+  if Sys.isapple() && isfile(joinpath(@__DIR__, "test_clip.mp4"))
+    clip_bytes = read(joinpath(@__DIR__, "test_clip.mp4"))
     vid_load(addr) = endswith(addr, "clip.mp4") ? clip_bytes : nothing
     l_vid = Live.live("""<!DOCTYPE html><body>
       <video id="v" src="https://example.com/clip.mp4" muted playsinline></video>

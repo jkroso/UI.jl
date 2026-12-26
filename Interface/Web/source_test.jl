@@ -1,11 +1,11 @@
-# Tests for web/source.jl, which finds where the words of a page are in its
-# HTML. Run them with `julia -O0 --project=. test/web_source_test.jl`. The
+# Tests for source.jl, which finds where the words of a page are in its
+# HTML. Run them with `julia -O0 --project=. Interface/Web/source_test.jl`. The
 # page's words here are made by hand, one piece for each line, as a page's
 # words are pieces with their places.
 
 @use Test: @test, @testset
-@use "../web/source" => S
-@use "../web/dom" => Dom
+@use "./source" => S
+@use "./dom" => Dom
 
 "The words of a page that shows `lines`, one piece of words for each"
 words(lines...) = begin

@@ -1,16 +1,16 @@
-# Tests for a <canvas> that a page's scripts draw on: web/canvas.jl, which is
-# the surface and the drawing, and web/context.jl, which gives a script
+# Tests for a <canvas> that a page's scripts draw on: canvas.jl, which is
+# the surface and the drawing, and context.jl, which gives a script
 # `getContext('2d')`. Then a page with scripts that moves: an animation of its
 # CSS, a style that takes time to change, and a video that a script starts.
 # Run them with
-# `julia -O0 --project=. test/web_canvas_test.jl`. They use the fonts of this
-# Mac and no web. They run in the main task: see web/jsc.jl.
+# `julia -O0 --project=. Interface/Web/canvas_test.jl`. They use the fonts of this
+# Mac and no web. They run in the main task: see jsc.jl.
 
 @use Test: @test, @testset
-@use "../web/canvas" => Canvas
-@use "../web/live" => Live
-@use "../web" => Web
-@use "../web/paint" => Paint
+@use "./canvas" => Canvas
+@use "./live" => Live
+@use "./main" => Web
+@use "./paint" => Paint
 
 "The pixel at `(x, y)` of a surface: how red, how green, how blue and how solid"
 at(b, x, y) = Int.(Canvas.pixels(b, x, y, 1, 1))
@@ -141,7 +141,7 @@ const DOT = """data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width=
 end
 
 @testset "a page with scripts that moves" begin
-  clip = read(joinpath(@__DIR__, "web_clip.mp4"))
+  clip = read(joinpath(@__DIR__, "test_clip.mp4"))
   l = Live.live("""<!DOCTYPE html><style>@keyframes go { from { margin-left: 0 } to { margin-left: 100px } } p { margin: 0 } .on { animation: go 0.2s linear forwards }</style>
     <body style="margin:0"><p id=p>x</p><video id=v src="clip.mp4" style="display:block"></video><canvas id=c width=64 height=48></canvas>
     <script>var v = document.getElementById('v'), x = document.getElementById('c').getContext('2d')</script></body>"""; wide=300, load=src -> src == "clip.mp4" ? clip : nothing)

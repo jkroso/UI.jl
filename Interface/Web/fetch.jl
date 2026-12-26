@@ -1,5 +1,4 @@
 # Starts `curl` in the background to get a file from the web.
-# Used by web/files.jl, remote.jl, linkcard.jl and main.jl.
 #
 #     job = start("https://example.com/photo.png", "/tmp/photo.png")
 #     process_exited(job)

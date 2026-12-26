@@ -48,7 +48,7 @@ const global = globalThis
 const flushDOM = global[Symbol.for('ladder.flush')] || (() => {})
 const onFlush = global[Symbol.for('ladder.onflush')]
 
-// Batched 2D command opcodes (matching web/canvas.jl)
+// Batched 2D command opcodes (matching canvas.jl)
 const CMD_SAVE = 1, CMD_RESTORE = 2, CMD_TURN = 3, CMD_MATRIX = 4
 const CMD_CLEAR_RECT = 5, CMD_FILL_RECT = 6, CMD_STROKE_RECT = 7
 const CMD_BEGIN = 8, CMD_CLOSE = 9, CMD_MOVE = 10, CMD_LINE = 11

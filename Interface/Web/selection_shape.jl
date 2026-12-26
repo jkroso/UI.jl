@@ -1,6 +1,6 @@
 # The shape that a selection is drawn as: the boxes of its lines joined into
-# one outline, with every corner rounded. Ladder's pages and the web view both
-# draw their selections with it.
+# one outline, with every corner rounded. The web view draws its
+# selections with it.
 #
 #     fill_joined(ctx, [(10, 0, 90, 20), (0, 20, 60, 40)], colour)   # one shape of two lines
 

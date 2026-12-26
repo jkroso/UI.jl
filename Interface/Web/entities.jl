@@ -1,6 +1,5 @@
 # The names and numbers that a page of HTML writes characters with, like
 # &amp; and &#8217;, and the bytes of Windows-1252 and ISO-8859-1 as text.
-# Used by web/, mime.jl, linkcard.jl and feeds.jl.
 #
 #     entities("Tom &amp; Sam&rsquo;s")            # "Tom & Sam’s"
 #     latin(UInt8[0x63, 0x61, 0x66, 0xe9, 0x80])   # "café€"

@@ -1,26 +1,26 @@
-# Tests for web/, which draws a page of HTML with no browser: how it reads
+# Tests for the web engine, which draws a page of HTML with no browser: how it reads
 # HTML and CSS, the style that each element gets, where layout puts each box,
 # and what the page's links and words are. The second half is the HTML and CSS
 # of today: flex boxes, grids, variables, what CSS makes, boxes with a place
 # of their own, forms and SVG. The last part is what moves: animations,
 # transitions, video and pictures that move. Run them with
-# `julia -O0 --project=. test/web_test.jl`. They use the fonts of this Mac and
+# `julia -O0 --project=. Interface/Web/main_test.jl`. They use the fonts of this Mac and
 # no web.
 
 @use Test: @test, @testset
 @use Skia
 @use Base64: base64decode
 using Base64: base64encode
-@use "../web/dom" => Dom
-@use "../web/css" => Css
-@use "../web/style" => Styles
-@use "../web/box" => Boxes
-@use "../web/layout" => Layout
-@use "../web" => Web
-@use "../web/paint" => Paint
-@use "../web/svg" => Svg
-@use "../web/video" => Film
-@use "../web/embed" => Embed
+@use "./dom" => Dom
+@use "./css" => Css
+@use "./style" => Styles
+@use "./box" => Boxes
+@use "./layout" => Layout
+@use "./main" => Web
+@use "./paint" => Paint
+@use "./svg" => Svg
+@use "./video" => Film
+@use "./embed" => Embed
 
 "The first element of `e`'s tree that `ok` is true of"
 function element(ok, e::Dom.Element)
@@ -774,7 +774,7 @@ end
   @test mixed.kind == :matrix && near(mixed.n[5], 50) && near(hypot(mixed.n[1], mixed.n[2]), 1.5)
 
   # A video shows its picture of the page's time. The test's video is a second of red, then a second of blue, 64 by 48.
-  clip = read(joinpath(@__DIR__, "web_clip.mp4"))
+  clip = read(joinpath(@__DIR__, "test_clip.mp4"))
   load(src) = src == "clip.mp4" ? clip : nothing
   film = Dom.document("""<!DOCTYPE html><body style="margin:0"><video src="clip.mp4" autoplay style="display:block"></video><video controls style="display:block"><source src="no.webm"><source src="clip.mp4#t=1.5"></video>
     <video src="gone.mp4" style="display:block"></video></body>""")
@@ -873,7 +873,7 @@ end
 
 @testset "pictures that move" begin
   # The test's GIF is 40 by 20: a red square at the left, in the middle and at the right, for half a second each, again and again
-  gif, png = read(joinpath(@__DIR__, "web_moving.gif")), read(joinpath(@__DIR__, "web_moving.png"))
+  gif, png = read(joinpath(@__DIR__, "test_moving.gif")), read(joinpath(@__DIR__, "test_moving.png"))
   r = Film.reel(gif)
   @test (r.wide, r.high) == (40, 20) && r.starts == [0.0, 0.5, 1.0] && r.long == 1.5 && r.runs == Inf && Film.stops(r) == Inf
   @test Film.frame(r, 0.2) === r.first && Film.frame(r, 0.7) !== r.first && Film.frame(r, 0.7) === Film.frame(r, 0.9) && Film.frame(r, 1.7) === r.first

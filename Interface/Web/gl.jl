@@ -25,6 +25,7 @@
 # Julia's call into the scripts ends: see `giveback!`.
 
 @use Skia
+@use "./app_name" APP
 @use "./jsc" Context evaluate Raw
 @use "./jsc" => JS
 @use "./dom" Element
@@ -540,6 +541,7 @@ const FLOATS = Set{UInt32}([0x0B73, 0x0B21, 0x8038, 0x2A00, 0x80AA, 0x84FD, 0x84
 "The natives of the WebGL contexts of a page: see `start!`"
 natives(js::Context; node, picture, board) = begin
   out = Dict{String,Any}(name => Raw(f) for (name, f) in NATIVES)
+  out["app"] = APP[]
   raw(name, f) = (out[name] = Raw(f))
   # A context for the canvas with the number `id`, with its attributes. Gives its number, or 0 when macOS can't make one.
   raw("make", (c, a) -> begin
@@ -1286,8 +1288,8 @@ const P = {
   getParameter(p) {
     const two = this[TWO]
     switch (p) {
-      case C.VERSION: return two ? 'WebGL 2.0 (OpenGL ES 3.0 Ladder)' : 'WebGL 1.0 (OpenGL ES 2.0 Ladder)'
-      case C.SHADING_LANGUAGE_VERSION: return two ? 'WebGL GLSL ES 3.00 (OpenGL ES GLSL ES 3.0 Ladder)' : 'WebGL GLSL ES 1.0 (OpenGL ES GLSL ES 1.0 Ladder)'
+      case C.VERSION: return two ? `WebGL 2.0 (OpenGL ES 3.0 ${native.app})` : `WebGL 1.0 (OpenGL ES 2.0 ${native.app})`
+      case C.SHADING_LANGUAGE_VERSION: return two ? `WebGL GLSL ES 3.00 (OpenGL ES GLSL ES 3.0 ${native.app})` : `WebGL GLSL ES 1.0 (OpenGL ES GLSL ES 1.0 ${native.app})`
       case C.VENDOR: return 'WebKit'
       case C.RENDERER: return 'WebKit WebGL'
       case 0x9245: return native.getParameter(this[S], C.VENDOR)

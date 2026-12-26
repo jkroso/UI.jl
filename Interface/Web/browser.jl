@@ -79,7 +79,7 @@
 @use "github.com/jkroso/Prospects.jl" @def
 @use "github.com/jkroso/MiniFB.jl" onkey onmouse ontype onscroll KeyPress KeyRelease MouseMove Typed Keys flt
 @use "github.com/jkroso/Font.jl/units" px
-@use "github.com/jkroso/UI.jl" padding background border shadow Shadow BorderSide BorderStyle Radius rgb pt mm px Container Box Stack Column Row Scroll ScrollbarMode scroll_into_view! Image Wedge Text TextAlign width height GrowType Alignment radius ConcreteRect SemanticUI describe window_of focus onblur handled draw rect clipboard clipboard! show_menu! cursor open_url redraw_in! MouseScroll Pinch with_clip onpinch
+@use "../../main" padding background border shadow Shadow BorderSide BorderStyle Radius rgb pt mm px Container Box Stack Column Row Scroll ScrollbarMode scroll_into_view! Image Wedge Text TextAlign width height GrowType Alignment radius ConcreteRect SemanticUI describe window_of focus onblur handled draw rect clipboard clipboard! show_menu! cursor open_url redraw_in! MouseScroll Pinch with_clip onpinch
 @use Skia
 @use GLFW
 @use "./main" => Web
@@ -90,7 +90,7 @@
 @use "./entities" entities
 @use "./view" View page! refresh! restart!
 @use "./select" => Select
-@use "../selection_shape" fill_joined
+@use "./selection_shape" fill_joined
 @use "./dom" Element document attr text
 @use "./url" resolve
 
@@ -619,7 +619,7 @@ draw(ctx, size, ui::ConcreteRect, b::Browser) = begin
     # The page's words that are selected, in grey while the keyboard is elsewhere, as a browser shows them. A view that
     # only shows the page shows no selection.
     colour = focused(b) ? SELECTED : ASIDE
-    # Its lines are one shape with round corners, as a selection in Ladder's own pages is.
+    # Its lines are one shape with round corners, as a Mac app draws a selection.
     b.active && fill_joined(ctx, shown_marks(Select.joined(p.words, selection(b)...), left, top - s, s, s + high), colour)
     if e !== nothing && focused(b)
       stops = caret_stops(b, e)

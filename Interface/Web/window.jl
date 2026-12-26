@@ -3835,7 +3835,7 @@ function matchMedia(query) {
 
 let clipboardText = ''
 const navigator = {
-  userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Ladder', appName: 'Netscape', appVersion: '5.0',
+  userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) ' + native.app, appName: 'Netscape', appVersion: '5.0',
   vendor: 'Apple Computer, Inc.', platform: 'MacIntel', product: 'Gecko', language: 'en', languages: ['en'], onLine: true, cookieEnabled: false,
   hardwareConcurrency: 4, maxTouchPoints: 0, doNotTrack: null, javaEnabled: () => false, sendBeacon: () => false,
   clipboard: {

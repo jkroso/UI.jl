@@ -1,11 +1,11 @@
-# Tests for modules: web/module.jl, which makes a module of JavaScript a plain
-# script, and "modules" in web/script.jl, which gets each module's file and
-# runs it. Run them with `julia -O0 --project=. test/web_module_test.jl`. They
+# Tests for modules: module.jl, which makes a module of JavaScript a plain
+# script, and "modules" in script.jl, which gets each module's file and
+# runs it. Run them with `julia -O0 --project=. Interface/Web/module_test.jl`. They
 # use no web: a dictionary of files stands in for it.
 
 @use Test: @test, @testset
-@use "../web/module" => Mod
-@use "../web/live" => Live
+@use "./module" => Mod
+@use "./live" => Live
 
 js(l, code) = Live.evaluate(l, code)
 lines(l, level=:log) = [text for (lv, text) in l.scripts.log if lv == level]

@@ -1,17 +1,17 @@
-# Tests for web/view.jl: a page of HTML in a window that isn't on the screen.
-# Run them with `julia -O0 --project=. test/web_view_test.jl`. Set
-# `LADDER_SHOTS` to a folder, and they save a picture of the window there.
+# Tests for view.jl: a page of HTML in a window that isn't on the screen.
+# Run them with `julia -O0 --project=. Interface/Web/view_test.jl`. Set
+# `UI_SHOTS` to a folder, and they save a picture of the window there.
 
 @use Test: @test, @testset
 @use "github.com/jkroso/MiniFB.jl" Window Keys
 @use "github.com/jkroso/Font.jl/units" px
-@use "github.com/jkroso/UI.jl" padding background border shadow Shadow BorderSide BorderStyle Radius rgb pt mm px Container Box Stack Column Row Scroll ScrollbarMode scroll_into_view! Image Wedge Text TextAlign width height GrowType Alignment radius rect frame save_png
-@use "github.com/jkroso/UI.jl/Interface/testing" click! move!
-@use "../web/view" View
-@use "../web" => Web
-@use "../web/paint" => Paint
-@use "../web/video" => Film
-@use "../web/live" => Live
+@use "../../main" padding background border shadow Shadow BorderSide BorderStyle Radius rgb pt mm px Container Box Stack Column Row Scroll ScrollbarMode scroll_into_view! Image Wedge Text TextAlign width height GrowType Alignment radius rect frame save_png
+@use "../testing" click! move!
+@use "./view" View
+@use "./main" => Web
+@use "./paint" => Paint
+@use "./video" => Film
+@use "./live" => Live
 
 const HTML = """<!DOCTYPE html><body style="margin:20px;font:16px/20px Helvetica;background:#f4f4f4">
   <div style="background:white;border-radius:8px;border:1px solid #ddd;padding:16px">
@@ -28,7 +28,7 @@ const HTML = """<!DOCTYPE html><body style="margin:20px;font:16px/20px Helvetica
   r = rect(v)
   # The margin, the card's border and padding, the heading, the paragraph and the button, each with the room under it
   @test r.width == 400px && r.height == px(v.page.tall) && v.page.tall == 2 * (20 + 1 + 16) + 26 + 10 + 20 + 10 + 36
-  haskey(ENV, "LADDER_SHOTS") && save_png(joinpath(ENV["LADDER_SHOTS"], "web-view.png"), w)
+  haskey(ENV, "UI_SHOTS") && save_png(joinpath(ENV["UI_SHOTS"], "web-view.png"), w)
   # A click on the link opens it, and a click beside it opens nothing
   l = only(v.page.links)
   click!(w, (r.left + px(l.left + 5), r.top + px(l.top + 5)))
@@ -78,7 +78,7 @@ end
   sleep(0.05)
   frame(w)
   @test v.page.tall == 110
-  haskey(ENV, "LADDER_SHOTS") && save_png(joinpath(ENV["LADDER_SHOTS"], "web-view-scripts.png"), w)
+  haskey(ENV, "UI_SHOTS") && save_png(joinpath(ENV["UI_SHOTS"], "web-view-scripts.png"), w)
   # The scripts go on when the window is narrower, and they stop when the page is another
   live = v.live
   v.wide = 200px
@@ -143,7 +143,7 @@ end
   frame(Window(still, size=(300px, 100px)))
   @test still.page.words[1].edges[1] == 100 && !Web.moving(still.page)
   # A click on a video that shows its buttons starts it. The test's video is 64 by 48, and 2 seconds long.
-  clip = read(joinpath(@__DIR__, "web_clip.mp4"))
+  clip = read(joinpath(@__DIR__, "test_clip.mp4"))
   film = View(html="""<!DOCTYPE html><body style="margin:0"><video src="clip.mp4" controls style="display:block"></video></body>""", wide=300px, load=src -> src == "clip.mp4" ? clip : nothing)
   fw = Window(film, size=(300px, 100px))
   frame(fw)
@@ -157,7 +157,7 @@ end
   frame(fw)
   @test !Web.moving(film.page) && arrows() == 1
   # A picture that moves, like a GIF, shows its next picture when that's due. The test's GIF changes each half second.
-  gif = read(joinpath(@__DIR__, "web_moving.gif"))
+  gif = read(joinpath(@__DIR__, "test_moving.gif"))
   flick = View(html="""<!DOCTYPE html><body style="margin:0"><img src="m.gif"></body>""", wide=300px, load=src -> src == "m.gif" ? gif : nothing)
   gw = Window(flick, size=(300px, 100px))
   frame(gw)

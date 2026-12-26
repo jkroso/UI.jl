@@ -1,25 +1,26 @@
-# Tests for the web view: web/form.jl, web/files.jl and web/browser.jl, and
+# Tests for the web view: form.jl, files.jl and browser.jl, and
 # what live.jl does for a page that scrolls and takes the keyboard. Run them
-# with `julia -O0 --project=. test/web_browser_test.jl`. They ask the web for
-# nothing: a function of the test stands in for `curl`. Set `LADDER_SHOTS` to
+# with `julia -O0 --project=. Interface/Web/browser_test.jl`. They ask the web for
+# nothing: a function of the test stands in for `curl`. Set `UI_SHOTS` to
 # a folder, and they save pictures of the window there.
 
 @use Test: @test, @testset
 @use "github.com/jkroso/MiniFB.jl" Window Keys KeyPress KeyRelease Typed onkey ontype onscroll
 @use "github.com/jkroso/Font.jl/units" px
-@use "github.com/jkroso/UI.jl" padding background border shadow Shadow BorderSide BorderStyle Radius rgb pt mm px Container Box Stack Column Row Scroll ScrollbarMode scroll_into_view! Image Wedge Text TextAlign width height GrowType Alignment radius rect clipboard popups frame save_png
-@use "github.com/jkroso/UI.jl/Interface/testing" click! move! press! type! holding pixels
-@use "../web/dom" document Element attr
-@use "../web/form" => Forms
-@use "../web/files" => Fetch
-@use "../web/live" => Live
-@use "../web/browser" Browser go! back! forward! reload! can_back can_forward loading scroll!
-@use "../web/browser" => Browsers
-@use "../web/select" => Select
-@use "../web/video" => Film
-@use "./drive" drive
+@use "../../main" padding background border shadow Shadow BorderSide BorderStyle Radius rgb pt mm px Container Box Stack Column Row Scroll ScrollbarMode scroll_into_view! Image Wedge Text TextAlign width height GrowType Alignment radius rect clipboard popups frame save_png
+@use "../testing" click! move! press! type! holding pixels
+@use "./app_name" APP
+@use "./dom" document Element attr
+@use "./form" => Forms
+@use "./files" => Fetch
+@use "./live" => Live
+@use "./browser" Browser go! back! forward! reload! can_back can_forward loading scroll!
+@use "./browser" => Browsers
+@use "./select" => Select
+@use "./video" => Film
 
-const (; shot) = drive()
+"Save a picture of the window `w` in the folder that `UI_SHOTS` names, if it names one"
+shot(w, name) = haskey(ENV, "UI_SHOTS") && save_png(joinpath(ENV["UI_SHOTS"], endswith(name, ".png") ? name : name * ".png"), w)
 
 "The first element of `doc` whose `id` is `id`"
 byid(doc, id) = only(Forms.under(e -> attr(e, "id") == id, doc.root))
@@ -203,7 +204,7 @@ end
     @test bytes(h, "https://example.com/") == "<p>home</p>"
   end
   # Only curl keeps files: a test's own getter keeps none
-  @test Fetch.Files(getter=server).cache == "" && Fetch.Files().cache == Fetch.CACHE[]
+  @test Fetch.Files(getter=server).cache == "" && Fetch.Files().cache == Fetch.cache_folder()
   # How long a file stays fresh, by what its site says
   @test Fetch.freshness("max-age=600", "", "", "", "100", 1000.0) == 1500.0 && Fetch.freshness("no-store", "", "", "", "", 1000.0) === nothing
   @test Fetch.freshness("", "Thu, 01 Jan 1970 01:00:00 GMT", "Thu, 01 Jan 1970 00:00:00 GMT", "", "", 1000.0) == 4600.0
@@ -479,7 +480,7 @@ end
   html = """<!DOCTYPE html><body style="margin:0"><video src="/clip.mp4" poster="/poster.svg" controls muted playsinline preload="metadata" loop
     style="display:block;width:320px;height:240px"></video></body>"""
   site = Dict("https://example.com/" => ("text/html", html),
-    "https://example.com/clip.mp4" => ("video/mp4", String(read(joinpath(@__DIR__, "web_clip.mp4")))),
+    "https://example.com/clip.mp4" => ("video/mp4", String(read(joinpath(@__DIR__, "test_clip.mp4")))),
     "https://example.com/poster.svg" => ("image/svg+xml", """<svg xmlns="http://www.w3.org/2000/svg" width="64" height="48"><rect width="64" height="48" fill="#0f0"/></svg>"""))
   for scripts in (true, false)
     # The video's file takes a while to come, as a big one does
@@ -1062,4 +1063,18 @@ end
   frame(w3); frame(w3)
   @test b3.hint === nothing
   close(w3)
+end
+
+@testset "an app gives its name to the scripts of a page and to the folder of kept files" begin
+  was = APP[]
+  try
+    for name in ("UI.jl", "Shop")
+      APP[] = name
+      l = Live.live("<p>x</p>"; wide=300)
+      @test Live.evaluate(l, "navigator.userAgent.endsWith('(KHTML, like Gecko) $name')") == true
+      @test Fetch.cache_folder() == joinpath(homedir(), "Library", "Caches", name, "web")
+    end
+  finally
+    APP[] = was
+  end
 end

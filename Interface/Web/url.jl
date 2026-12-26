@@ -1,7 +1,6 @@
 # Web addresses: turning a link into a whole address from a page's address,
 # telling whether text is a web address, and reading the name of its server
 # and of its site.
-# Used by web/, remote.jl, linkcard.jl, save.jl, sites.jl and macfolders.jl.
 #
 #     resolve("https://example.com/a/b.html", "../c.png")   # "https://example.com/c.png"
 #     isurl("https://example.com/api")                      # true

@@ -40,7 +40,7 @@
 # `Files` has kept more than `MOST` bytes: `forget!` is then called before
 # the next page.
 #
-# What a site says may be kept is also kept on the disk, in `CACHE[]`, between
+# What a site says may be kept is also kept on the disk, in `cache_folder()`, between
 # runs and for every page that names it, as a browser keeps it. So the sheets,
 # the scripts, the fonts and the pictures that come from a CDN are got once. A
 # kept file is used without asking its site for as long as the site said that
@@ -52,6 +52,7 @@
 # are deleted. Only `curl` keeps files there: a test's own getter keeps none.
 
 @use Dates: DateTime, datetime2unix
+@use "./app_name" APP
 @use "./entities" latin LATIN_NAMES
 @use "./fetch" => Webfetch
 
@@ -90,14 +91,12 @@ end
 
 # --- the files kept on the disk -----------------------------------------------------------------
 
-"The web cache folder of the person who runs Ladder now"
-own_cache() = joinpath(homedir(), "Library", "Caches", "Ladder", "web")
+"Where files are kept between runs, \"\" to keep none, or nothing for the app's own folder of caches"
+const CACHE = Ref{Union{Nothing,String}}(nothing)
 
-"Where files are kept between runs, or \"\" to keep none"
-const CACHE = Ref(own_cache())
+"The folder that files are kept in between runs, or \"\". It's worked out each time, since a built app runs on another Mac than the one that built it."
+cache_folder() = something(CACHE[], joinpath(homedir(), "Library", "Caches", APP[], "web"))
 
-# A built app keeps the value that the line above had on the Mac that built it, so it is worked out again at each start
-__init__() = (CACHE[] = own_cache(); nothing)
 const CACHE_MOST = 512 * 1024 * 1024    # bytes: when the kept files come to more than this, the ones used longest ago are deleted
 const LONGEST_GUESS = 7 * 24 * 3600.0   # seconds: the longest that a file whose site doesn't say how long it stays fresh is used without asking
 const PRUNED = Ref(0.0)                 # when the kept files were last counted
@@ -232,7 +231,7 @@ mutable struct Files
   since::Float64              # a copy kept before this Unix time is checked with its site, however fresh: see `forget!`
   fresh_from::Float64         # a copy kept before this Unix time is bypassed and replaced on disk: see `forget!(; hard=true)`
 end
-Files(; getter=curl, online=() -> true, cache=getter === curl ? CACHE[] : "") =
+Files(; getter=curl, online=() -> true, cache=getter === curl ? cache_folder() : "") =
   Files("", Dict{String,Any}(), String[], 0, 0, 0, 0, getter, online, cache, Dict{String,Kept}(), 0.0, 0.0)
 
 "The address without what follows a #, which names a place in the file and isn't sent to the site"
