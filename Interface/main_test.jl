@@ -80,5 +80,5 @@ end
   @test !isdefined(UI, :libobjc)
   @test !isdefined(UI, :click!)
   @test !isdefined(UI, :silence!)
-  @test !isdefined(UI, :play!)
+  @test UI.play! === Semantic.play! !== Media.play!   # a WorldView's, and not a sound's
 end

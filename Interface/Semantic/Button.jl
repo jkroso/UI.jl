@@ -30,7 +30,7 @@ end
 # A button with a label is as high as a RadioGroup's bar, and its label is the same size, so the
 # two sit well side by side. It has a soft shadow under it, which goes while the mouse button is
 # down on it. These are the sizes when the theme's text has its usual size.
-const BUTTON_H = 30px
+const BUTTON_H = 32px
 const BUTTON_X = 14px   # on each side of the label
 const LIFT = RGBA(0.16, 0.1, 0.03, 0.16)   # the colour of the shadow
 

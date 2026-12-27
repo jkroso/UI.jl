@@ -249,11 +249,11 @@ let w = Window(Box(), size=(100px, 100px)), click = KeyPress{Keys.mouse_left}(0,
   middle.stops = true
   @test emit(middle.firstchild, click) === handled
   @test (middle.firstchild.clicks, middle.clicks, outer.clicks) == (2, 2, 1)
-  # A button with an `onclick` keeps its click. One without lets it go on up.
+  # A button with an `onclick` keeps its click, and acts when the mouse button comes up. One without lets it go on up.
   pressed = Ref(0)
   row = Clickable(Button("Delete", onclick=_ -> pressed[] += 1), Button("Label"))
-  emit(row.children[1], click)
-  @test (pressed[], row.clicks) == (1, 0)
+  @test emit(row.children[1], click) === handled
+  @test (pressed[], row.clicks) == (0, 0)
   emit(row.children[2], click)
   @test row.clicks == 1
 end
