@@ -2116,7 +2116,9 @@ plan_paint!(window::AbstractWindow, id::UInt, size, scene::ConcreteRect, shown::
      !had_tool && !prev.had_tool && !had_popups && !prev.had_popups
     fast = try_fast_plan_paint!(prev, W, H)
     if fast !== nothing
-      if isempty(fast[1])
+      if fast[1] === nothing          # so much of the window changed that all of it is drawn
+        return (nothing, nothing, prev.elements)
+      elseif isempty(fast[1])
         return (fast[1], fast[2], prev.elements)
       elseif !prev.has_above && !prev.has_transform
         return (fast[1], fast[2], prev.elements)

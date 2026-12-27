@@ -5,7 +5,7 @@
 @use "github.com/jkroso/MiniFB.jl" => MiniFB
 @use "github.com/jkroso/MiniFB.jl/skia" rectangle
 @use Colors: RGB
-@use "./abstract" SemanticUI describe skipping
+@use "./abstract" SemanticUI describe inputs paint_key skipping
 @use "./Geometric"...
 @use "./Specific" ConcreteRect
 @use "./draw" frame draw frame_stats redraw_in! repaint_in! wake_in! outdated
@@ -110,4 +110,34 @@ end
   board.turns = false
   frame(w)
   @test w.wake == 0.0
+end
+
+# A picture that fills the window and changes, as a 3D model that you turn does, while nothing is laid
+# out again. So much of the window changes that all of it is drawn.
+@def mutable struct Film <: SemanticUI
+  shot::Int = 0
+  painted::Int = 0
+end
+describe(::Film) = Box(width(200px), height(100px))
+inputs(::Film) = ()
+paint_key(f::Film, ui) = f.shot
+draw(ctx, size, ui::ConcreteRect, f::Film) = begin
+  f.painted += 1
+  rectangle(ctx, ui.left, ui.top, ui.width, ui.height, background=RGB(0.2, 0.1f.shot, 0.9), border=0px)
+end
+
+@testset "a change of most of the window draws all of it" begin
+  film = Film()
+  w = Window(film, size=(200px, 100px))
+  frame(w); frame(w)
+  for i in 1:3
+    film.shot, was = i, film.painted
+    now = copy(frame(w))
+    @test film.painted == was + 1 && frame_stats(w).dirty_rects == -1
+    @test now == whole(w)
+    frame(w)                # `whole` made the window forget what it showed, so this draws it all
+  end
+  was = film.painted
+  frame(w)                  # a frame with nothing changed draws nothing
+  @test film.painted == was && frame_stats(w).dirty_rects == 0
 end
