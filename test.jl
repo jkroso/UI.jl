@@ -10,7 +10,9 @@ const wanted = isempty(ARGS) ? files : filter(f -> any(word -> occursin(word, f)
 # Each file gets a module of its own, so that two files can use one name
 run_file(file) = @testset "$(relpath(file, here))" begin
   m = Module(gensym(:test))
-  Core.eval(m, :(using Kip; include(path) = Base.include($m, path)))
+  Core.eval(m, :(using Kip))
+  # Julia 1.15 gives a new module its own `include`
+  isdefined(m, :include) || Core.eval(m, :(include(path) = Base.include($m, path)))
   Base.include(m, file)
 end
 
