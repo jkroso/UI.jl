@@ -3635,8 +3635,8 @@ const LAST_CLEAN_ROOTS = Base.IdSet{Element}()
 @inline same_opt_style(a::Union{Style,Nothing}, b::Union{Style,Nothing}) =
   a === b || (a !== nothing && b !== nothing && styles_equal(a, b))
 
-"The value of a change that's under way, `t` seconds after it started to move"
-value(r::Run, t) = t <= 0 ? r.from : r.field == :visible ? (r.from || r.to) : mix(r.from, r.to, eased(r.ease, t / r.long))
+"The value of a change, `t` seconds after it started to move. It stays at its last value once its time is over, which a page that drew no frame since may not know."
+value(r::Run, t) = t <= 0 ? r.from : t >= r.long ? r.to : r.field == :visible ? (r.from || r.to) : mix(r.from, r.to, eased(r.ease, t / r.long))
 
 # The parts of a style that are the colour of the text when nothing else is said, and whether the value `v` of one is that colour
 const FOLLOWERS = (:bordercolor, :outlinecolor, :colrulecolor)

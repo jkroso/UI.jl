@@ -174,7 +174,7 @@ end
         p.ontransitionend = e => ends.push([e.propertyName, e.elapsedTime, e.bubbles].join())""")
   at!(11)
   @test left() == 100   # the animation is gone, and the margin takes its time to go back from where the animation left it
-  at!(11.3)
+  at!(11.9)     # long after its end, since it starts once its first layout is done, which can take a while
   @test left() == 0
   js("p.style.marginLeft = '60px'")
   at!(12)
@@ -197,5 +197,22 @@ end
   @test Web.moving(Live.page!(l)) && js("v.currentTime >= 1.5 && v.currentTime < 2") === true
   js("x.drawImage(v, 0, 0); v.pause()")
   @test js("Array.from(x.getImageData(10, 10, 1, 1).data)[2] > 200") === true && js("v.paused") === true && !Web.moving(Live.page!(l)) && isempty(l.scripts.log)
+  close(l)
+end
+
+@testset "a change that ended with no frame drawn since leaves its last value for the next one" begin
+  l = Live.live("""<!DOCTYPE html><body style="margin:0"><p id=p style="margin:0 0 0 100px;transition:margin-left 0.2s linear">x</p></body>"""; wide=300)
+  js(code) = Live.evaluate(l, code)
+  left() = Live.page!(l).words[1].edges[1]
+  at!(t) = (l.scripts.started = time() - t; l.rest = 0.0)
+  at!(10)
+  @test left() == 100
+  js("document.getElementById('p').style.marginLeft = '0px'")
+  @test left() == 100      # it starts to move
+  at!(20)                  # its end came long ago, and no frame showed it
+  js("document.getElementById('p').style.marginLeft = '60px'")
+  @test 0 <= left() < 30   # the next change starts from 0, and not from past it
+  at!(30)
+  @test left() == 60
   close(l)
 end

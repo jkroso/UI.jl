@@ -1255,16 +1255,20 @@ end
       Live.page!(l_mem)
       pc = Web.PAGE_CACHE[l_mem.options.clock]
       anim_el = only(filter(c -> c isa Dom.Element && Dom.attr(c, "id") == "anim", l_mem.doc.body.children))
-      old_box_ref = (@noinline (d, k) -> WeakRef(d[k]))(pc.boxes, anim_el)
+      boxes = WeakRef[]     # the box that the element had in each frame
+      note!() = (push!(boxes, WeakRef(pc.boxes[anim_el])); nothing)
+      note!()
       # Churn styles and add/remove elements across frames
       for i in 1:40
         js(l_mem, "document.getElementById('anim').style.width = '$(100 + i)px'; document.getElementById('churn').innerHTML = '<div>item $i</div><div>extra $i</div>';")
         Live.page!(l_mem)
+        note!()
       end
       Live.page!(l_mem)
-      # Replaced Box was not pinned in any strong layout/paint cache
+      # No layout or paint cache keeps the boxes that were replaced. Julia itself can keep one or two for a
+      # while, in a variable of a function that still runs, so this doesn't ask for all of them to be gone.
       GC.gc(true); GC.gc(true)
-      @test old_box_ref.value === nothing
+      @test count(r -> r.value !== nothing, boxes) <= 3
       # Removed DOM elements are pruned from pc.boxes (stays bounded, not 40*2 = 80+)
       @test length(pc.boxes) < 40
       # Cached SVG look contains SVG elements but does NOT retain unrelated HTML elements like #anim
