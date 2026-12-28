@@ -133,7 +133,7 @@ Containers also take:
 - `scroll_into_view!(scroll, top, bottom)` scrolls the shortest distance that shows that part of a Scroll's content.
 - `register_image(key, bytes)` makes PNG or JPEG bytes that are in memory drawable as `Image(key)`.
 - `Text(weight=700)` picks how heavy the letters are: 400 is regular and 700 is bold. `Text(subfamily="Semibold")` picks a weight of an installed font by its name, and wins over `weight`. `Text(subfamily="Italic")` and `"Bold Italic"` pick its slanted letters.
-- `TextInput(look=(input, text) -> ...)` puts your own geometry around the typed text, in place of the standard box. A `TextInput` takes what the keyboard types on any layout. It has copy, cut and paste, Home and End, Option with an arrow to move by a word, and a double click to select a word. Text that's longer than the field moves sideways to keep the caret in view.
+- `TextInput(look=(input, text) -> ...)` puts your own geometry around the typed text, in place of the standard box. A `TextInput` takes what the keyboard types on any layout. It has copy, cut and paste, Home and End, Option with an arrow to move by a word, and a double click or ⌘D to select a word. Text that's longer than the field moves sideways to keep the caret in view.
 - `hide_titlebar!(window)` removes the title bar on macOS, so your app runs to the top edge of the window. Call `drag_window!(window)` from a click on an empty part of your own top bar, so the window can still be moved.
 - `dark_mode()` tells you whether macOS is in dark mode. `set_dark!(window, true)` draws the parts of the window that macOS owns, like the close button, to match.
 - `TextInput(color=..., placeholder_color=...)` sets the colours of the typed text and of the placeholder.

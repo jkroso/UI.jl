@@ -59,6 +59,18 @@ let input = TextInput(), w = Window(Form(input), size=(140px, 40px))
   click(view.left.value + width_to(input, 5).value + 1)
   @test (input.anchor, input.cursor) == (4, 9)      # "lines"
 
+  # ⌘D selects the word that the caret is in or beside, and again leaves it selected
+  press(Keys.home); press(Keys.right)
+  press(Keys.d, Keys.cmd)
+  @test (input.anchor, input.cursor) == (0, 3)      # "two"
+  press(Keys.d, Keys.cmd)
+  @test (input.anchor, input.cursor) == (0, 3)
+  # An empty field lets it go on up
+  w.keys |= Keys.cmd
+  @test emit(input, KeyPress{Keys.d}(0, w)) === handled
+  @test emit(TextInput(), KeyPress{Keys.d}(0, w)) === nothing
+  w.keys ⊻= Keys.cmd
+
   # It keeps the keys it uses, and lets the others go on up
   @test emit(input, KeyPress{Keys.left}(0, w)) === handled
   @test emit(input, KeyPress{Keys.enter}(0, w)) === nothing

@@ -274,7 +274,7 @@ end
 
 # --- keyboard handler ---
 
-# The key that goes with A, C, X and V: Cmd on a Mac and Ctrl elsewhere
+# The key that goes with A, C, D, X and V: Cmd on a Mac and Ctrl elsewhere
 const command = Sys.isapple() ? Keys.cmd : Keys.ctrl
 # The key that moves or deletes a word: Opt on a Mac and Ctrl elsewhere
 const word_mod = Sys.isapple() ? Keys.opt : Keys.ctrl
@@ -294,6 +294,10 @@ handle_key!(input::TextInput, key, window) = begin
   if cmd && !shift && key == Keys.a
     input.anchor = 0
     move!(input, n, true)
+  elseif cmd && !shift && key == Keys.d
+    # An empty field has no word to select, so the nodes above can have the key
+    n == 0 && return nothing
+    select_word!(input, input.cursor)
   elseif cmd && !shift && key == Keys.c
     has_selection(input) && !input.hidden && clipboard!(window, selection(input))
   elseif cmd && !shift && key == Keys.x
