@@ -1557,11 +1557,11 @@ drawer!(v::STLViewer, key) = begin
   get!(STLGL.Drawer, v.drawers, key)
 end
 
-"How the window of canvas `ctx` draws on the graphics card, or nothing when it draws with the CPU"
+"How the window of canvas `ctx` draws on the graphics card with OpenGL, or nothing when it draws with the CPU or Metal"
 gpu_of(ctx) = begin
   surface = Skia.sk_canvas_get_surface(ctx)
   surface == C_NULL && return nothing
-  for g in values(gpus); g.surface == surface && return g end
+  for g in values(gpus); g.backend === :gl && g.surface == surface && return g end
   nothing
 end
 
