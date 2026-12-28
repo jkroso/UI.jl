@@ -14,11 +14,14 @@ Each of these cost time in a real session. Check the ones that your layout touch
 - **`rotate`, `scale` and `opacity` don't change the layout.** `rect(node)` and clicks go by where the container was laid out, not where it's drawn. A test of something drawn smaller can't read that from its width.
 - **A long list needs only the rows in view.** Thousands of nodes make each frame slow. Work out which rows the scroll shows from `scroll.offset` and the row height, build those, and put an empty `Box(height(...))` above and below for the rest. A `describe` that reads `scroll.offset` needs a Scroll that's kept and put back with `reuse!(scroll, content)`.
 - **`rect(node)` is from the last frame.** It's `nothing`, or stale, for a node that wasn't drawn in it. Draw a frame before you read it, and don't anchor a popup to a button that was made this frame.
+- **A `draw` that doesn't run.** UI.jl paints only the parts of the window that changed. A node whose `paint_key` stays the same isn't painted, even after `redraw_in!`. Put each thing that `draw` reads in the `paint_key`, or give `:always` while something must be drawn.
+- **A `draw` that paints outside its box is cut off or leaves marks.** Say how far it goes with `paint_bounds(node, ui)`, which gives `(left, top, width, height)` in px.
 
 ## Events and state
 
 - **A menu item that throws is caught and logged.** An item that "does nothing" most likely threw. Call its action yourself in a test to see the error.
 - **A new object each frame loses its state.** A `TextInput` or a `Scroll` made inside `describe` is matched to last frame's by the place it was made at. If the order of what a `describe` makes can change, keep the node yourself, or give a `Scroll` a `key`.
+- **A change from another thread that doesn't show.** The window can wake only to paint, and then it describes nothing. Wake it with `MiniFB.wake!()`, and make `outdated(top_node)` true while there is something new to show.
 - **⌘ shortcuts from scripts.** A scripted key press may reach a real window as a plain letter. To test a shortcut, set the held keys on the window and call the handler, as `press!(w, Keys.s, Keys.cmd)` does.
 
 ## Loading and running

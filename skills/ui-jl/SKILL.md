@@ -11,7 +11,7 @@ UI.jl turns data into pixels in steps. `describe(data)` makes semantic nodes, `d
 
 - `Interface/abstract.jl`: nodes, themes, `describe`, `inputs`, `reuse!`.
 - `Interface/Geometric/main.jl`: `Row`, `Column`, `Box`, `Stack`, `Scroll`, `Text`, `Image` and the style helpers.
-- `Interface/draw.jl`: the frame, events, `rect`, `popup!`, menus, tooltips, `redraw_in!`.
+- `Interface/draw.jl`: the frame, events, `rect`, `popup!`, menus, tooltips, `redraw_in!`, `repaint_in!`, `wake_in!`.
 - `Interface/Semantic/`: the ready-made components, one file each, with a `_test.jl` beside most.
 - `Interface/Web/`: a web engine: HTML, CSS, scripts and WebGL, drawn with Skia. `main.jl` doesn't load it, so load `Interface/Web/browser` or `Interface/Web/view` yourself. `Interface/Web/app_name.jl` says how an app gives its name.
 - `Interface/testing.jl`: helpers that click and type in a window that isn't on the screen.
@@ -63,7 +63,9 @@ onkey(c::Choice, ::KeyPress{Keys.mouse_left}) = (c.chosen = !c.chosen; handled)
 
 - Give lengths units: `12px`, `14pt`. `num`-like helpers that strip units belong to the app, not to UI.jl.
 - `width(...)`/`height(...)` take one rule: nothing fits the content, a length fixes it, `grow=GrowType.Grow` shares spare room, `percent=0.5` takes a share of the parent.
-- A window draws only when something asks. Call `redraw_in!(node, seconds)` from `describe` for an animation, a timer or a background job.
-- Julia tasks run only while the window's loop yields. Work that must go on between frames gets its turn from a `describe` that calls `yield()`, and asks for the next frame with `redraw_in!`. Never block in a handler or a `describe`: a slow call there freezes the window.
+- A window draws only when something asks. Call `redraw_in!(node, seconds)` from `describe` for an animation or a timer.
+- When only the pixels of a node's own `draw` change with time, like a ring that turns, call `repaint_in!(node, seconds)` from that `draw` instead. The window then paints that node alone, and describes and lays out nothing.
+- A node with its own `draw` is painted again on every frame, unless it has a `paint_key(node, ui)`. Give it one that holds all that its `draw` reads, like `(icon.name, icon.color, icon.size)`, and UI.jl paints it only when that changes.
+- Julia tasks run only while the window's loop yields. Work that must go on between frames gets its turns from `wake_in!(node, seconds)` in a `describe`. The window then draws only when the app's `outdated(top_node)` is true, so define that for the app's top node. A thread of your own wakes the window with `MiniFB.wake!()`, and not with `GLFW.PostEmptyEvent()`. Never block in a handler or a `describe`: a slow call there freezes the window.
 - A changed `describe` that doesn't show means an `inputs` method leaves out a value. `skipping[] = false` turns the reuse off, to check.
 - UI.jl is loaded by its GitHub path. `Kip.link("/path/to/UI.jl")` makes that path mean a folder on this Mac, so an app picks up your changes to UI.jl.
