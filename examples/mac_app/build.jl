@@ -24,7 +24,7 @@
 #
 # The app's entry point is its app.jl, which starts with mac_app/start.jl.
 
-using JuliaC
+using JuliaC, TOML
 
 const root = normpath(joinpath(@__DIR__, "..", ".."))
 const out = joinpath(root, "build")
@@ -86,6 +86,7 @@ build_app(; name, program, id, entry, threads=nothing, icon=nothing, plist="") =
     mv(joinpath(bundle, part), joinpath(contents, part == "bin" ? "MacOS" : part))
   end
   rm(bundle)
+  use_own_skia(contents)
   if icon !== nothing
     mkpath(joinpath(contents, "Resources"))
     make_icns(icon, joinpath(contents, "Resources", "AppIcon.icns"))
@@ -128,6 +129,20 @@ build_app(; name, program, id, entry, threads=nothing, icon=nothing, plist="") =
   end
   "--install" in ARGS && install(app)
   app
+end
+
+"""
+Put the project's own Skia in the app, if it has one: see build_skia.jl in
+MiniFB.jl. JuliaC copies the one that comes with the Skia package, and the app
+looks for that when it starts, so the project's goes in its place.
+"""
+use_own_skia(contents) = begin
+  file = joinpath(project, "LocalPreferences.toml")
+  settings = isfile(file) ? get(TOML.parsefile(file), "Skia_jll", Dict()) : Dict()
+  haskey(settings, "libskia_path") || return
+  places = filter(p -> basename(p) == "libskia.dylib", files_in(joinpath(contents, "share", "julia", "artifacts")))
+  isempty(places) && error("JuliaC put no libskia.dylib in the app")
+  foreach(p -> cp(settings["libskia_path"], p, force=true), places)
 end
 
 mb(n) = string(round(n / 1e6, digits=1), " MB")

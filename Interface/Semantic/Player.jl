@@ -1,5 +1,5 @@
 @use "github.com/jkroso/Prospects.jl" @def
-@use "github.com/jkroso/MiniFB.jl/skia" rounded_rectangle sk_color
+@use "github.com/jkroso/MiniFB.jl/skia" rounded_rectangle sk_color text
 @use "github.com/jkroso/MiniFB.jl" Keys KeyPress MouseMove Typed onkey onmouse ontype flt
 @use Skia
 @use "github.com/jkroso/Font.jl" ["units" px pt]
@@ -782,10 +782,7 @@ say(ctx, f, said, x, y, ink) = begin
   paint = Skia.sk_paint_new()
   Skia.sk_paint_set_antialias(paint, true)
   Skia.sk_paint_set_color(paint, sk_color(ink))
-  s = String(said)
-  blob = GC.@preserve s Skia.sk_textblob_make_from_text(pointer(s), Csize_t(ncodeunits(s)), f.raw, Skia.SK_TEXT_ENCODING_UTF8)
-  Skia.sk_canvas_draw_text_blob(ctx, blob, flt(x), flt(y) + f.size * 0.36f0, paint)
-  Skia.sk_textblob_unref(blob)
+  text(ctx, (x, flt(y) + f.size * 0.36f0), f, paint, said)
   Skia.sk_paint_delete(paint)
 end
 
@@ -1020,11 +1017,8 @@ captions(ctx, words, left, top, wide, tall) = begin
   y = top + tall - tall * 0.06f0 - step * (length(lines) - 1)
   for line in lines
     x = left + (wide - flt(text_width(f, line))) / 2
-    s = String(line)
-    blob = GC.@preserve s Skia.sk_textblob_make_from_text(pointer(s), Csize_t(ncodeunits(s)), f.raw, Skia.SK_TEXT_ENCODING_UTF8)
-    Skia.sk_canvas_draw_text_blob(ctx, blob, x, y, edge)
-    Skia.sk_canvas_draw_text_blob(ctx, blob, x, y, fill)
-    Skia.sk_textblob_unref(blob)
+    text(ctx, (x, y), f, edge, line)
+    text(ctx, (x, y), f, fill, line)
     y += step
   end
   Skia.sk_paint_delete(edge)

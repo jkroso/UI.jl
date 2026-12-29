@@ -64,8 +64,14 @@ they look again and find the copies inside it. Skia.jl keeps its path in a
 constant, so that becomes the library's own name, which finds whichever copy
 Skia_jll loaded. Skia's calls were compiled with the old path, so app.jl draws
 the example again after this.
+
+Packages look in ~/.julia before they look in the app. That's the same library,
+unless the project has a Skia of its own (see `use_own_skia` in build.jl). The
+one in ~/.julia is another version then, so the app is told to load the one inside it.
 """
 relocate!() = begin
+  jll = Skia.Skia_jll
+  own_skia = !startswith(jll.libskia_path, jll.artifact_dir)
   for m in values(Base.loaded_modules)
     name = string(nameof(m))
     (endswith(name, "_jll") && !(name in stdlibs)) || continue
@@ -74,6 +80,7 @@ relocate!() = begin
       try setglobal!(m, g, nothing) catch end
     end
   end
+  own_skia && setglobal!(jll, :libskia_path, "@executable_path/../share/julia/artifacts/$(basename(jll.artifact_dir))/lib/libskia.dylib")
   Core.eval(Skia, :(const libskia = "@rpath/libskia.dylib"))
 end
 

@@ -1,4 +1,5 @@
 Project.toml
+LocalPreferences.toml
 **/.claude/settings.local.json
 /clay
 .worktrees/

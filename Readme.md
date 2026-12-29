@@ -165,3 +165,5 @@ save_png("after.png", w)              # a picture of what the window shows
 `pixels(path)` reads a picture and `difference(a, b)` says how much of two pictures differs. `Interface/examples_test.jl` uses them to compare the first four examples with the pictures kept beside them.
 
 `julia --project=. examples/finder/build.jl` builds the Finder example into a Mac app that runs without Julia installed, and `examples/disk_usage/build.jl` does the same for Disk Usage. Add `--install` to copy the app into /Applications. `examples/mac_app/build.jl` explains what the build needs.
+
+UI.jl draws with [Skia](https://skia.org). The Skia package on Julia's registry has a version from March 2025. On a Mac, `julia --project=. ~/.kip/repos/jkroso/MiniFB.jl/build_skia.jl` builds the version that Chrome 159 uses, and has this project use it. Delete `LocalPreferences.toml` to go back.

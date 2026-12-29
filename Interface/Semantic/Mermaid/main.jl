@@ -1,5 +1,5 @@
 @use "github.com/jkroso/Prospects.jl" @def
-@use "github.com/jkroso/MiniFB.jl/skia" sk_color font_metrics
+@use "github.com/jkroso/MiniFB.jl/skia" sk_color font_metrics text
 @use "github.com/jkroso/MiniFB.jl" flt Keys KeyPress KeyRelease MouseMove onkey onmouse
 @use Skia
 @use "github.com/jkroso/Font.jl" ["units" px pt]
@@ -506,11 +506,8 @@ show!(ctx, paint, t::Theme, u, w::Words) = begin
   f = font(Pen(t.family, u); size=w.size, bold=w.bold, italic=w.italic)
   x = w.align == :left ? w.x : w.x - wide(Pen(t.family, u), w.text; size=w.size, bold=w.bold, italic=w.italic) / (w.align == :right ? 1 : 2)
   fill!(paint, colour(t, w.colour))
-  s = String(w.text)
-  blob = GC.@preserve s Skia.sk_textblob_make_from_text(pointer(s), Csize_t(ncodeunits(s)), f.raw, Skia.SK_TEXT_ENCODING_UTF8)
   # The middle of a line of text is the middle of its capital letters
-  Skia.sk_canvas_draw_text_blob(ctx, blob, flt(x), flt(w.y + font_metrics(f).capHeight / 2), paint)
-  Skia.sk_textblob_unref(blob)
+  text(ctx, (x, w.y + font_metrics(f).capHeight / 2), f, paint, w.text)
 end
 
 show!(ctx, paint, t::Theme, u, s::Slice) = begin

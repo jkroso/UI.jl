@@ -193,3 +193,54 @@ let above = String[], input = TextInput(text="Tap"), w = Window(Fields(input), s
   press(Keys.backspace)
   @test input.text == "Sinks"
 end
+
+# Letters that are more than one character each: the caret goes past all of an emoji, or a letter and its accent
+let family = "👨‍👩‍👧", input = TextInput(text="a$(family)e\u0301z"), w = Window(Form(input), size=(140px, 40px))
+  frame(w); focus(input)
+  press(k, mods...) = (foreach(m -> w.keys |= m, mods); onkey(w, KeyPress{k}(0, w)); foreach(m -> w.keys ⊻= m, mods); frame(w))
+  press(Keys.home)
+  stops = [(press(Keys.right); input.cursor) for _ in 1:4]
+  @test stops == [1, 6, 8, 9]
+  @test [(press(Keys.left); input.cursor) for _ in 1:4] == [6 + 2, 6, 1, 0]
+  # A click just after the emoji puts the caret after it, and not among its characters
+  if Sys.isapple()
+    w.mouse = Vec2{px}(text_view(input).left + width_to(input, 6) + 1px, 20px); onkey(w, KeyPress{Keys.mouse_left}(0, w)); frame(w)
+    @test input.cursor == 6
+  else
+    input.cursor = input.anchor = 6
+  end
+  press(Keys.backspace)
+  @test input.text == "ae\u0301z" && input.cursor == 1
+  press(Keys.delete)
+  @test input.text == "az" && input.cursor == 1
+end
+
+# The caret and the selection are where the letters are drawn, which isn't where the letters before them end when they're alone
+if Sys.isapple()
+  let input = TextInput(text="AV"), w = Window(Form(input), size=(140px, 40px))
+    frame(w)
+    @test width_to(input, 2) < width_to(TextInput(text="A"), 1) + width_to(TextInput(text="V"), 1)
+    # Arabic starts at the right. Its selection is drawn as wide as its letters are.
+    input.text = "العربية"
+    frame(w); focus(input)
+    @test width_to(input, 0) > width_to(input, 3) > width_to(input, 7) == 0px
+    picture() = (path = tempname() * ".png"; save_png(path, w); pixels(path))
+    bare = picture()
+    w.keys |= Keys.cmd; onkey(w, KeyPress{Keys.a}(0, w)); w.keys ⊻= Keys.cmd
+    # The selection is behind all of its letters, from the first at the right to the last at the left, where the caret is in both
+    changed = findall(>(0), vec(sum(picture() .!= bare, dims=1)))
+    @test last(changed) - first(changed) >= 2 * width_to(input, 0).value - 4
+  end
+end
+
+# An app can give the field a shorter text, or none, while its caret is still further along
+let input = TextInput(text="a long text"), w = Window(Form(input), size=(140px, 40px))
+  frame(w); focus(input)
+  onkey(w, KeyPress{Keys._end}(0, w))
+  input.text = "ab"
+  frame(w)
+  @test width_to(input, 11) == width_to(input, 2) > 0px
+  input.text = ""
+  frame(w)
+  @test width_to(input, 11) == 0px
+end

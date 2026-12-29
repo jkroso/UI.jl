@@ -1,5 +1,5 @@
 @use "github.com/jkroso/Prospects.jl" @def @property
-@use "github.com/jkroso/MiniFB.jl/skia" SkiaFont rectangle line font_metrics text
+@use "github.com/jkroso/MiniFB.jl/skia" SkiaFont rectangle line font_metrics text text_offsets
 @use "github.com/jkroso/MiniFB.jl" Window Keys KeyPress MouseMove Typed onkey onmouse ontype int set_ime_rect!
 @use "github.com/jkroso/Font.jl" Font ["units" pt px]
 @use "github.com/jkroso/Units.jl" Length
@@ -10,6 +10,7 @@
 @use "../fonts" skia_font
 @use Colors: @colorant_str, Colorant, RGBA
 @use GeometryBasics: Vec2
+@use Unicode: graphemes
 
 "One change to a field's text: the text before and after it, where its caret was, and when it was last added to"
 struct TypedChange
@@ -140,8 +141,15 @@ shown(input::TextInput) = input.hidden ? "•" ^ length(input.text) : input.text
 "True when its text has the colours that `colours` gives, which `draw` paints over its layout"
 coloured(input::TextInput) = input.colours !== nothing && !input.hidden && !isempty(input.text)
 
-"How wide the first `n` characters of its text are"
-width_to(input::TextInput, n::Int) = n == 0 ? 0px : text_width(font(input), first(shown(input), n))
+"""
+How far the gap after the first `n` characters of its text is from the left of
+the text. When there are fewer than that, it's the gap after them all: an app
+can give the field a shorter text while its caret is still where it was.
+"""
+width_to(input::TextInput, n::Int) = begin
+  gaps = text_offsets(font(input), shown(input))
+  px(gaps[min(n + 1, end)])
+end
 
 """
 The typed text, or the placeholder in grey when nothing has been typed. It's in
@@ -167,7 +175,7 @@ follow_caret!(input::TextInput) = begin
     caret = width_to(input, input.cursor)
     input.scroll = clamp(input.scroll, max(0px, caret - room), caret)
   end
-  input.scroll = clamp(input.scroll, 0px, max(0px, width_to(input, length(input.text)) - room))
+  input.scroll = clamp(input.scroll, 0px, max(0px, text_width(font(input), shown(input)) - room))
 end
 
 inputs(input::TextInput) = begin
@@ -239,6 +247,28 @@ end
 cut!(input::TextInput, lo::Int, hi::Int) = begin
   input.cursor, input.anchor = lo, hi
   delete_selection!(input)
+end
+
+# --- letters ---
+
+"Where the letter before the caret starts. An emoji, or a letter with its accent, can be many characters."
+letter_start(input::TextInput, pos=input.cursor) = begin
+  start = 0
+  for letter in graphemes(input.text)
+    start + length(letter) >= pos && break
+    start += length(letter)
+  end
+  start
+end
+
+"Where the letter after the caret ends"
+letter_end(input::TextInput, pos=input.cursor) = begin
+  stop = 0
+  for letter in graphemes(input.text)
+    stop += length(letter)
+    stop > pos && break
+  end
+  stop
 end
 
 # --- words ---
@@ -315,7 +345,7 @@ handle_key!(input::TextInput, key, window) = begin
     elseif has_selection(input) && !shift
       move!(input, selection_range(input)[1])
     else
-      move!(input, input.cursor - 1, shift)
+      move!(input, letter_start(input), shift)
     end
   elseif key == Keys.right
     if edge
@@ -325,7 +355,7 @@ handle_key!(input::TextInput, key, window) = begin
     elseif has_selection(input) && !shift
       move!(input, selection_range(input)[2])
     else
-      move!(input, input.cursor + 1, shift)
+      move!(input, letter_end(input), shift)
     end
   elseif key == Keys.home
     move!(input, 0, shift)
@@ -335,7 +365,7 @@ handle_key!(input::TextInput, key, window) = begin
     if has_selection(input)
       delete_selection!(input)
     elseif input.cursor > 0
-      cut!(input, edge ? 0 : word ? word_start(input) : input.cursor - 1, input.cursor)
+      cut!(input, edge ? 0 : word ? word_start(input) : letter_start(input), input.cursor)
     else
       # At the start of the field it has nothing to take away, so the node above the field can use it,
       # like a field of addresses that takes away the last address
@@ -345,7 +375,7 @@ handle_key!(input::TextInput, key, window) = begin
     if has_selection(input)
       delete_selection!(input)
     elseif input.cursor < n
-      cut!(input, input.cursor, word ? word_end(input) : input.cursor + 1)
+      cut!(input, input.cursor, word ? word_end(input) : letter_end(input))
     end
   else
     return nothing
@@ -376,14 +406,10 @@ end
 index_at(input::TextInput, x::px) = begin
   ct = find_concrete_text(rect(input))
   (ct === nothing || isempty(input.text)) && return 0
-  x -= ct.left
-  before = 0px
-  for i in 1:length(input.text)
-    after = width_to(input, i)
-    x < (before + after) / 2 && return i - 1
-    before = after
-  end
-  length(input.text)
+  gaps = text_offsets(font(input), shown(input))
+  away = abs.(gaps .- (x - ct.left).value)
+  # The characters of one emoji have their gaps in one place, and the last of them is after it
+  findlast(==(minimum(away)), away) - 1
 end
 
 # --- event handlers ---
@@ -447,8 +473,8 @@ draw(ctx, size, ui::ConcreteRect, input::TextInput) = begin
     # Only the field with the keyboard shows its selection, so that Tab doesn't leave a trail of them
     if focused(input) && has_selection(input)
       lo, hi = selection_range(input)
-      x = ct.left + width_to(input, lo)
-      rectangle(ctx, x, top, ct.left + width_to(input, hi) - x, bottom - top, background=RGBA(0.26, 0.52, 0.96, 0.3), border=0px)
+      left, right = minmax(width_to(input, lo), width_to(input, hi))   # Arabic goes from right to left
+      rectangle(ctx, ct.left + left, top, right - left, bottom - top, background=RGBA(0.26, 0.52, 0.96, 0.3), border=0px)
     end
     if focused(input)
       x = ct.left + (isempty(input.text) ? 0px : width_to(input, input.cursor))
