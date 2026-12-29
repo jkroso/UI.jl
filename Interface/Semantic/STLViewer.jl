@@ -1,5 +1,5 @@
 @use "github.com/jkroso/Prospects.jl" @def Field
-@use "github.com/jkroso/MiniFB.jl" Keys KeyPress KeyRelease MouseMove onkey onmouse onscroll flt
+@use "github.com/jkroso/MiniFB.jl" Keys KeyPress KeyRelease MouseMove onkey onmouse onscroll flt make_context_current
 @use "github.com/jkroso/MiniFB.jl/skia" gpus srgb
 @use Skia
 @use "github.com/jkroso/Font.jl" ["units" px pt]
@@ -1907,7 +1907,9 @@ depth_at(v::STLViewer, area, at) = begin
       return ctx == C_NULL ? nothing : within(() -> STLGL.depth_at(d, col, row), ctx)
     else
       win = window_of(v)
-      return (win === nothing || !isopen(win)) ? nothing : STLGL.depth_at(d, col, row)
+      (win === nothing || !isopen(win)) && return nothing
+      make_context_current(win)
+      return STLGL.depth_at(d, col, row)
     end
   end
   p = v.picture

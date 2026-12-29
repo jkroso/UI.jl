@@ -123,6 +123,8 @@ if Sys.isapple() && MiniFB.backend_name() === :macos
       @test haskey(Win.dropped, ns)
       @test MiniFB.MacOS.drag_enter_fn[] === Win.native_drag_enter
       @test MiniFB.MacOS.drag_drop_fn[] === Win.native_drag_drop
+      @test Win.native_drag_enter(C_NULL, C_NULL) === UInt64(0)
+      @test Win.native_drag_drop(C_NULL, C_NULL) === false
       view_cls = ccall((:object_getClass, libobjc), Ptr{Cvoid}, (Ptr{Cvoid},), msg(ns, "contentView"))
       @test unsafe_string(ccall((:class_getName, libobjc), Cstring, (Ptr{Cvoid},), view_cls)) == "MiniFBView"
       @test ccall((:class_getInstanceMethod, libobjc), Ptr{Cvoid}, (Ptr{Cvoid}, Ptr{Cvoid}), view_cls, sel(GLFW_DROP)) == C_NULL

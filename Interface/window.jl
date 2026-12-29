@@ -723,27 +723,34 @@ promise_drag_types() = with_pool() do
 end
 
 "Native macOS drag-enter handler installed via `MiniFB.set_drag_handler!`"
-native_drag_enter(win::Ptr{Cvoid}, sender::Ptr{Cvoid}) = with_pool() do
-  board = msg(sender, "draggingPasteboard")
-  board == C_NULL && return UInt64(0)
-  ref = get(dropped, win, nothing)
-  w = ref === nothing ? nothing : ref.value
-  if w !== nothing && (promises(board) != C_NULL || has_dropped_data(board))
-    return UInt64(copy_operation)
+native_drag_enter(win::Ptr{Cvoid}, sender::Ptr{Cvoid}) = begin
+  (win == C_NULL || sender == C_NULL) && return UInt64(0)
+  with_pool() do
+    board = msg(sender, "draggingPasteboard")
+    board == C_NULL && return UInt64(0)
+    ref = get(dropped, win, nothing)
+    w = ref === nothing ? nothing : ref.value
+    if w !== nothing && (promises(board) != C_NULL || has_dropped_data(board))
+      return UInt64(copy_operation)
+    end
+    holds(board, "public.file-url") ? UInt64(copy_operation) : UInt64(0)
   end
-  holds(board, "public.file-url") ? UInt64(copy_operation) : UInt64(0)
 end
 
 "Native macOS drop handler installed via `MiniFB.set_drag_handler!`; returns `false` for normal Finder file URLs"
 native_drag_drop(win::Ptr{Cvoid}, sender::Ptr{Cvoid}) = begin
+  (win == C_NULL || sender == C_NULL) && return false
   try
     ref = get(dropped, win, nothing)
     w = ref === nothing ? nothing : ref.value
     w === nothing && return false
-    board = msg(sender, "draggingPasteboard")
-    board == C_NULL && return false
-    with_pool(() -> take_promises!(w, board, cursor_pos(w))) && return true
-    path = with_pool(() -> dropped_file(board))
+    path = with_pool() do
+      board = msg(sender, "draggingPasteboard")
+      board == C_NULL && return nothing
+      take_promises!(w, board, cursor_pos(w)) && return true
+      dropped_file(board)
+    end
+    path === true && return true
     if path !== nothing
       stale!(w)
       invokelatest(onfiledrop, w, [path])
