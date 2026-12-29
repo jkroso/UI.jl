@@ -8,7 +8,7 @@
 @use Skia
 @use "./abstract" edits epoch ambient timed! theme with_theme Theme describe Root UITree SemanticUI GeometricUI ConcreteUI WrapMode mixin! window_of scale same semantic_parent handled sized focus tabstop tabbed! skipping paint_key paint_bounds paint_dirty paint_key_pure
 @use "./Geometric"...
-@use "./Specific"... position!
+@use "./Specific"... position! shadow_reach paint_reach
 @use "./fonts" skia_font
 @use "./window" onpinch watch_pinch! watch_swipes! watch_drops! scrolled_by_wheel
 @use "./image" image_source has_image
@@ -94,27 +94,10 @@ work. Outside a clip context this always returns false."
       end
     end
   end
-  l, t, r, b = shadow_reach(ui)
+  l, t, r, b = paint_reach(ui)
   rect = Ref(Skia.sk_rect_t(flt(ui.left - l), flt(ui.top - t),
                              flt(ui.left + ui.width + r), flt(ui.top + ui.height + b)))
   Skia.sk_canvas_quick_reject_rect(ctx, rect)
-end
-
-"How far a node's shadow (or text glyph overhang) reaches past its left, top, right and bottom edges"
-shadow_reach(ui::ConcreteUI) = (0px, 0px, 0px, 0px)
-shadow_reach(ui::ConcreteText)::NTuple{4,px} = begin
-  pad = max(2px, ui.from.size * 0.5)
-  (pad * 0.5, pad, pad * 0.5, pad)
-end
-shadow_reach(ui::ConcreteRect)::NTuple{4,px} = begin
-  from = ui.from
-  from isa Container || return (0px, 0px, 0px, 0px)
-  s = from.shadow::Shadow
-  (isempty(s) || s.inset) && return (0px, 0px, 0px, 0px)
-  # A blur fades out over 3 sigma, and sigma is half of the blur
-  sx, sy = s.x, s.y
-  grow = s.spread + 1.5 * s.blur
-  (max(0px, grow - sx), max(0px, grow - sy), max(0px, grow + sx), max(0px, grow + sy))
 end
 
 "A Skia path around a node's shape: its slice if it's a Wedge, or its box with `grow` added to each side"
@@ -1420,6 +1403,7 @@ const _stats = Dict{UInt, FrameStats}()
 frame_stats(w::AbstractWindow) = get!(FrameStats, _stats, objectid(w))
 
 count_elements(ui::ConcreteRect) = begin
+  ui.elements > 0 && return ui.elements
   # A loop rather than `sum`, so a trimmed app only needs the count_elements methods
   n = 1
   for child in ui.children
@@ -1441,6 +1425,7 @@ mutable struct NodeSnap
   rel_sig::UInt       # translation-invariant subtree visual hash (for O(1) scroll-blit matching), or 0 if :always
   transparent::Bool   # true if container paints nothing of its own (no bg, border, shadow, image, wedge, custom draw)
   cacheable::Bool     # true if subtree has no custom-draw/Scroll/Image nodes and can be reused O(1) when ConcreteRect is reused
+  unseen::Bool        # true if it's out of sight, so nothing is kept of what's in it: see `out_of_sight`
   custom_key::Any     # paint_key result (:always, value, or nothing)
   scroll_info::Union{Nothing,Tuple{Float64,Float64,Float64,Bool,UInt}}  # (offset, content_h, viewport, bar_vis, bar_sig)
   children::Vector{NodeSnap}
@@ -1462,9 +1447,21 @@ struct DynamicNode
   paint_bounds::Union{Nothing,Rect4}
 end
 
+# What a popup looked like on the last frame. `plain` is false when something in it is turned, scaled or
+# above the rest, and so can paint outside of the bounds that are kept for it.
+struct PopupSnap
+  popup::Popup
+  root::NodeSnap
+  dynamic::Vector{DynamicNode}
+  plain::Bool
+end
+
+# The scrolls whose pixels can be moved, or nothing while a popup is over the app: its pixels would move too
+const ScrollBlits = Vector{Tuple{ConcreteRect,NTuple{6,Float64}}}
+
 mutable struct WindowSnap
   size::Tuple{Float64,Float64}
-  had_popups::Bool
+  popups::Vector{PopupSnap}
   had_tool::Bool
   has_above::Bool
   has_transform::Bool
@@ -1536,16 +1533,47 @@ snap_text(ui::ConcreteText, clip::Rect4) = begin
   th == UInt(0) && (th = UInt(1))
   rh = hash(qpx(r[3]), hash(qpx(r[4]), h))
   rh == UInt(0) && (rh = UInt(1))
-  (NodeSnap(b, r, h, th, rh, false, true, nothing, nothing, EMPTY_SNAPS), false, false)
+  (NodeSnap(b, r, h, th, rh, false, true, false, nothing, nothing, EMPTY_SNAPS), false, false)
 end
 
-snap_node(ui::ConcreteText, clip::Rect4, win::Rect4, prev_cache::SnapCache, next_cache::SnapCache, dyn::Vector{DynamicNode}) =
-  snap_text(ui, clip)
+# How far outside its clip a node has to be, past its shadow, to be out of sight. Skia blends the pixels along an edge.
+const SIGHT_EDGE = 4.0
 
-snap_node(ui::ConcreteRect, clip::Rect4, win::Rect4, prev_cache::SnapCache, next_cache::SnapCache, dyn::Vector{DynamicNode}) = begin
+"""
+True when `draw` leaves out `ui` and all that's in it, because all of it is outside `clip`: see
+`quick_reject`. A node that draws itself, or that has something above the rest or a Scroll in it,
+is always looked at.
+"""
+@inline out_of_sight(ui::ConcreteRect, r::Rect4, clip::Rect4) = begin
+  ui.level && ui.still || return false
+  src = ui.from.from
+  src !== nothing && has_custom_draw(src) && return false
+  outside(r, paint_reach(ui), clip)
+end
+@inline out_of_sight(ui::ConcreteText, r::Rect4, clip::Rect4) = outside(r, paint_reach(ui), clip)
+
+@inline outside(r::Rect4, (left, top, right, bottom), clip::Rect4) =
+  r[1] + r[3] + flt(right) + SIGHT_EDGE < clip[1] || r[1] - flt(left) - SIGHT_EDGE > clip[1] + clip[3] ||
+  r[2] + r[4] + flt(bottom) + SIGHT_EDGE < clip[2] || r[2] - flt(top) - SIGHT_EDGE > clip[2] + clip[4]
+
+"What's kept of a node that's out of sight: where it is, and that it paints nothing. What's in it isn't looked at."
+snap_unseen(r::Rect4) = begin
+  h = hash(qpx(r[3]), hash(qpx(r[4]), 0x756e7365656e0001))
+  h == UInt(0) && (h = UInt(1))
+  NodeSnap((r[1], r[2], 0.0, 0.0), r, h, h, h, true, true, true, nothing, nothing, EMPTY_SNAPS)
+end
+
+# `cull` is false in a container that's drawn turned or grown, where a node isn't drawn where it was laid out
+snap_node(ui::ConcreteText, clip::Rect4, win::Rect4, prev_cache::SnapCache, next_cache::SnapCache, dyn::Vector{DynamicNode}, cull::Bool) = begin
+  r = (Float64(flt(ui.left)), Float64(flt(ui.top)), Float64(flt(ui.width)), Float64(flt(ui.height)))
+  cull && out_of_sight(ui, r, clip) ? (snap_unseen(r), false, false) : snap_text(ui, clip)
+end
+
+snap_node(ui::ConcreteRect, clip::Rect4, win::Rect4, prev_cache::SnapCache, next_cache::SnapCache, dyn::Vector{DynamicNode}, cull::Bool) = begin
   from = ui.from
   has_above = from.above
   r = (Float64(flt(ui.left)), Float64(flt(ui.top)), Float64(flt(ui.width)), Float64(flt(ui.height)))
+  cull && out_of_sight(ui, r, clip) && return (snap_unseen(r), false, false)
   if ui.reused && !has_above
     hit = get(prev_cache, ui, nothing)
     if hit !== nothing && hit[2].cacheable && hit[1] == clip && hit[2].rect == r
@@ -1554,6 +1582,7 @@ snap_node(ui::ConcreteRect, clip::Rect4, win::Rect4, prev_cache::SnapCache, next
     end
   end
   has_transform = from.rotate != 0 || from.scale != 1
+  cull &= !has_transform
   sl, st, sr, sb = shadow_reach(ui)
   raw_b = (r[1] - Float64(flt(sl)), r[2] - Float64(flt(st)),
            r[3] + Float64(flt(sl + sr)), r[4] + Float64(flt(st + sb)))
@@ -1612,7 +1641,7 @@ snap_node(ui::ConcreteRect, clip::Rect4, win::Rect4, prev_cache::SnapCache, next
   th = hash(b, hash(r, hash(h, hash(ck_h, si_h))))
   rh = hash(qpx(r[3]), hash(qpx(r[4]), hash(h, hash(ck_h, si_h))))
   @inbounds for i in 1:n
-    ks, ka, kt = snap_node(ui.children[i], child_clip, win, prev_cache, next_cache, dyn)
+    ks, ka, kt = snap_node(ui.children[i], child_clip, win, prev_cache, next_cache, dyn, cull)
     kids[i] = ks
     has_above |= ka
     has_transform |= kt
@@ -1630,7 +1659,7 @@ snap_node(ui::ConcreteRect, clip::Rect4, win::Rect4, prev_cache::SnapCache, next
                 alpha(from.background.color) == 0 && isempty(from.shadow) &&
                 isempty(from.border.top) && isempty(from.border.right) &&
                 isempty(from.border.bottom) && isempty(from.border.left) && isempty(from.border.between)
-  snap = NodeSnap(b, r, h, tree_sig, rel_sig, transparent, node_cacheable, custom_key, scroll_info, kids)
+  snap = NodeSnap(b, r, h, tree_sig, rel_sig, transparent, node_cacheable, false, custom_key, scroll_info, kids)
   if node_has_custom
     push!(dyn, DynamicNode(DYN_CUSTOM, ui, snap, eff_clip, custom_pb))
   end
@@ -1670,11 +1699,28 @@ end
   k.transparent && length(k.children) > 1 &&
   @inbounds(k.children[2].rect[2] >= k.children[1].rect[2] + k.children[1].rect[4] - 1.0)
 
-"Collect visible scroll items intersecting `[top, bot]`, descending through transparent vertical multi-child wrappers (e.g. a single CodeBlock wrapping visible lines) without splitting horizontal rows."
+"Where a node and all that's in it paint. What's in it can reach past its box, as a shadow does."
+reach(snap::NodeSnap)::Rect4 = begin
+  r = snap.bounds
+  for kid in snap.children
+    k = reach(kid)
+    (k[3] > 0.0 && k[4] > 0.0) || continue
+    r = r[3] > 0.0 && r[4] > 0.0 ? union_rect(r, k) : k
+  end
+  r
+end
+
+"True when a node paints something between `top` and `bot`"
+paints_in(snap::NodeSnap, top::Float64, bot::Float64) = begin
+  _, y, w, h = reach(snap)
+  w > 0.0 && h > 0.0 && y < bot && y + h > top
+end
+
+"Collect visible scroll items that are or paint in `[top, bot]`, descending through transparent vertical multi-child wrappers (e.g. a single CodeBlock wrapping visible lines) without splitting horizontal rows."
 collect_scroll_items!(out::Vector{NodeSnap}, snap::NodeSnap, top::Float64, bot::Float64) = begin
   for k in snap.children
     y0, y1 = k.rect[2], k.rect[2] + k.rect[4]
-    (y1 <= top || y0 >= bot) && continue
+    (y1 <= top || y0 >= bot) && !paints_in(k, top, bot) && continue
     if is_vertical_group(k)
       collect_scroll_items!(out, k, top, bot)
     else
@@ -1684,10 +1730,30 @@ collect_scroll_items!(out::Vector{NodeSnap}, snap::NodeSnap, top::Float64, bot::
   out
 end
 
+"""
+True when `cur` looks as `prev` did, moved down by `dy`, wherever both were in sight. As a long
+block scrolls, other parts of it are out of sight, and nothing is known of those. One that was out
+of sight on either frame only has to stay out of the pixels that a scroll-blit keeps, which are
+between `top` and `bot` now.
+"""
+same_moved(prev::NodeSnap, cur::NodeSnap, dy::Float64, top::Float64, bot::Float64) = begin
+  (prev.rect[1] == cur.rect[1] && abs(prev.rect[2] + dy - cur.rect[2]) < 1e-3) || return false
+  cur.rel_sig != UInt(0) && cur.rel_sig == prev.rel_sig && return true
+  (qpx(prev.rect[3]) == qpx(cur.rect[3]) && qpx(prev.rect[4]) == qpx(cur.rect[4])) || return false
+  prev.unseen && return !paints_in(cur, top, bot)
+  cur.unseen && return !paints_in(prev, top - dy, bot - dy)
+  (prev.self_sig == cur.self_sig && cur.custom_key !== :always && prev.custom_key == cur.custom_key &&
+   prev.scroll_info == cur.scroll_info && length(prev.children) == length(cur.children)) || return false
+  @inbounds for i in eachindex(cur.children)
+    same_moved(prev.children[i], cur.children[i], dy, top, bot) || return false
+  end
+  true
+end
+
 "Attempt a pixel-exact vertical scroll-blit for a `Scroll` node whose offset changed by `dy`."
-try_scroll_blit!(dirty::Vector{Rect4}, scroll_blits::Vector{Tuple{ConcreteRect,NTuple{6,Float64}}},
+try_scroll_blit!(dirty::Vector{Rect4}, scroll_blits::Union{Nothing,ScrollBlits},
                  prev::NodeSnap, cur::NodeSnap, cur_ui::ConcreteRect, clip::Rect4) = begin
-  isempty(scroll_blits) || return false
+  scroll_blits !== nothing && isempty(scroll_blits) || return false
   (prev.scroll_info !== nothing && cur.scroll_info !== nothing) || return false
   (prev.rect == cur.rect && prev.bounds == cur.bounds && prev.self_sig == cur.self_sig) || return false
   (prev.custom_key === nothing && cur.custom_key === nothing) || return false
@@ -1730,15 +1796,14 @@ try_scroll_blit!(dirty::Vector{Rect4}, scroll_blits::Vector{Tuple{ConcreteRect,N
   j_hint = 1
   for ck in c_kids
     cy0, cy1 = ck.rect[2], ck.rect[2] + ck.rect[4]
-    ih = min(cy1, ov_bot) - max(cy0, ov_top)
+    ih = max(0.0, min(cy1, ov_bot) - max(cy0, ov_top))
     total_h += ih
     target_y = cy0 - dy
     found = false
     if ck.rel_sig != UInt(0)
       for idx in j_hint:length(p_kids)
         pk = @inbounds p_kids[idx]
-        if abs(pk.rect[2] - target_y) < 1e-3 && pk.rect[1] == ck.rect[1] &&
-           pk.rel_sig == ck.rel_sig
+        if same_moved(pk, ck, dy, ov_top, ov_bot)
           found = true
           @inbounds p_matched[idx] = true
           j_hint = idx + 1
@@ -1750,15 +1815,14 @@ try_scroll_blit!(dirty::Vector{Rect4}, scroll_blits::Vector{Tuple{ConcreteRect,N
     if found
       matched_h += ih
     else
-      push!(extra_dirty, ck.bounds)
+      push!(extra_dirty, reach(ck))
     end
   end
   # Also dirty shifted positions of any old overlap blocks that disappeared
   for idx in eachindex(p_kids)
     @inbounds p_matched[idx] && continue
-    pk = @inbounds p_kids[idx]
-    (pk.bounds[3] <= 0.0 || pk.bounds[4] <= 0.0) && continue
-    push!(extra_dirty, (pk.bounds[1], pk.bounds[2] + dy, pk.bounds[3], pk.bounds[4]))
+    x, y, w, h = reach(@inbounds p_kids[idx])
+    (w > 0.0 && h > 0.0) && push!(extra_dirty, (x, y + dy, w, h))
   end
   # Require at least 40% of overlap height to match rigidly to justify a scroll-blit
   (total_h == 0.0 || matched_h >= total_h * 0.4) || return false
@@ -1774,7 +1838,7 @@ try_scroll_blit!(dirty::Vector{Rect4}, scroll_blits::Vector{Tuple{ConcreteRect,N
   true
 end
 
-diff_snaps!(dirty::Vector{Rect4}, scroll_blits::Vector{Tuple{ConcreteRect,NTuple{6,Float64}}},
+diff_snaps!(dirty::Vector{Rect4}, scroll_blits::Union{Nothing,ScrollBlits},
             prev::NodeSnap, cur::NodeSnap, cur_ui::ConcreteUI, clip::Rect4, trust_dyn_sig::Bool=true) = begin
   # Fast O(1) skip for completely unchanged subtrees (skip only cacheable subtrees if prev was fast-mutated)
   if (trust_dyn_sig || (prev.cacheable && cur.cacheable)) &&
@@ -1855,10 +1919,10 @@ diff_snaps!(dirty::Vector{Rect4}, scroll_blits::Vector{Tuple{ConcreteRect,NTuple
       tail += 1
     end
     for i in (head + 1):(np - tail)
-      push_dirty!(dirty, @inbounds(pk[i].bounds), child_clip)
+      push_dirty!(dirty, reach(@inbounds pk[i]), child_clip)
     end
     for i in (head + 1):(nc - tail)
-      push_dirty!(dirty, @inbounds(ck[i].bounds), child_clip)
+      push_dirty!(dirty, reach(@inbounds ck[i]), child_clip)
     end
   end
   nothing
@@ -1936,7 +2000,8 @@ collect_post_overlays!(out::Vector{Tuple{Rect4,Bool}}, ui::ConcreteUI, snap::Nod
       push!(out, (b, opaque))
     end
   end
-  if ui isa ConcreteRect
+  # A node that's out of sight has nothing kept of what's in it
+  if ui isa ConcreteRect && length(snap.children) == length(ui.children)
     @inbounds for i in eachindex(ui.children)
       collect_post_overlays!(out, ui.children[i], snap.children[i], target, viewport, seen)
     end
@@ -2011,8 +2076,7 @@ finalize_scroll_blit!(dirty::Vector{Rect4}, scene::ConcreteRect, cur_root::NodeS
 end
 
 "O(dynamic leaves) fast-path dirty planner when `prev.scene === scene` (idle, caret blink, hover-unchanged)."
-try_fast_plan_paint!(prev::WindowSnap, W::Float64, H::Float64) = begin
-  dirty = nothing
+dynamic_dirty!(prev::WindowSnap) = begin
   # Pass 1: verify no Scroll offset/size, Image handle, or custom paint_bounds changed (any of those needs full snap/diff)
   dyn = prev.dynamic
   n = length(dyn)
@@ -2058,7 +2122,7 @@ try_fast_plan_paint!(prev::WindowSnap, W::Float64, H::Float64) = begin
       end
     end
   end
-  changed || return (EMPTY_RECTS, nothing)
+  changed || return EMPTY_RECTS
   dirty = Rect4[]
   @inbounds for k in 1:n
     d = dyn[k]
@@ -2094,12 +2158,35 @@ try_fast_plan_paint!(prev::WindowSnap, W::Float64, H::Float64) = begin
       end
     end
   end
-  merged = merge_dirty(dirty, W, H)
-  if !isempty(merged)
-    area = sum(r -> r[3] * r[4], merged)
-    area > 0.65 * W * H && return (nothing, nothing)
+  dirty
+end
+
+PopupSnap(popup::Popup, win::Rect4) = begin
+  dynamic = DynamicNode[]
+  root, has_above, has_transform = snap_node(popup.scene, win, win, _empty_snap_cache, SnapCache(), dynamic, true)
+  PopupSnap(popup, root, dynamic, !has_above && !has_transform)
+end
+
+"""
+Add to `dirty` what the popups changed since the last frame: all of one that opened or closed, and
+the parts that differ of one that stayed. False when only painting the whole window will do.
+"""
+diff_popups!(dirty::Vector{Rect4}, prev::Vector{PopupSnap}, cur::Vector{PopupSnap}, win::Rect4) = begin
+  for i in 1:max(length(prev), length(cur))
+    p, c = get(prev, i, nothing), get(cur, i, nothing)
+    if p !== nothing && c !== nothing && p.popup === c.popup
+      c.root.tree_sig != UInt(0) && c.root.tree_sig == p.root.tree_sig && c.root.bounds == p.root.bounds && continue
+      p.plain && c.plain || return false
+      diff_snaps!(dirty, nothing, p.root, c.root, c.popup.scene, win)
+    else
+      for one in (p, c)
+        one === nothing && continue
+        one.plain || return false
+        push_dirty!(dirty, reach(one.root), win)
+      end
+    end
   end
-  (merged, nothing)
+  true
 end
 
 plan_paint!(window::AbstractWindow, id::UInt, size, scene::ConcreteRect, shown::Vector{Popup}, tool) = begin
@@ -2110,44 +2197,49 @@ plan_paint!(window::AbstractWindow, id::UInt, size, scene::ConcreteRect, shown::
     return (nothing, nothing, count_elements(scene))
   end
   prev = get(_snaps, id, nothing)
-  had_popups = !isempty(shown)
   had_tool = tool_draws(tool, window)
-  if prev !== nothing && prev.scene === scene && prev.size == (W, H) &&
-     !had_tool && !prev.had_tool && !had_popups && !prev.had_popups
-    fast = try_fast_plan_paint!(prev, W, H)
-    if fast !== nothing
-      if fast[1] === nothing          # so much of the window changed that all of it is drawn
-        return (nothing, nothing, prev.elements)
-      elseif isempty(fast[1])
-        return (fast[1], fast[2], prev.elements)
-      elseif !prev.has_above && !prev.has_transform
-        return (fast[1], fast[2], prev.elements)
-      else
-        return (nothing, nothing, prev.elements)
+  over = isempty(shown) && prev !== nothing && isempty(prev.popups) ? prev.popups :
+         PopupSnap[PopupSnap(popup, win) for popup in shown]
+  if prev !== nothing && prev.scene === scene && prev.size == (W, H) && !had_tool && !prev.had_tool
+    dirty = dynamic_dirty!(prev)
+    if dirty !== nothing
+      # A popup has its own layout. Opening or moving it needn't rescan the app behind it.
+      if !isempty(over) || !isempty(prev.popups)
+        before, prev.popups = prev.popups, over
+        dirty === EMPTY_RECTS && (dirty = Rect4[])
+        diff_popups!(dirty, before, over, win) || return (nothing, nothing, prev.elements)
       end
+      isempty(dirty) && return (dirty, nothing, prev.elements)
+      (prev.has_above || prev.has_transform) && return (nothing, nothing, prev.elements)
+      return paint_regions(dirty, nothing, W, H, prev.elements)
     end
   end
   prev_cache = prev === nothing ? _empty_snap_cache : prev.cache
   next_cache = prev === nothing ? SnapCache() : empty!(prev.spare)
   dyn = DynamicNode[]
-  cur_root, has_above, has_transform = snap_node(scene, win, win, prev_cache, next_cache, dyn)
+  cur_root, has_above, has_transform = snap_node(scene, win, win, prev_cache, next_cache, dyn, true)
   elems = (prev !== nothing && prev.scene === scene) ? prev.elements : count_elements(scene)
   trust_dyn_sig = prev === nothing ? true : !prev.fast_mutated
-  _snaps[id] = WindowSnap((W, H), had_popups, had_tool, has_above, has_transform, scene, elems, false, dyn, cur_root, next_cache, prev === nothing ? SnapCache() : prev_cache)
+  _snaps[id] = WindowSnap((W, H), over, had_tool, has_above, has_transform, scene, elems, false, dyn, cur_root, next_cache, prev === nothing ? SnapCache() : prev_cache)
   if prev === nothing || prev.size != (W, H) ||
-     had_tool || prev.had_tool || had_popups || prev.had_popups ||
+     had_tool || prev.had_tool ||
      has_above || prev.has_above || has_transform || prev.has_transform
     return (nothing, nothing, elems)
   end
   dirty = Rect4[]
-  scroll_blits = Tuple{ConcreteRect,NTuple{6,Float64}}[]
+  scroll_blits = isempty(over) && isempty(prev.popups) ? ScrollBlits() : nothing
   diff_snaps!(dirty, scroll_blits, prev.root, cur_root, scene, win, trust_dyn_sig)
-  sb = if isempty(scroll_blits)
+  diff_popups!(dirty, prev.popups, over, win) || return (nothing, nothing, elems)
+  sb = if scroll_blits === nothing || isempty(scroll_blits)
     nothing
   else
     target_ui, raw_sb = scroll_blits[1]
     finalize_scroll_blit!(dirty, scene, cur_root, target_ui, raw_sb, win)
   end
+  paint_regions(dirty, sb, W, H, elems)
+end
+
+paint_regions(dirty, sb, W, H, elems) = begin
   merged = merge_dirty(dirty, W, H)
   if sb === nothing && !isempty(merged)
     area = sum(r -> r[3] * r[4], merged)
@@ -2172,6 +2264,12 @@ paints_only(w::Window, id::UInt, now::Float64) = begin
   !Base.invokelatest(outdated, ui(w))
 end
 
+requested!(dirty, dynamic, asked) = begin
+  for d in dynamic
+    d.kind == DYN_CUSTOM && any(n -> n === d.ui.from.from, asked) && push_dirty!(dirty, d.snap.bounds, d.clip)
+  end
+end
+
 """
 Paint the nodes that asked with `repaint_in!` again, where the last frame put
 them, and nothing else of the window. Where a popup or the tool is over one,
@@ -2183,11 +2281,14 @@ repaint!(window::Window, id::UInt) = begin
   scene = snap.scene
   asked = pop!(_repaint, id, SemanticUI[])
   dirty = Rect4[]
-  for d in snap.dynamic
-    d.kind == DYN_CUSTOM && any(n -> n === d.ui.from.from, asked) && push_dirty!(dirty, d.snap.bounds, d.clip)
+  requested!(dirty, snap.dynamic, asked)
+  full = !isempty(dirty) && snap.has_transform
+  for popup in snap.popups
+    n = length(dirty)
+    requested!(dirty, popup.dynamic, asked)
+    full |= !popup.plain && length(dirty) > n
   end
-  # A node that's turned or scaled can be painted outside its bounds
-  isempty(dirty) || !snap.has_transform || (dirty = nothing)
+  full && (dirty = nothing)
   t = get(_tools, id, nothing)
   shown = Popup[p for p in popups(window) if p.scene !== nothing]
   pixels = drawing(window, scene; dirty=dirty, scroll_blit=nothing) do ctx, size, scene
@@ -2356,6 +2457,7 @@ The deepest SemanticUI node under `pos` in a container in `ui` that's above
 the rest, or nothing. The one drawn last is on top, so it's asked first.
 """
 hit_above(ui::ConcreteRect, pos) = begin
+  ui.level && return nothing
   for child in Iterators.reverse(ui.children)
     child isa ConcreteRect || continue
     result = hit_above(child, pos)

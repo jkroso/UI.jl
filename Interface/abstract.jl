@@ -223,6 +223,7 @@ describe_children(ui) = nothing
 @abstract struct GeometricUI <: UITree
   firstchild::Union{UI,Nothing}=nothing
   from::Union{Nothing,UI}=nothing
+  newest::Union{UI,Nothing}=nothing   # the child that was added last, so that the next one goes after it. See `last_child`.
 end
 Base.convert(::Type{GeometricUI}, node::GeometricUI) = node
 Base.convert(::Type{GeometricUI}, node::SemanticUI) = begin
@@ -474,6 +475,7 @@ relink!(new::GeometricUI, parent, prev, next) = begin
   setfield!(new, :prevsibling, prev)
   setfield!(new, :nextsibling, next)
   prev === nothing ? setfield!(parent, :firstchild, new) : setfield!(prev, :nextsibling, new)
+  next === nothing && parent isa GeometricUI && setfield!(parent, :newest, new)
   next === nothing || setfield!(next, :prevsibling, new)
   nothing
 end
@@ -652,6 +654,22 @@ Base.@assume_effects :foldable propertyname(S::Type{<:StyleNode}) = Symbol(snake
 propertyname(s::StyleNode) = propertyname(typeof(s))
 propertyname(_, s) = propertyname(s)
 snake_case(s::AbstractString) = NamingConventions.convert(NamingConventions.PascalCase, NamingConventions.SnakeCase, s)
+
+"""
+The last child of `r`, or nothing. A `describe` adds children to a container one at a time, and
+walking past all the others to find the end for each one took most of the frame of a long list.
+So geometry notes the child that was added last. The note is only used while that child is still
+the last one in `r`: `detach!` and `relink!` unlink a child from the parent it leaves. A semantic
+node has no note, because apps relink the children of those by hand.
+"""
+last_child(@nospecialize(r::UITree)) = begin
+  if r isa GeometricUI
+    last = getfield(r, :newest)
+    last !== nothing && getfield(last, :parent) === r && getfield(last, :nextsibling) === nothing && return last
+  end
+  lastsibling(getfield(r, :firstchild))
+end
+
 add_child!(@nospecialize(r::UITree), @nospecialize(child::UITree)) = begin
   # Geometry that's used again was in last frame's tree, and still points at what was beside it there
   if child isa GeometricUI
@@ -662,10 +680,11 @@ add_child!(@nospecialize(r::UITree), @nospecialize(child::UITree)) = begin
   if isnothing(fc)
     setfield!(r, :firstchild, child)
   else
-    last = lastsibling(fc)
+    last = last_child(r)
     setfield!(last, :nextsibling, child)
     setfield!(child, :prevsibling, last)
   end
+  r isa GeometricUI && setfield!(r, :newest, child)
   setfield!(child, :parent, r)
 end
 detach!(@nospecialize(node::UITree)) = begin
@@ -674,6 +693,7 @@ detach!(@nospecialize(node::UITree)) = begin
   prev = getfield(node, :prevsibling)
   next = getfield(node, :nextsibling)
   isnothing(prev) ? setfield!(parent, :firstchild, next) : setfield!(prev, :nextsibling, next)
+  isnothing(next) && parent isa GeometricUI && setfield!(parent, :newest, prev)
   isnothing(next) || setfield!(next, :prevsibling, prev)
   setfield!(node, :parent, nothing)
   setfield!(node, :prevsibling, nothing)
@@ -708,6 +728,7 @@ Base.setproperty!(node::Union{GeometricUI,Text}, ::Field{name}, value) where nam
   # node is in the tree changes what its parent holds, not the node.
   parent = getfield(node, :parent)
   parent === nothing || touch!(name === :parent || name === :prevsibling || name === :nextsibling ? parent : node)
+  name === :firstchild && node isa GeometricUI && setfield!(node, :newest, nothing)   # it was in the list that this takes the place of
   setfield!(node, name, value)
 end
 

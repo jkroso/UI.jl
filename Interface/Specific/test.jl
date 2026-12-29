@@ -1,7 +1,7 @@
 @use Test: @test
 @use "github.com/jkroso/Prospects.jl" @field_str
 @use "../Geometric"...
-@use "."... grow!
+@use "."... grow! minsize
 @use "../abstract" WrapMode
 
 const growexample = Box(width(600px), background("darkblue"),
@@ -116,4 +116,32 @@ end
 let row = describe(Row(width(300px), Box(width(grow=GrowType.Grow), height(10px)), Text("hi", wrap=WrapMode.none), Box(width(grow=GrowType.Grow), height(10px))), (300px, 20px))
   box, text, other = row.children
   @test box.width == text.width == other.width == 100px
+end
+
+# A tied group can lose several members at once, then meet the next size.
+let flexible(lo, hi) = Box(width(min=lo*1px, preferred=lo*1px, max=hi*1px, grow=GrowType.Grow))
+  row = Row(width(160px), flexible(10, 15), flexible(10, 100), flexible(10, 25),
+            flexible(10, 100), flexible(30, 100))
+  @test field"width".(describe(row, (160px, 20px)).children) == px[15, 40, 25, 40, 40]
+end
+let flexible(lo, start) = Box(width(min=lo*1px, preferred=start*1px, grow=GrowType.Grow))
+  row = Row(width(160px), flexible(50, 60), flexible(0, 60), flexible(50, 60),
+            flexible(0, 60), flexible(0, 30))
+  @test field"width".(describe(row, (160px, 20px)).children) == px[50, 20, 50, 20, 20]
+end
+
+# Text that wraps at newlines has a line for each, and is as tall as all of them
+let box(s) = describe(Column(Text(s, wrap=WrapMode.newlines)), (200px, 200px)).children[1]
+  @test box("a name\nin two").lines == ["a name", "in two"]
+  @test box("a\nb\nc").height > box("a\nb").height > box("a").height
+end
+
+# The width a parent assigns a label can differ from the minimum we measured for it.
+let label(s, wrap) = describe(Column(width(300px), Text(s, wrap=wrap)), (300px, 200px)).children[1]
+  plain = label("wide line", WrapMode.none)
+  lines = label("\nwide line\nx\n", WrapMode.newlines)
+  @test lines.lines == ["", "wide line", "x", ""]
+  @test minsize(lines, field"width") == minsize(plain, field"width") == plain.unbroken
+  @test minsize(label("   ", WrapMode.words), field"width") == 0px
+  @test minsize(label("", WrapMode.newlines), field"width") == 0px
 end

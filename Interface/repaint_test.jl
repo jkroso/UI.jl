@@ -8,7 +8,7 @@
 @use "./abstract" SemanticUI describe inputs paint_key skipping
 @use "./Geometric"...
 @use "./Specific" ConcreteRect
-@use "./draw" frame draw frame_stats redraw_in! repaint_in! wake_in! outdated
+@use "./draw" frame draw frame_stats redraw_in! repaint_in! wake_in! outdated popup! close_popup!
 
 # A square that changes colour each time it's painted, and asks to be painted again, as a ring that turns does
 @def mutable struct Blinker <: SemanticUI
@@ -140,4 +140,23 @@ end
   was = film.painted
   frame(w)                  # a frame with nothing changed draws nothing
   @test film.painted == was && frame_stats(w).dirty_rects == 0
+end
+
+@testset "a popup can request a timed repaint without laying out the app" begin
+  board = Board(shows=false)
+  w = Window(board, size=(200px, 100px))
+  blink = Blinker()
+  popup!(w, blink, anchor=(60px, 40px))
+  frame(w)
+  @test blink.painted == 1
+  painted = on_time(w)
+  @test blink.painted == 2
+  @test board.described == 1 && frame_stats(w).painted
+  @test 0 < frame_stats(w).dirty_area < 0.05
+  blink.painted = 1
+  @test painted == whole(w)
+  close_popup!(w, :popup)
+  frame(w)
+  on_time(w)
+  @test blink.painted == 2
 end
