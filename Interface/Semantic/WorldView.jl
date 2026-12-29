@@ -1,8 +1,7 @@
 @use "github.com/jkroso/Prospects.jl" @def
-@use "github.com/jkroso/MiniFB.jl" Keys KeyPress MouseMove Typed onkey onmouse onscroll ontype flt
+@use "github.com/jkroso/MiniFB.jl" Keys KeyPress MouseMove Typed onkey onmouse onscroll ontype flt lock_cursor! set_cursor_pos! is_focused
 @use "github.com/jkroso/MiniFB.jl/skia" gpus srgb text measure_text rounded_rectangle
 @use Skia
-@use GLFW
 @use "github.com/jkroso/Font.jl" ["units" px pt]
 @use "../Geometric"...
 @use "../Specific"...
@@ -766,7 +765,7 @@ lock!(v::WorldView, w) = begin
   r = rect(v)
   (r === nothing || v.locked !== nothing) && return v
   v.locked = ((r.left + r.width / 2, r.top + r.height / 2), w)
-  isempty(w.glfw) || GLFW.SetInputMode(w.glfw[1], GLFW.CURSOR, GLFW.CURSOR_DISABLED)
+  isopen(w) && lock_cursor!(w, true)
   keep!(v)
   note!(v, "The mouse turns your head. Press Esc to get the pointer back.")
 end
@@ -775,7 +774,7 @@ end
 keep!(v::WorldView) = begin
   v.locked === nothing && return v
   (x, y), w = v.locked
-  isempty(w.glfw) || GLFW.SetCursorPos(w.glfw[1], Float64(flt(x)), Float64(flt(y)))
+  isopen(w) && set_cursor_pos!(w, Float64(flt(x)), Float64(flt(y)))
   v
 end
 
@@ -784,7 +783,7 @@ unlock!(v::WorldView) = begin
   v.locked === nothing && return v
   w = v.locked[2]
   v.locked = nothing
-  isempty(w.glfw) || GLFW.SetInputMode(w.glfw[1], GLFW.CURSOR, GLFW.CURSOR_NORMAL)
+  isopen(w) && lock_cursor!(w, false)
   v
 end
 
@@ -792,7 +791,7 @@ end
 watch!(v::WorldView) = begin
   v.locked === nothing && return
   w = v.locked[2]
-  if !isempty(w.glfw) && GLFW.GetWindowAttrib(w.glfw[1], GLFW.FOCUSED) == 0
+  if isopen(w) && !is_focused(w)
     unlock!(v)
     v.moving = false
   else

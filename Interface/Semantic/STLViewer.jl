@@ -2,11 +2,10 @@
 @use "github.com/jkroso/MiniFB.jl" Keys KeyPress KeyRelease MouseMove onkey onmouse onscroll flt
 @use "github.com/jkroso/MiniFB.jl/skia" gpus srgb
 @use Skia
-@use GLFW
 @use "github.com/jkroso/Font.jl" ["units" px pt]
 @use "../Geometric"...
 @use "../Specific"...
-@use "../abstract" SemanticUI WrapMode describe focus theme scale handled sized
+@use "../abstract" SemanticUI WrapMode describe focus theme scale handled sized window_of
 @use "../draw" draw cursor rect redraw_in! MouseScroll Pinch onpinch
 @use Colors: Colorant, RGB, @colorant_str
 @use "./ThreeMF" => ThreeMF
@@ -1907,7 +1906,8 @@ depth_at(v::STLViewer, area, at) = begin
     if Sys.isapple()
       return ctx == C_NULL ? nothing : within(() -> STLGL.depth_at(d, col, row), ctx)
     else
-      return GLFW.GetCurrentContext().handle == C_NULL ? nothing : STLGL.depth_at(d, col, row)
+      win = window_of(v)
+      return (win === nothing || !isopen(win)) ? nothing : STLGL.depth_at(d, col, row)
     end
   end
   p = v.picture

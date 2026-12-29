@@ -4,9 +4,13 @@
 
 @use Test: @test, @testset
 @use "./objc" libobjc cls sel msg nsstring with_pool
-@use "./window" dropped_file swap_drop! GLFW_DROP GLFW_ENTER swipe_button promises drag_answer
-@use "github.com/jkroso/MiniFB.jl" Keys
-@use GLFW
+@use "./window" dropped_file swap_drop! GLFW_DROP GLFW_ENTER swipe_button promises drag_answer nswindow watch_pinch! watch_swipes! watch_drops! onpinch scrolled_by_wheel
+@use "./window" => Win
+@use "../main" => UI
+@use "github.com/jkroso/MiniFB.jl" Keys Window
+@use "github.com/jkroso/MiniFB.jl" => MiniFB
+@use "github.com/jkroso/Font.jl/units" px
+@use GeometryBasics: Vec2
 
 if Sys.isapple()
   Object = Ptr{Cvoid}
@@ -90,4 +94,43 @@ end
   @test swipe_button(-1.0) == Keys.mouse_forward
   # A swipe up or down has no deltaX, and stands for no button
   @test swipe_button(0.0) === nothing
+end
+
+if Sys.isapple() && MiniFB.backend_name() === :macos
+  @testset "native macOS window integration without GLFW" begin
+    @test UI.onpinch === MiniFB.onpinch
+    @test Win.onpinch === MiniFB.onpinch
+    @test UI.scrolled_by_wheel === MiniFB.scrolled_by_wheel
+    @test scrolled_by_wheel() === false
+    @test MiniFB.GLFWBackend.GLFW.is_initialized() === false
+
+    w = Window(title="UI window_test native", size=Vec2{px}(240px, 160px), position=Vec2{px}(100px, 100px))
+    MiniFB.show!(w)
+    try
+      @test isopen(w)
+      @test isempty(w.glfw)
+      ns = nswindow(w)
+      @test ns == MiniFB.native_handle(w) && ns != C_NULL
+
+      # Native MiniFBView handles pinch and swipe directly with zero ObjC swizzling
+      @test watch_pinch!(w) === w
+      @test !haskey(Win.pinched, ns)
+      @test watch_swipes!(w) === w
+      @test !haskey(Win.swiped, ns)
+
+      # Native drops use MiniFB.register_drag_types! and MiniFB.set_drag_handler! with zero swizzling on MiniFBView
+      @test watch_drops!(w) === w
+      @test haskey(Win.dropped, ns)
+      @test MiniFB.MacOS.drag_enter_fn[] === Win.native_drag_enter
+      @test MiniFB.MacOS.drag_drop_fn[] === Win.native_drag_drop
+      view_cls = ccall((:object_getClass, libobjc), Ptr{Cvoid}, (Ptr{Cvoid},), msg(ns, "contentView"))
+      @test unsafe_string(ccall((:class_getName, libobjc), Cstring, (Ptr{Cvoid},), view_cls)) == "MiniFBView"
+      @test ccall((:class_getInstanceMethod, libobjc), Ptr{Cvoid}, (Ptr{Cvoid}, Ptr{Cvoid}), view_cls, sel(GLFW_DROP)) == C_NULL
+      @test ccall((:class_getInstanceMethod, libobjc), Ptr{Cvoid}, (Ptr{Cvoid}, Ptr{Cvoid}), view_cls, sel(GLFW_ENTER)) == C_NULL
+      @test MiniFB.GLFWBackend.GLFW.is_initialized() === false
+    finally
+      MiniFB.set_drag_handler!(nothing, nothing)
+      MiniFB.shut!(w)
+    end
+  end
 end

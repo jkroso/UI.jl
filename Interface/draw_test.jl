@@ -193,9 +193,8 @@ let w = Window(Page(), size=(300px, 100px))
   @test shape((50px, 50px)) == :arrow
 end
 
-# Known cursor shapes and common aliases resolve to GLFW shapes, and unknown shapes fall back to :arrow
+# Known cursor shapes and common aliases resolve to canonical MiniFB cursor symbols, and unknown shapes fall back to :arrow
 @use "./draw" set_cursor! cursor_shapes cursor_shape
-@use GLFW
 let w = Window(Page(), size=(100px, 100px))
   for sym in (:arrow, :hand, :pointer, :grab, :grabbing, :ibeam, :crosshair,
               :resize_x, :ew, :ew_resize, :resize_y, :ns, :ns_resize,
@@ -204,11 +203,16 @@ let w = Window(Page(), size=(100px, 100px))
     @test haskey(cursor_shapes, sym)
     set_cursor!(w, sym)
     @test get(_cursor_shape, objectid(w), :arrow) == sym
-    @test cursor_shape(sym) == cursor_shapes[sym]
+    @test cursor_shape(sym) === cursor_shapes[sym]
+    @test cursor_shape(sym) isa Symbol
   end
+  @test cursor_shape(:pointer) === :hand
+  @test cursor_shape(:resize_x) === :ew_resize
+  @test cursor_shape(:resize_y) === :ns_resize
+  @test cursor_shape(:move) === :resize_all
   set_cursor!(w, :unknown_cursor_xyz)
   @test get(_cursor_shape, objectid(w), :arrow) == :arrow
-  @test cursor_shape(:unknown_cursor_xyz) == GLFW.ARROW_CURSOR
+  @test cursor_shape(:unknown_cursor_xyz) === :arrow
 end
 
 # A node is told of a press that a node under it took, and not of one that came up to it

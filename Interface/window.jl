@@ -2,13 +2,12 @@
 # the app's own top bar instead, dark mode and the system's own menus. None of
 # it does anything on other systems.
 
-@use GLFW
-@use "github.com/jkroso/MiniFB.jl" AbstractWindow Keys KeyPress KeyRelease onkey redraw onfiledrop stale! cursor_pos wake!
+@use "github.com/jkroso/MiniFB.jl" AbstractWindow Keys KeyPress KeyRelease onkey redraw onfiledrop stale! cursor_pos wake! native_handle onpinch scrolled_by_wheel register_drag_types! set_drag_handler! backend_name
 @use "./objc" libobjc cls sel msg send get_value nsstring jstring with_pool
 @use "github.com/jkroso/Font.jl/units" px
 
-nswindow(w::AbstractWindow) = ccall((:glfwGetCocoaWindow, GLFW.libglfw), Ptr{Cvoid}, (GLFW.Window,), w.glfw[1])
-hwnd(w::AbstractWindow) = ccall((:glfwGetWin32Window, GLFW.libglfw), Ptr{Cvoid}, (GLFW.Window,), w.glfw[1])
+nswindow(w::AbstractWindow) = native_handle(w)
+hwnd(w::AbstractWindow) = native_handle(w)
 
 const full_size_content = UInt(1) << 15 # NSWindowStyleMaskFullSizeContentView
 const title_hidden = 1                   # NSWindowTitleHidden
@@ -22,7 +21,7 @@ moved by dragging somewhere that calls `drag_window!`. Call it once the window
 is open, e.g. from `onopen`.
 """
 hide_titlebar!(w::AbstractWindow) = begin
-  (Sys.isapple() && !isempty(w.glfw)) || return w
+  (Sys.isapple() && isopen(w)) || return w
   win = nswindow(w)
   with_pool() do
     send(win, "setStyleMask:", get_value(UInt, win, "styleMask") | full_size_content)
@@ -86,7 +85,7 @@ macOS puts them.
     onopen(::App, w::Window) = place_window_buttons!(hide_titlebar!(w), 22px, 22px)
 """
 place_window_buttons!(w::AbstractWindow, x, y) = begin
-  (Sys.isapple() && !isempty(w.glfw)) || return w
+  (Sys.isapple() && isopen(w)) || return w
   win = nswindow(w)
   with_pool() do
     watched(win) || watch_window(win)
@@ -99,7 +98,7 @@ place_window_buttons!(w::AbstractWindow, x, y) = begin
 end
 
 "True when the window fills a screen of its own, as the green button of its title bar makes it. A window that isn't on the screen never does."
-fills_screen(w::AbstractWindow) = Sys.isapple() && !isempty(w.glfw) && get_value(UInt, nswindow(w), "styleMask") & full_screen != 0
+fills_screen(w::AbstractWindow) = Sys.isapple() && isopen(w) && get_value(UInt, nswindow(w), "styleMask") & full_screen != 0
 
 """
 Make the window fill a screen of its own, as the green button of its title bar
@@ -108,7 +107,7 @@ does, or with `on` false put it back. macOS takes a moment to do it, and
 stays as it is.
 """
 fill_screen!(w::AbstractWindow, on::Bool=true) = begin
-  (Sys.isapple() && !isempty(w.glfw)) || return w
+  (Sys.isapple() && isopen(w)) || return w
   fills_screen(w) == on || with_pool(() -> msg(nswindow(w), "toggleFullScreen:", C_NULL))
   w
 end
@@ -124,7 +123,7 @@ shows them with its menu bar, so there they always show.
     fade_window_buttons!(w, 0)   # the bar has gone
 """
 fade_window_buttons!(w::AbstractWindow, alpha) = begin
-  (Sys.isapple() && !isempty(w.glfw)) || return w
+  (Sys.isapple() && isopen(w)) || return w
   win = nswindow(w)
   a = clamp(Float64(alpha), 0.0, 1.0)
   get(button_fades, win, 1.0) == a && return w
@@ -235,7 +234,7 @@ Call it from a `KeyPress{Keys.mouse_left}` handler on an empty part of your top
 bar. It returns when the mouse button is released.
 """
 drag_window!(w::AbstractWindow) = begin
-  isempty(w.glfw) && return w
+  !isopen(w) && return w
   if Sys.isapple()
     win = nswindow(w)
     with_pool() do
@@ -269,7 +268,7 @@ window's edge, in dark or light mode. Your app draws everything else, so it
 picks its own colours to match.
 """
 set_dark!(w::AbstractWindow, dark::Bool) = begin
-  isempty(w.glfw) && return w
+  !isopen(w) && return w
   if Sys.isapple()
     with_pool() do
       name = nsstring(dark ? "NSAppearanceNameDarkAqua" : "NSAppearanceNameAqua")
@@ -358,7 +357,7 @@ show it in, so that you can show a menu of your own with `show_menu!`.
     system_menu(window, ["Copy", "Paste", "-", "Insert" => ["Heading", "Table"]], (place...) -> println("chose ", place))
 """
 system_menu(w::AbstractWindow, @nospecialize(items::Vector), @nospecialize(onselect); at=w.mouse, @nospecialize(off=()), @nospecialize(ticked=())) = begin
-  (Sys.isapple() && !isempty(w.glfw)) || return false
+  (Sys.isapple() && isopen(w)) || return false
   items_v = items isa Vector{Any} ? items : Any[x for x in items]
   off_v = Any[x for x in off]
   ticked_v = Any[x for x in ticked]
@@ -420,19 +419,11 @@ end
 
 # --- a pinch on the trackpad -------------------------------------------------------
 #
-# GLFW, which opens the window, tells an app about the keyboard, the mouse and
-# scrolling, but not about a pinch. macOS sends a pinch to the window's view as
-# `magnifyWithEvent:`, which GLFW's view doesn't have. So the view's class gets
-# that method here, and it passes each pinch on to `onpinch`.
+# On the native macOS backend, MiniFBView delivers `magnifyWithEvent:` directly
+# to `MiniFB.onpinch`. Under GLFW, GLFW's view doesn't implement it, so the
+# view's class gets that method here and passes each pinch on to `onpinch`.
 
 const pinched = Dict{Ptr{Cvoid},WeakRef}()   # each NSWindow that passes its pinches on, and the window it's for
-
-"""
-Called while two fingers move apart or together on the trackpad. `scale` is how
-much bigger the fingers ask for since the last call: 1.05 is 5% bigger and 0.95
-is 5% smaller. A whole pinch is many calls with a `scale` near 1.
-"""
-onpinch(window, scale) = nothing
 
 "macOS calls this on the window's view for each step of a pinch"
 magnified(self::Ptr{Cvoid}, cmd::Ptr{Cvoid}, event::Ptr{Cvoid})::Cvoid = begin
@@ -449,7 +440,8 @@ end
 
 "Have macOS tell `onpinch` about each pinch in the window. Call it once the window is open."
 watch_pinch!(w::AbstractWindow) = begin
-  (Sys.isapple() && !isempty(w.glfw)) || return w
+  (Sys.isapple() && isopen(w)) || return w
+  backend_name() === :macos && return w
   win = nswindow(w)
   with_pool() do
     class = ccall((:object_getClass, libobjc), Ptr{Cvoid}, (Ptr{Cvoid},), msg(win, "contentView"))
@@ -507,7 +499,8 @@ end
 
 "Have each swipe to the left or the right in the window click the mouse's back or forward button. Call it once the window is open."
 watch_swipes!(w::AbstractWindow) = begin
-  (Sys.isapple() && !isempty(w.glfw)) || return w
+  (Sys.isapple() && isopen(w)) || return w
+  backend_name() === :macos && return w
   win = nswindow(w)
   with_pool() do
     class = ccall((:object_getClass, libobjc), Ptr{Cvoid}, (Ptr{Cvoid},), msg(win, "contentView"))
@@ -713,6 +706,55 @@ swap_drop!(class) = begin
   true
 end
 
+"True when the pasteboard `board` holds any non-file data listed in `DROPPED_DATA`"
+has_dropped_data(board) = any(((kind, _),) -> holds(board, kind), DROPPED_DATA)
+
+"The UTI strings accepted by `NSFilePromiseReceiver`"
+promise_drag_types() = with_pool() do
+  out = String[]
+  arr = msg(cls("NSFilePromiseReceiver"), "readableDraggedTypes")
+  arr == C_NULL && return out
+  n = Int(get_value(UInt, arr, "count"))
+  for i in 0:n-1
+    item = ccall((:objc_msgSend, libobjc), Ptr{Cvoid}, (Ptr{Cvoid}, Ptr{Cvoid}, UInt), arr, sel("objectAtIndex:"), UInt(i))
+    item == C_NULL || push!(out, jstring(item))
+  end
+  out
+end
+
+"Native macOS drag-enter handler installed via `MiniFB.set_drag_handler!`"
+native_drag_enter(win::Ptr{Cvoid}, sender::Ptr{Cvoid}) = with_pool() do
+  board = msg(sender, "draggingPasteboard")
+  board == C_NULL && return UInt64(0)
+  ref = get(dropped, win, nothing)
+  w = ref === nothing ? nothing : ref.value
+  if w !== nothing && (promises(board) != C_NULL || has_dropped_data(board))
+    return UInt64(copy_operation)
+  end
+  holds(board, "public.file-url") ? UInt64(copy_operation) : UInt64(0)
+end
+
+"Native macOS drop handler installed via `MiniFB.set_drag_handler!`; returns `false` for normal Finder file URLs"
+native_drag_drop(win::Ptr{Cvoid}, sender::Ptr{Cvoid}) = begin
+  try
+    ref = get(dropped, win, nothing)
+    w = ref === nothing ? nothing : ref.value
+    w === nothing && return false
+    board = msg(sender, "draggingPasteboard")
+    board == C_NULL && return false
+    with_pool(() -> take_promises!(w, board, cursor_pos(w))) && return true
+    path = with_pool(() -> dropped_file(board))
+    if path !== nothing
+      stale!(w)
+      invokelatest(onfiledrop, w, [path])
+      return true
+    end
+  catch err
+    @error "Couldn't take what was dropped on the window" exception=(err, catch_backtrace())
+  end
+  false
+end
+
 """
 Have the window take a drop that holds data and no file, like a contact from
 the Contacts app, or a file that an app promises, like a photo from Photos.
@@ -720,40 +762,26 @@ the Contacts app, or a file that an app promises, like a photo from Photos.
 file that the app wrote. Call it once the window is open.
 """
 watch_drops!(w::AbstractWindow) = begin
-  (Sys.isapple() && !isempty(w.glfw)) || return w
+  (Sys.isapple() && isopen(w)) || return w
   win = nswindow(w)
-  with_pool() do
-    view = msg(win, "contentView")
-    swap_drop!(ccall((:object_getClass, libobjc), Ptr{Cvoid}, (Ptr{Cvoid},), view)) || return
-    # The view takes what it took before, these kinds of data, and promises of files
-    kinds = msg(cls("NSMutableArray"), "arrayWithArray:", msg(view, "registeredDraggedTypes"))
-    foreach(((kind, _),) -> msg(kinds, "addObject:", nsstring(kind)), DROPPED_DATA)
-    msg(kinds, "addObjectsFromArray:", msg(cls("NSFilePromiseReceiver"), "readableDraggedTypes"))
-    msg(view, "registerForDraggedTypes:", kinds)
+  if backend_name() === :macos
+    types = vcat(String[kind for (kind, _) in DROPPED_DATA], promise_drag_types())
+    register_drag_types!(w, types)
+    set_drag_handler!(native_drag_enter, native_drag_drop)
+  else
+    with_pool() do
+      view = msg(win, "contentView")
+      swap_drop!(ccall((:object_getClass, libobjc), Ptr{Cvoid}, (Ptr{Cvoid},), view)) || return
+      # The view takes what it took before, these kinds of data, and promises of files
+      kinds = msg(cls("NSMutableArray"), "arrayWithArray:", msg(view, "registeredDraggedTypes"))
+      foreach(((kind, _),) -> msg(kinds, "addObject:", nsstring(kind)), DROPPED_DATA)
+      msg(kinds, "addObjectsFromArray:", msg(cls("NSFilePromiseReceiver"), "readableDraggedTypes"))
+      msg(view, "registerForDraggedTypes:", kinds)
+    end
   end
   filter!(p -> p.second.value !== nothing, dropped)   # windows that have gone
   dropped[win] = WeakRef(w)
   w
-end
-
-# --- a mouse wheel or a trackpad ---------------------------------------------------
-#
-# macOS says, with each scroll, if it came in small exact steps, as from a
-# trackpad, or in the whole steps of a mouse wheel. GLFW reads that but doesn't
-# pass it on. Its scroll callback runs while macOS handles the scroll, so the
-# event that the app handles now is that scroll.
-
-const scroll_wheel_event = UInt(22)   # NSEventTypeScrollWheel
-
-"""
-True when the scroll that's happening now came from a mouse wheel that turns in
-steps. False when it came from two fingers on a trackpad or on a Magic Mouse,
-which macOS gives in small exact steps. Call it while a scroll is handled, as
-from `onscroll`. On other systems, and with no scroll happening, it's false.
-"""
-scrolled_by_wheel() = Sys.isapple() && with_pool() do
-  event = msg(msg(cls("NSApplication"), "sharedApplication"), "currentEvent")
-  event != C_NULL && get_value(UInt, event, "type") == scroll_wheel_event && !get_value(Bool, event, "hasPreciseScrollingDeltas")
 end
 
 export fills_screen, fill_screen!, hide_titlebar!, place_window_buttons!, fade_window_buttons!, drag_window!, dark_mode, set_dark!, system_menu, onpinch, watch_pinch!, watch_swipes!, swipe_button, click_button!, watch_drops!, scrolled_by_wheel

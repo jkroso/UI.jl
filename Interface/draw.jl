@@ -1,11 +1,11 @@
 @use "github.com/jkroso/Prospects.jl" Field @def
 @use "github.com/jkroso/MiniFB.jl/skia"... SkiaFont font_metrics text_bounds sk_color invalidate_surface! with_fill_paint
 @use "github.com/jkroso/MiniFB.jl"... int KeyEvent flt onscroll onfiledrop on_time wake!
+@use "github.com/jkroso/MiniFB.jl" => MiniFB
 @use "github.com/jkroso/Font.jl" cap_height ["units" px absolute]
 @use GeometryBasics: Vec2
 @use Colors: @colorant_str, RGBA, Colorant, alpha, red, green, blue
 @use Skia
-@use GLFW
 @use "./abstract" edits epoch ambient timed! theme with_theme Theme describe Root UITree SemanticUI GeometricUI ConcreteUI WrapMode mixin! window_of scale same semantic_parent handled sized focus tabstop tabbed! skipping paint_key paint_bounds paint_dirty paint_key_pure
 @use "./Geometric"...
 @use "./Specific"... position!
@@ -2522,23 +2522,14 @@ end
 const pasteboard = Ref("")
 
 "The text on the system's clipboard"
-clipboard(w::AbstractWindow) = begin
-  isempty(w.glfw) && return pasteboard[]
-  try
-    text = ccall((:glfwGetClipboardString, GLFW.libglfw), Cstring, (GLFW.Window,), w.glfw[1])
-    text == C_NULL ? "" : unsafe_string(text)
-  catch e
-    e isa GLFW.GLFWError && e.code == GLFW.FORMAT_UNAVAILABLE && return ""
-    rethrow()
-  end
-end
+clipboard(w::AbstractWindow) = !isopen(w) ? pasteboard[] : MiniFB.clipboard(w)
 
 "Put `text` on the system's clipboard"
 clipboard!(w::AbstractWindow, text::AbstractString) = begin
-  if isempty(w.glfw)
+  if !isopen(w)
     pasteboard[] = String(text)
   else
-    ccall((:glfwSetClipboardString, GLFW.libglfw), Cvoid, (GLFW.Window, Cstring), w.glfw[1], String(text))
+    MiniFB.clipboard!(w, String(text))
   end
   nothing
 end
@@ -2596,37 +2587,37 @@ like `:pointer`, `:grab`, `:grabbing`, `:move`, `:ew`, `:ns`, `:ew_resize`, and
 """
 cursor(::SemanticUI) = nothing
 
-const cursor_shapes = Dict(
-  :arrow => GLFW.ARROW_CURSOR,
-  :hand => GLFW.HAND_CURSOR,
-  :pointer => GLFW.HAND_CURSOR,
-  :grab => GLFW.HAND_CURSOR,
-  :grabbing => GLFW.HAND_CURSOR,
-  :ibeam => GLFW.IBEAM_CURSOR,
-  :crosshair => GLFW.CROSSHAIR_CURSOR,
-  :resize_x => GLFW.HRESIZE_CURSOR,
-  :ew => GLFW.HRESIZE_CURSOR,
-  :ew_resize => GLFW.HRESIZE_CURSOR,
-  :resize_y => GLFW.VRESIZE_CURSOR,
-  :ns => GLFW.VRESIZE_CURSOR,
-  :ns_resize => GLFW.VRESIZE_CURSOR,
-  :resize_nwse => GLFW.RESIZE_NWSE_CURSOR,
-  :nwse_resize => GLFW.RESIZE_NWSE_CURSOR,
-  :resize_nesw => GLFW.RESIZE_NESW_CURSOR,
-  :nesw_resize => GLFW.RESIZE_NESW_CURSOR,
-  :resize_all => GLFW.RESIZE_ALL_CURSOR,
-  :move => GLFW.RESIZE_ALL_CURSOR,
-  :not_allowed => GLFW.NOT_ALLOWED_CURSOR,
+const cursor_shapes = Dict{Symbol,Symbol}(
+  :arrow => :arrow,
+  :hand => :hand,
+  :pointer => :hand,
+  :grab => :hand,
+  :grabbing => :hand,
+  :ibeam => :ibeam,
+  :crosshair => :crosshair,
+  :resize_x => :ew_resize,
+  :ew => :ew_resize,
+  :ew_resize => :ew_resize,
+  :resize_y => :ns_resize,
+  :ns => :ns_resize,
+  :ns_resize => :ns_resize,
+  :resize_nwse => :nwse_resize,
+  :nwse_resize => :nwse_resize,
+  :resize_nesw => :nesw_resize,
+  :nesw_resize => :nesw_resize,
+  :resize_all => :resize_all,
+  :move => :resize_all,
+  :not_allowed => :not_allowed,
 )
 const _cursor_shape = Dict{UInt, Symbol}()
 
-cursor_shape(shape::Symbol) = get(cursor_shapes, shape, GLFW.ARROW_CURSOR)
+cursor_shape(shape::Symbol) = get(cursor_shapes, shape, :arrow)
 
 set_cursor!(w::Window, shape::Symbol) = begin
   resolved = haskey(cursor_shapes, shape) ? shape : :arrow
   get(_cursor_shape, objectid(w), :arrow) == resolved && return
   _cursor_shape[objectid(w)] = resolved
-  isempty(w.glfw) || (w.cursor = cursor_shape(resolved))
+  isopen(w) && (w.cursor = cursor_shape(resolved))
 end
 
 # The windows that the mouse has left. `w.mouse` is still where it was last seen,
@@ -2660,7 +2651,7 @@ update_hover!(w::Window, scene::ConcreteRect, pos=w.mouse) = begin
   # A node that `describe` makes afresh on each frame is still the node it was
   length(chain) == length(old) && (isempty(chain) || same(chain[1], old[1])) && return false
   # The hover style changes the next frame, so make sure there is one
-  isempty(w.glfw) || wake!()
+  isopen(w) && wake!()
   true
 end
 
@@ -2786,12 +2777,12 @@ end_scroll_drag!(w::Window) = begin
 end
 
 """
-Read where the cursor is from GLFW. A click can arrive with no move before it,
+Read where the cursor is from the OS window. A click can arrive with no move before it,
 like the click that brings an inactive window to the front, so the last move
 event may be out of date.
 """
 sync_mouse!(w::Window) = begin
-  isempty(w.glfw) && return
+  !isopen(w) && return
   pos = cursor_pos(w)
   pos == w.mouse && return
   w.mouse = pos
@@ -2816,7 +2807,7 @@ onkey(w::Window, e) = begin
   route_key(w, e)
   # An open window is told what each key types. One that isn't open, as in a test, has no keyboard
   # to ask, so its keys type what they would on a US keyboard.
-  if isempty(w.glfw)
+  if !isopen(w)
     char = us_char(e, w)
     char === nothing || ontype(w, Typed(char, w))
   end

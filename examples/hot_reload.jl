@@ -34,7 +34,6 @@
 
 const started = time()
 using Kip, Logging
-import GLFW
 
 isempty(ARGS) && (println(stderr, "Give it an example to run: julia --project=. examples/hot_reload.jl examples/26_finder.jl"); exit(1))
 const entry = realpath(popfirst!(ARGS))
@@ -730,9 +729,6 @@ const shown = Base.IdSet{Any}()
 const place = Ref{Any}(nothing)
 const closed = Ref(0.0)
 
-const setters = (GLFW.SetKeyCallback, GLFW.SetMouseButtonCallback, GLFW.SetCursorPosCallback, GLFW.SetScrollCallback,
-                 GLFW.SetDropCallback, GLFW.SetFramebufferSizeCallback, GLFW.SetWindowSizeCallback, GLFW.SetWindowPosCallback)
-
 "Drop half-loaded Kip modules referenced in a failed dynamic load, and watch them for a fix"
 recover_dynamic_load!(e, bt) = begin
   err = e
@@ -758,7 +754,12 @@ end
 Catch the errors from the input handlers that MiniFB gave GLFW. An error would
 otherwise end the window's loop and close it.
 """
-guard_input!(w) =
+guard_input!(w) = begin
+  MiniFB.backend_name() === :glfw || return
+  isempty(w.glfw) && return
+  glfw = MiniFB.GLFWBackend.GLFW
+  setters = (glfw.SetKeyCallback, glfw.SetMouseButtonCallback, glfw.SetCursorPosCallback, glfw.SetScrollCallback,
+             glfw.SetDropCallback, glfw.SetFramebufferSizeCallback, glfw.SetWindowSizeCallback, glfw.SetWindowPosCallback)
   for set in setters
     inner = Ref{Any}(nothing)
     inner[] = set(w.glfw[1], (args...) -> begin
@@ -773,16 +774,17 @@ guard_input!(w) =
     end)
     inner[] === nothing && set(w.glfw[1], nothing)
   end
+end
 
 restart!() = begin
   restart[] = true
   # The app opens its first window again, so that's the one whose place is kept. A window that
   # the app opened later, like one for its settings, closes with it.
   for (i, w) in enumerate(copy(MiniFB.windows))
-    i == 1 && (place[] = (GLFW.GetWindowPos(w.glfw[1]), GLFW.GetWindowSize(w.glfw[1])))
+    i == 1 && (place[] = (w.position, w.size))
     close(w)
   end
-  GLFW.PostEmptyEvent()
+  MiniFB.wake!()
 end
 
 """
@@ -794,8 +796,8 @@ MiniFB.redraw(w::MiniFB.Window) = begin
     push!(shown, w)
     guard_input!(w)
     if place[] !== nothing
-      GLFW.SetWindowPos(w.glfw[1], place[][1]...)
-      GLFW.SetWindowSize(w.glfw[1], place[][2]...)
+      w.position = place[][1]
+      w.size = place[][2]
       place[] = nothing
       say("The window opened again in $(round(time() - closed[], digits=1)) s")
     end
@@ -849,7 +851,7 @@ Threads.@spawn :default while true
   nap(5)
   saved[] = true
   # Wakes the window's loop from its wait, so it draws a frame
-  GLFW.PostEmptyEvent()
+  MiniFB.wake!()
 end
 
 while true

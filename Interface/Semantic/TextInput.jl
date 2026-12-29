@@ -1,6 +1,6 @@
 @use "github.com/jkroso/Prospects.jl" @def @property
 @use "github.com/jkroso/MiniFB.jl/skia" SkiaFont rectangle line font_metrics text
-@use "github.com/jkroso/MiniFB.jl" Window Keys KeyPress MouseMove Typed onkey onmouse ontype int
+@use "github.com/jkroso/MiniFB.jl" Window Keys KeyPress MouseMove Typed onkey onmouse ontype int set_ime_rect!
 @use "github.com/jkroso/Font.jl" Font ["units" pt px]
 @use "github.com/jkroso/Units.jl" Length
 @use "../Geometric"...
@@ -450,9 +450,11 @@ draw(ctx, size, ui::ConcreteRect, input::TextInput) = begin
       x = ct.left + width_to(input, lo)
       rectangle(ctx, x, top, ct.left + width_to(input, hi) - x, bottom - top, background=RGBA(0.26, 0.52, 0.96, 0.3), border=0px)
     end
-    if focused(input) && caret_shows(input)
+    if focused(input)
       x = ct.left + (isempty(input.text) ? 0px : width_to(input, input.cursor))
-      line(ctx, Vec2{px}(x, top), Vec2{px}(x, bottom), 1.5px, ink(input))
+      w = window_of(input)
+      w !== nothing && isopen(w) && set_ime_rect!(w, clamp(x, view.left, view.left + view.width), top, 1px, bottom - top)
+      caret_shows(input) && line(ctx, Vec2{px}(x, top), Vec2{px}(x, bottom), 1.5px, ink(input))
     end
   end
 end

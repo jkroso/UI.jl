@@ -77,11 +77,10 @@
 # what view.jl, live.jl and script.jl leave out.
 
 @use "github.com/jkroso/Prospects.jl" @def
-@use "github.com/jkroso/MiniFB.jl" onkey onmouse ontype onscroll KeyPress KeyRelease MouseMove Typed Keys flt
+@use "github.com/jkroso/MiniFB.jl" onkey onmouse ontype onscroll KeyPress KeyRelease MouseMove Typed Keys flt lock_cursor! set_cursor_pos! is_focused
 @use "github.com/jkroso/Font.jl/units" px
 @use "../../main" padding background border shadow Shadow BorderSide BorderStyle Radius rgb pt mm px Container Box Stack Column Row Scroll ScrollbarMode scroll_into_view! Image Wedge Text TextAlign width height GrowType Alignment radius ConcreteRect SemanticUI describe window_of focus onblur handled draw rect clipboard clipboard! show_menu! cursor open_url redraw_in! MouseScroll Pinch with_clip onpinch
 @use Skia
-@use GLFW
 @use "./main" => Web
 @use "./live" => Live
 @use "./form" => Forms
@@ -1105,19 +1104,19 @@ in a browser. `b.locked` is where the hidden pointer is kept.
 lock!(b::Browser) = begin
   l, w = live(b), window_of(b)
   r = w === nothing ? nothing : rect(b)
-  glfw = w === nothing || isempty(w.glfw) ? nothing : w.glfw[1]
+  open = w !== nothing && isopen(w)
   wants = l !== nothing && Live.locked(l)
-  if wants && (!b.active || r === nothing || !focused(b) || (glfw !== nothing && GLFW.GetWindowAttrib(glfw, GLFW.FOCUSED) == 0))
+  if wants && (!b.active || r === nothing || !focused(b) || (open && !is_focused(w)))
     Live.unlock!(l)
     wants = false
   end
   if wants && b.locked === nothing
     b.locked = (r.left + r.width / 2, r.top + r.height / 2)
-    glfw === nothing || GLFW.SetInputMode(glfw, GLFW.CURSOR, GLFW.CURSOR_DISABLED)
+    open && lock_cursor!(w, true)
     keep!(b)
   elseif !wants && b.locked !== nothing
     b.locked = nothing
-    glfw === nothing || GLFW.SetInputMode(glfw, GLFW.CURSOR, GLFW.CURSOR_NORMAL)
+    open && lock_cursor!(w, false)
   end
   b
 end
@@ -1125,8 +1124,8 @@ end
 "Put the hidden pointer back where it's kept, so that the next move of the mouse says how far the mouse went from there"
 keep!(b::Browser) = begin
   w = window_of(b)
-  (b.locked === nothing || w === nothing || isempty(w.glfw)) && return b
-  GLFW.SetCursorPos(w.glfw[1], Float64(flt(b.locked[1])), Float64(flt(b.locked[2])))
+  (b.locked === nothing || w === nothing || !isopen(w)) && return b
+  set_cursor_pos!(w, Float64(flt(b.locked[1])), Float64(flt(b.locked[2])))
   b
 end
 
