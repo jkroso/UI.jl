@@ -243,6 +243,34 @@ end
   end
 end
 
+# A dot that's painted on each frame, at the side of a block that's as tall as the window
+@def mutable struct Pulse <: SemanticUI
+  beats::Int = 0
+end
+describe(::Pulse) = Box(width(20px), height(20px))
+draw(ctx, size, ui::ConcreteRect, p::Pulse) = rectangle(ctx, ui.left, ui.top, 20px, 20px, background=RGB((p.beats += 1; p.beats % 7) / 7, 0.5, 0.2), border=0px)
+
+@testset "A scroll paints only the part of a block that changes on its own" begin
+  scrolled(skip) = begin
+    page = Scroll(width(200px), height(200px), scrollbar=ScrollbarMode.never,
+      Column((Row(width(200px), height(400px), Alignment.Start, background(c), Text("Block $c", size=14px), Pulse()) for c in ("pink", "tan", "lightblue"))...))
+    w = Window(Box(width(220px), height(220px), background("white"), page), size=(220px, 220px))
+    skipping[] = skip
+    try
+      map((0px, 30px, 60px, 45px, 390px, 410px)) do at
+        page.state.offset = at
+        copy(frame(w)), frame_stats(w).scroll_blitted, frame_stats(w).dirty_area
+      end
+    finally
+      skipping[] = true
+    end
+  end
+  part, full = scrolled(true), scrolled(false)
+  @test all(i -> part[i][1] == full[i][1], eachindex(full))
+  @test all(i -> part[i][2] && part[i][3] < 0.3, (2, 3, 4, 6))
+  @test !part[5][2]        # nothing of the frame before is still in sight
+end
+
 # A menu or a tooltip over the page doesn't make the window paint all of itself on each frame
 @testset "Popups paint only what changed" begin
   "Draw a page as `steps` change it. Gives each frame's pixels, and the share of the window that each painted."

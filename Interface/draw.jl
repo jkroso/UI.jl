@@ -1750,6 +1750,27 @@ same_moved(prev::NodeSnap, cur::NodeSnap, dy::Float64, top::Float64, bot::Float6
   true
 end
 
+"""
+Add to `out` what has to be painted again of `cur`, which was `prev` before it
+moved down by `dy`. Where only a part of it looks different, like a button
+under the mouse or a ring that turns, that's the part and not all of `cur`.
+"""
+moved_dirty!(out::Vector{Rect4}, prev::NodeSnap, cur::NodeSnap, dy::Float64, top::Float64, bot::Float64) = begin
+  same_moved(prev, cur, dy, top, bot) && return out
+  if prev.rect[1] == cur.rect[1] && abs(prev.rect[2] + dy - cur.rect[2]) < 1e-3 && prev.rect[3] == cur.rect[3] && prev.rect[4] == cur.rect[4] &&
+     !prev.unseen && !cur.unseen && prev.self_sig == cur.self_sig && cur.custom_key !== :always && prev.custom_key == cur.custom_key &&
+     prev.scroll_info == cur.scroll_info && length(prev.children) == length(cur.children)
+    @inbounds for i in eachindex(cur.children)
+      moved_dirty!(out, prev.children[i], cur.children[i], dy, top, bot)
+    end
+  else
+    x, y, w, h = reach(prev)
+    w > 0.0 && h > 0.0 && push!(out, (x, y + dy, w, h))
+    push!(out, reach(cur))
+  end
+  out
+end
+
 "Attempt a pixel-exact vertical scroll-blit for a `Scroll` node whose offset changed by `dy`."
 try_scroll_blit!(dirty::Vector{Rect4}, scroll_blits::Union{Nothing,ScrollBlits},
                  prev::NodeSnap, cur::NodeSnap, cur_ui::ConcreteRect, clip::Rect4) = begin
@@ -1790,32 +1811,26 @@ try_scroll_blit!(dirty::Vector{Rect4}, scroll_blits::Union{Nothing,ScrollBlits},
   src_top, src_bot = ov_top - dy, ov_bot - dy
   c_kids = collect_scroll_items!(NodeSnap[], cs, ov_top, ov_bot)
   p_kids = collect_scroll_items!(NodeSnap[], ps, src_top, src_bot)
-  matched_h = 0.0
-  total_h = 0.0
   p_matched = falses(length(p_kids))
   j_hint = 1
   for ck in c_kids
-    cy0, cy1 = ck.rect[2], ck.rect[2] + ck.rect[4]
-    ih = max(0.0, min(cy1, ov_bot) - max(cy0, ov_top))
-    total_h += ih
-    target_y = cy0 - dy
-    found = false
-    if ck.rel_sig != UInt(0)
-      for idx in j_hint:length(p_kids)
-        pk = @inbounds p_kids[idx]
-        if same_moved(pk, ck, dy, ov_top, ov_bot)
-          found = true
-          @inbounds p_matched[idx] = true
-          j_hint = idx + 1
-          break
-        end
-        pk.rect[2] > target_y + 1.0 && break
+    target_y = ck.rect[2] - dy
+    pair = 0      # the item that was where `ck` is now, less the scroll
+    for idx in j_hint:length(p_kids)
+      pk = @inbounds p_kids[idx]
+      if same_moved(pk, ck, dy, ov_top, ov_bot)
+        pair = idx
+        break
       end
+      pair == 0 && pk.rect[1] == ck.rect[1] && abs(pk.rect[2] - target_y) < 1e-3 && (pair = idx)
+      pk.rect[2] > target_y + 1.0 && break
     end
-    if found
-      matched_h += ih
-    else
+    if pair == 0
       push!(extra_dirty, reach(ck))
+    else
+      moved_dirty!(extra_dirty, @inbounds(p_kids[pair]), ck, dy, ov_top, ov_bot)
+      @inbounds p_matched[pair] = true
+      j_hint = pair + 1
     end
   end
   # Also dirty shifted positions of any old overlap blocks that disappeared
@@ -1824,8 +1839,10 @@ try_scroll_blit!(dirty::Vector{Rect4}, scroll_blits::Union{Nothing,ScrollBlits},
     x, y, w, h = reach(@inbounds p_kids[idx])
     (w > 0.0 && h > 0.0) && push!(extra_dirty, (x, y + dy, w, h))
   end
-  # Require at least 40% of overlap height to match rigidly to justify a scroll-blit
-  (total_h == 0.0 || matched_h >= total_h * 0.4) || return false
+  # Moving the pixels has to save more than it costs
+  band = (vx, ov_top, vw, ov_h)
+  again = sum(r -> (c = intersect_rect(r, band); max(0.0, c[3]) * max(0.0, c[4])), extra_dirty; init=0.0)
+  again <= 0.6 * vw * ov_h || return false
   push!(scroll_blits, (cur_ui, (vx, vy, vw, vh, 0.0, dy)))
   # Scrollbar strip (whenever scrollbar was or is visible)
   if prev.scroll_info[4] || cur.scroll_info[4]

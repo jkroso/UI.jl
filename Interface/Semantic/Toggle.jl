@@ -4,7 +4,7 @@
 @use "github.com/jkroso/Font.jl" ["units" px]
 @use "../Geometric"...
 @use "../Specific"...
-@use "../abstract" SemanticUI describe theme scale handled integrate inputs
+@use "../abstract" SemanticUI describe theme scale handled integrate inputs paint_key
 @use "../draw" draw cursor
 @use Colors: @colorant_str
 
@@ -30,6 +30,9 @@ draw(ctx, size, ui::ConcreteRect, t::Toggle) = begin
   cx = t.on ? ui.left + ui.width - inset - 2r : ui.left + inset
   rounded_rectangle(ctx, cx, cy, 2r, 2r, r, background=theme(t).on_accent)
 end
+
+# The knob is all that `draw` adds, so the window paints the switch again only when that changes
+paint_key(t::Toggle, ui::ConcreteRect) = (t.on, theme(t).on_accent, scale(theme(t)))
 
 "Whether the switch is on"
 integrate(t::Toggle) = t.on

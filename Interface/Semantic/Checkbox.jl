@@ -5,7 +5,7 @@
 @use "github.com/jkroso/Font.jl" ["units" px]
 @use "../Geometric"...
 @use "../Specific"...
-@use "../abstract" SemanticUI describe add_child! theme scale handled integrate inputs sized
+@use "../abstract" SemanticUI describe add_child! theme scale handled integrate inputs sized paint_key
 @use "../draw" draw cursor
 @use Colors: @colorant_str, RGBA
 
@@ -65,6 +65,9 @@ draw(ctx, size, ui::ConcreteRect, c::Checkbox) = begin
   Skia.sk_paint_delete(paint)
   Skia.sk_path_delete(path)
 end
+
+# The tick is all that `draw` adds, so the window paints the box again only when that changes
+paint_key(c::Checkbox, ui::ConcreteRect) = (c.checked, theme(c).on_accent)
 
 "Whether the box is ticked"
 integrate(c::Checkbox) = c.checked
