@@ -6,6 +6,12 @@
 #     isurl("https://example.com/api")                      # true
 #     host("https://api.example.com:8443/v1")               # "api.example.com"
 #     site_name("https://www.GitHub.com/jkroso")            # "github.com"
+#
+# And the address of a file of this computer, both ways. A path on Windows has
+# a letter for its drive, and \ where an address has /.
+#
+#     file_url("/Users/sam/a b.html")                       # "file:///Users/sam/a%20b.html"
+#     file_path("file:///C:/Users/sam/a%20b.html")          # "C:\\Users\\sam\\a b.html" on Windows
 
 "The path `p` with each `.` and `..` of it worked out"
 normal(p) = begin
@@ -44,4 +50,27 @@ host(url) = (m = match(r"^https?://(?:[^@/?#]*@)?([^/?#:]+|\[[^\]]*\])"i, strip(
 site_name(url::AbstractString) = begin
   m = match(r"^[a-z][a-z0-9+.-]*://(?:[^/?#@]*@)?([^/?#:@]+)"i, url)
   m === nothing ? "" : String(replace(lowercase(m[1]), r"^www\." => ""))
+end
+
+"True when `text` is the whole path of a file: /Users/sam/a.html, or C:\\Users\\sam\\a.html on Windows"
+iswhole(text::AbstractString; windows::Bool=Sys.iswindows()) =
+  startswith(text, '/') || windows && occursin(r"^(?:[a-zA-Z]:[\\/]|\\\\[^\\])", text)
+
+"The `file://` address of the file at the whole path `path`"
+file_url(path::AbstractString; windows::Bool=Sys.iswindows()) = begin
+  p = replace(windows ? replace(path, '\\' => '/') : path, '%' => "%25", ' ' => "%20", '#' => "%23", '?' => "%3F")
+  # A folder of another computer, \\server\folder, has that computer's name where a web address has the site's
+  windows && startswith(p, "//") ? "file:" * p : "file://" * (startswith(p, '/') ? "" : "/") * p
+end
+
+"The path of the file of this computer that the `file://` address `url` names, or nothing for any other address"
+file_path(url::AbstractString; windows::Bool=Sys.iswindows()) = begin
+  m = match(r"^file://([^/?#]*)(/[^?#]*)"i, url)
+  m === nothing && return nothing
+  here = isempty(m[1]) || lowercase(m[1]) == "localhost"
+  here || windows || return nothing
+  # %C3%A9 is the two bytes of one é
+  p = replace(m[2], r"(?:%[0-9a-fA-F]{2})+" => codes -> String(hex2bytes(replace(codes, '%' => ""))))
+  windows || return p
+  (here ? "" : "\\\\" * m[1]) * replace(replace(p, r"^/(?=[a-zA-Z]:)" => ""), '/' => '\\')
 end

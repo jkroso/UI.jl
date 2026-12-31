@@ -55,6 +55,7 @@
 @use "./app_name" APP
 @use "./entities" latin LATIN_NAMES
 @use "./fetch" => Webfetch
+@use "./url" file_path iswhole
 
 "What came from an address: the bytes, the kind of file that the site says it is, and the address that it ended up at"
 struct Got
@@ -251,10 +252,21 @@ const KINDS = Dict("html" => "text/html", "htm" => "text/html", "css" => "text/c
 kind(path::AbstractString) = get(KINDS, lowercase(lstrip(splitext(first(split(path, r"[?#]", limit=2)))[2], '.')), "")
 
 "The path of the file on this computer that `address` names, or nothing for an address on the web"
-path(address::AbstractString) = begin
-  m = match(r"^file://(?:localhost)?(/[^?#]*)"i, address)
-  m !== nothing && return replace(String(m[1]), r"%([0-9a-fA-F]{2})" => s -> Char(parse(UInt8, s[2:3], base=16)))
-  startswith(address, '/') ? String(address) : nothing
+path(address::AbstractString) = something(file_path(address), iswhole(address) ? String(address) : nothing, Some(nothing))
+
+"The computer that shares the file at `path` on Windows, as in \\\\server\\folder\\a.html, or \"\" for a file of this one"
+sharer(path::AbstractString; windows::Bool=Sys.iswindows()) =
+  (m = windows ? match(r"^[\\/]{2}([^\\/]+)", path) : nothing; m === nothing ? "" : lowercase(m[1]))
+
+"""
+True when the page at the address `page` may have the file at `address`. Only
+a page that's a file has a file of this computer. A file of another computer
+is only for a page from that computer: Windows signs in there to read it, so
+an email with a picture there could learn who opened it.
+"""
+allowed(address::AbstractString, page::AbstractString) = begin
+  file, from = path(address), path(page)
+  file === nothing || from !== nothing && sharer(file) in ("", sharer(from))
 end
 
 "What the lines about a file say: its kind, its characters, the address that it ended up at, and which sites' scripts may read it"
@@ -496,7 +508,7 @@ end
 
 (L::Loader)(address::AbstractString, headers::Union{Nothing,AbstractVector{<:AbstractString}}=nothing, method::AbstractString="GET", body::Union{Nothing,AbstractString,Vector{UInt8}}=nothing) = begin
   f, page = L.files, L.page
-  (path(address) === nothing || path(page) !== nothing) || return nothing
+  allowed(address, page) || return nothing
   if headers === nothing && uppercase(String(method)) == "GET" && body === nothing
     key = bare(address)
     if !isempty(key) && !haskey(f.known, key)
@@ -531,7 +543,7 @@ page's scripts may read it, or this page's. A page that's a file of this
 computer reads the files of this computer.
 """
 readable(f::Files, address::AbstractString, page::AbstractString; headers::AbstractVector{<:AbstractString}=String[], method::AbstractString="GET", body::Union{Nothing,AbstractString,Vector{UInt8}}=nothing) = begin
-  path(address) !== nothing && return path(page) !== nothing
+  path(address) !== nothing && return allowed(address, page)
   from = origin(page)
   # A file that the site moved is from where it ended up
   got = file(f, address; headers, method, body)

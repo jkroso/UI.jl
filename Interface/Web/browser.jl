@@ -91,7 +91,7 @@
 @use "./select" => Select
 @use "./selection_shape" fill_joined
 @use "./dom" Element document attr text
-@use "./url" resolve
+@use "./url" resolve file_url iswhole
 
 const PATIENCE = 6.0   # seconds that a page waits for its sheets and its scripts before it shows without the ones that haven't come
 const SLACK = 4.0      # px that the mouse can move between going down and coming up, and still click
@@ -168,7 +168,7 @@ end
 # --- which page shows -----------------------------------------------------------------------
 
 "True for an address that the view shows itself: a page of the web, or a file of this computer"
-shows(address::AbstractString) = occursin(r"^(https?|file)://"i, address) || startswith(address, '/')
+shows(address::AbstractString) = occursin(r"^(https?|file)://"i, address) || iswhole(address)
 
 """
 The whole address that `words` mean when someone types them: `julialang.org`
@@ -179,7 +179,7 @@ whole(words::AbstractString) = begin
   t = String(strip(words))
   isempty(t) && return t
   startswith(t, '~') && (t = expanduser(t))
-  startswith(t, '/') && return "file://" * replace(t, '%' => "%25", ' ' => "%20", '#' => "%23", '?' => "%3F")
+  iswhole(t) && return file_url(t)
   if !shows(t)
     # A name with a colon and no // is the kind of address that another app opens: mailto:jake@example.com. A port is a number.
     occursin(r"^[a-z][a-z0-9+.-]*:(?!\d)"i, t) && return t
@@ -254,7 +254,7 @@ view has one, and the view shows nothing new itself.
 follow!(b::Browser, address::AbstractString) = begin
   to = String(strip(address))
   (isempty(to) || startswith(lowercase(to), "javascript:")) && return b
-  (Fetch.path(to) !== nothing && Fetch.path(b.shown) === nothing) && return b
+  Fetch.allowed(to, b.shown) || return b
   i = findfirst('#', to)
   if i !== nothing && Fetch.bare(to) == Fetch.bare(b.shown)
     name = to[nextind(to, i):end]

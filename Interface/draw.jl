@@ -2817,7 +2817,13 @@ open_url(url::AbstractString) = begin
   if Sys.iswindows()
     # Windows itself takes any address. Its `cmd` would cut one at an &, and run what comes after as a command.
     wide(s) = push!(transcode(UInt16, String(s)), 0x0000)
-    @ccall "shell32".ShellExecuteW(C_NULL::Ptr{Cvoid}, wide("open")::Ptr{UInt16}, wide(url)::Ptr{UInt16}, C_NULL::Ptr{UInt16}, C_NULL::Ptr{UInt16}, 1::Cint)::Ptr{Cvoid}
+    # The call can last as long as a window of Windows's own does, like its list of apps to choose from. So it has a
+    # thread of its own, and the app's window goes on. The programs that Windows asks need COM on that thread.
+    Threads.@spawn begin
+      ready = @ccall "ole32".CoInitializeEx(C_NULL::Ptr{Cvoid}, 6::UInt32)::Int32
+      @ccall gc_safe=true "shell32".ShellExecuteW(C_NULL::Ptr{Cvoid}, wide("open")::Ptr{UInt16}, wide(url)::Ptr{UInt16}, C_NULL::Ptr{UInt16}, C_NULL::Ptr{UInt16}, 1::Cint)::Ptr{Cvoid}
+      ready >= 0 && @ccall "ole32".CoUninitialize()::Cvoid
+    end
     return nothing
   end
   cmd = Sys.isapple() ? `open $url` : `xdg-open $url`
