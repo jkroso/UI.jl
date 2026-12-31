@@ -2,11 +2,12 @@
 @use "github.com/jkroso/Prospects.jl" @def
 @use "github.com/jkroso/Font.jl/units" px
 @use "github.com/jkroso/MiniFB.jl" Window MouseMove onmouse onscroll
-@use "github.com/jkroso/MiniFB.jl/skia" rectangle
+@use "github.com/jkroso/MiniFB.jl/skia" rectangle copy_sampling
 @use Colors: RGB, RGBA
+@use Skia
 @use GeometryBasics: Vec2
 @use Random: Xoshiro
-@use "./abstract" SemanticUI WrapMode TextAlign describe inputs reuse! skipping paint_key paint_dirty add_child! detach! mixin!
+@use "./abstract" SemanticUI WrapMode TextAlign describe inputs reuse! skipping paint_key paint_bounds paint_dirty reads_under add_child! detach! mixin!
 @use "./Geometric"...
 @use "./Specific" ConcreteRect
 @use "./draw" frame draw scene frame_stats popup! popups close_popup!
@@ -111,6 +112,55 @@ draw(ctx, size, ui::ConcreteRect, b::BlinkBox) = b.on && rectangle(ctx, ui.left 
   p_on = copy(frame(w))
   @test frame_stats(w).dirty_rects == 1 && frame_stats(w).dirty_area < 0.1
   @test p_on == full_frame(w)
+end
+
+# A lens that shows what's 10px above it. It paints at the foot of the window, wherever its own box is.
+@def mutable struct Periscope <: SemanticUI
+  painted::Int = 0
+end
+describe(::Periscope) = Box(width(1px), height(1px))
+paint_bounds(::Periscope, ui::ConcreteRect) = (20.0, 140.0, 100.0, 40.0)
+paint_key(::Periscope, ::ConcreteRect) = nothing
+reads_under(::Periscope) = 10
+draw(ctx, size, ui::ConcreteRect, s::Periscope) = begin
+  s.painted += 1
+  surface = Skia.sk_canvas_get_surface(ctx)
+  image = Skia.sk_surface_make_image_snapshot(surface)
+  from, to = Ref(Skia.sk_rect_t(20, 130, 120, 170)), Ref(Skia.sk_rect_t(20, 140, 120, 180))
+  Skia.sk_canvas_draw_image_rect(ctx, image, from, to, copy_sampling, C_NULL, Skia.SRC_RECT_CONSTRAINT_FAST)
+  Skia.sk_image_unref(image)
+end
+
+@def mutable struct ScopeApp <: SemanticUI
+  colours::Vector{RGB{Float64}} = [RGB(0.9, 0.9, i / 10) for i in 1:10]
+  scope::Periscope = Periscope()
+end
+describe(a::ScopeApp) =
+  Stack(width(grow=GrowType.Grow), height(grow=GrowType.Grow), Alignment.Start,
+    Column(width(grow=GrowType.Grow), [Box(width(grow=GrowType.Grow), height(20px), background(c)) for c in a.colours]...),
+    a.scope)
+
+@testset "What reads the pixels under it is painted again when they are, and only then" begin
+  app = ScopeApp()
+  w = Window(app, size=(200px, 200px))
+  frame(w); frame(w)
+  n = app.scope.painted
+  frame(w)
+  @test app.scope.painted == n && frame_stats(w).dirty_rects == 0
+  # A row far from it changes
+  app.colours[2] = RGB(0.1, 0.2, 0.3)
+  shown = copy(frame(w))
+  @test app.scope.painted == n && frame_stats(w).dirty_area < 0.2
+  @test shown == full_frame(w)
+  # Then one that it reads, just above it, and one behind it
+  for i in (7, 8, 9)
+    frame(w)
+    n = app.scope.painted
+    app.colours[i] = RGB(0.8, 0.1, 0.1i)
+    shown = copy(frame(w))
+    @test app.scope.painted == n + 1 && frame_stats(w).dirty_area < 0.5
+    @test shown == full_frame(w)
+  end
 end
 
 # A window that paints only what changed shows exactly what one that paints everything does. Make the

@@ -6,7 +6,7 @@
 @use GeometryBasics: Vec2
 @use Colors: @colorant_str, RGBA, Colorant, alpha, red, green, blue
 @use Skia
-@use "./abstract" edits epoch ambient timed! theme with_theme Theme describe Root UITree SemanticUI GeometricUI ConcreteUI WrapMode mixin! window_of scale same semantic_parent handled sized focus tabstop tabbed! skipping paint_key paint_bounds paint_dirty paint_key_pure
+@use "./abstract" edits epoch ambient timed! theme with_theme Theme describe Root UITree SemanticUI GeometricUI ConcreteUI WrapMode mixin! window_of scale same semantic_parent handled sized focus tabstop tabbed! skipping paint_key paint_bounds paint_dirty paint_key_pure reads_under
 @use "./Geometric"...
 @use "./Specific"... position! shadow_reach paint_reach
 @use "./fonts" skia_font
@@ -1569,8 +1569,23 @@ snap_node(ui::ConcreteText, clip::Rect4, win::Rect4, prev_cache::SnapCache, next
   cull && out_of_sight(ui, r, clip) ? (snap_unseen(r), false, false) : snap_text(ui, clip)
 end
 
-snap_node(ui::ConcreteRect, clip::Rect4, win::Rect4, prev_cache::SnapCache, next_cache::SnapCache, dyn::Vector{DynamicNode}, cull::Bool) = begin
-  from = ui.from
+"""
+Call `f` with the container `from`, once its kind is known. Its border, its shadow and the like
+are then read in place. Without that each read makes a copy on the heap, and a frame reads them
+all. The usual kinds are tried in turn, so what else `f` hands on isn't copied for the call either.
+"""
+macro by_kind(from, f)
+  c, body = f.args[1], f.args[2]
+  known = foldr((:Box, :Row, :Column, :Stack, :Scroll), init=body) do T, rest
+    Expr(:if, :($c isa $T), body, rest)
+  end
+  esc(:(let $c = $from; $known end))
+end
+
+snap_node(ui::ConcreteRect, clip::Rect4, win::Rect4, prev_cache::SnapCache, next_cache::SnapCache, dyn::Vector{DynamicNode}, cull::Bool) =
+  @by_kind(ui.from, from -> snap_rect(from, ui, clip, win, prev_cache, next_cache, dyn, cull))::Tuple{NodeSnap,Bool,Bool}
+
+snap_rect(from::Container, ui::ConcreteRect, clip::Rect4, win::Rect4, prev_cache::SnapCache, next_cache::SnapCache, dyn::Vector{DynamicNode}, cull::Bool) = begin
   has_above = from.above
   r = (Float64(flt(ui.left)), Float64(flt(ui.top)), Float64(flt(ui.width)), Float64(flt(ui.height)))
   cull && out_of_sight(ui, r, clip) && return (snap_unseen(r), false, false)
@@ -1583,9 +1598,14 @@ snap_node(ui::ConcreteRect, clip::Rect4, win::Rect4, prev_cache::SnapCache, next
   end
   has_transform = from.rotate != 0 || from.scale != 1
   cull &= !has_transform
-  sl, st, sr, sb = shadow_reach(ui)
+  sl, st, sr, sb = shadow_reach(from)
   raw_b = (r[1] - Float64(flt(sl)), r[2] - Float64(flt(st)),
            r[3] + Float64(flt(sl + sr)), r[4] + Float64(flt(st + sb)))
+  is_img, is_scroll = from isa Image, from isa Scroll
+  # True for a container that paints nothing of its own, whatever its custom `draw` paints
+  bare = !is_img && !is_scroll && !(from isa Wedge) && alpha(from.background.color) == 0 && isempty(from.shadow) &&
+         isempty(from.border.top) && isempty(from.border.right) &&
+         isempty(from.border.bottom) && isempty(from.border.left) && isempty(from.border.between)
   src = from.from
   custom_key = nothing
   node_has_custom = false
@@ -1601,7 +1621,7 @@ snap_node(ui::ConcreteRect, clip::Rect4, win::Rect4, prev_cache::SnapCache, next
       if pb !== nothing
         pb4 = (Float64(pb[1]), Float64(pb[2]), Float64(pb[3]), Float64(pb[4]))
         custom_pb = pb4
-        raw_b = (raw_b[3] > 0.0 && raw_b[4] > 0.0) ? union_rect(raw_b, pb4) : pb4
+        raw_b = !bare && raw_b[3] > 0.0 && raw_b[4] > 0.0 ? union_rect(raw_b, pb4) : pb4
       end
     end
   end
@@ -1609,7 +1629,6 @@ snap_node(ui::ConcreteRect, clip::Rect4, win::Rect4, prev_cache::SnapCache, next
   b = intersect_rect(raw_b, eff_clip)
   h = hash_container_style(from)
   node_cacheable = !node_has_custom && !has_above
-  is_img = from isa Image
   if is_img
     node_cacheable = false
     img = isempty(from.src) ? nothing : (has_image(from.src) || isfile(from.src) ? image_source(from.src) : nothing)
@@ -1618,7 +1637,6 @@ snap_node(ui::ConcreteRect, clip::Rect4, win::Rect4, prev_cache::SnapCache, next
     h = hash((from.inner, from.outer, from.start, from.sweep), h)
   end
   scroll_info = nothing
-  is_scroll = from isa Scroll
   if is_scroll
     node_cacheable = false
     vis = scrollbar_visible(from)
@@ -1655,11 +1673,7 @@ snap_node(ui::ConcreteRect, clip::Rect4, win::Rect4, prev_cache::SnapCache, next
   end
   tree_sig = has_always ? UInt(0) : (th == UInt(0) ? UInt(1) : th)
   rel_sig = has_always ? UInt(0) : (rh == UInt(0) ? UInt(1) : rh)
-  transparent = custom_key === nothing && !is_img && !(from isa Wedge) && !is_scroll &&
-                alpha(from.background.color) == 0 && isempty(from.shadow) &&
-                isempty(from.border.top) && isempty(from.border.right) &&
-                isempty(from.border.bottom) && isempty(from.border.left) && isempty(from.border.between)
-  snap = NodeSnap(b, r, h, tree_sig, rel_sig, transparent, node_cacheable, false, custom_key, scroll_info, kids)
+  snap = NodeSnap(b, r, h, tree_sig, rel_sig, bare && custom_key === nothing, node_cacheable, false, custom_key, scroll_info, kids)
   if node_has_custom
     push!(dyn, DynamicNode(DYN_CUSTOM, ui, snap, eff_clip, custom_pb))
   end
@@ -2228,7 +2242,7 @@ plan_paint!(window::AbstractWindow, id::UInt, size, scene::ConcreteRect, shown::
       end
       isempty(dirty) && return (dirty, nothing, prev.elements)
       (prev.has_above || prev.has_transform) && return (nothing, nothing, prev.elements)
-      return paint_regions(dirty, nothing, W, H, prev.elements)
+      return paint_regions(add_readers!(dirty, prev), nothing, W, H, prev.elements)
     end
   end
   prev_cache = prev === nothing ? _empty_snap_cache : prev.cache
@@ -2253,7 +2267,30 @@ plan_paint!(window::AbstractWindow, id::UInt, size, scene::ConcreteRect, shown::
     target_ui, raw_sb = scroll_blits[1]
     finalize_scroll_blit!(dirty, scene, cur_root, target_ui, raw_sb, win)
   end
-  paint_regions(dirty, sb, W, H, elems)
+  paint_regions(add_readers!(dirty, _snaps[id]), sb, W, H, elems)
+end
+
+"""
+Add to `dirty` all of each node that reads the pixels under it, like frosted glass, when
+something that it reads is painted again. The room round it that it reads goes with it, so that it
+reads what's under it and not what the last frame painted over that.
+"""
+add_readers!(dirty::Vector{Rect4}, snap::WindowSnap) = begin
+  isempty(dirty) && return dirty
+  areas = Rect4[]
+  collect_readers!(areas, snap.dynamic)
+  foreach(popup -> collect_readers!(areas, popup.dynamic), snap.popups)
+  # One that's added can be what another reads
+  while (i = findfirst(a -> any(r -> rects_overlap(r, a, 4.0), dirty), areas)) !== nothing
+    push!(dirty, popat!(areas, i))
+  end
+  dirty
+end
+
+collect_readers!(areas, dynamic) = for d in dynamic
+  d.kind == DYN_CUSTOM || continue
+  far = reads_under(d.ui.from.from)
+  far === nothing || push!(areas, intersect_rect(expand_rect(d.snap.bounds, Float64(far)), d.clip))
 end
 
 paint_regions(dirty, sb, W, H, elems) = begin
@@ -2305,7 +2342,7 @@ repaint!(window::Window, id::UInt) = begin
     requested!(dirty, popup.dynamic, asked)
     full |= !popup.plain && length(dirty) > n
   end
-  full && (dirty = nothing)
+  full ? (dirty = nothing) : add_readers!(dirty, snap)
   t = get(_tools, id, nothing)
   shown = Popup[p for p in popups(window) if p.scene !== nothing]
   pixels = drawing(window, scene; dirty=dirty, scroll_blit=nothing) do ctx, size, scene

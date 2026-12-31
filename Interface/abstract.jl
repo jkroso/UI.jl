@@ -296,6 +296,18 @@ repaint `ui`'s full bounds.
 paint_dirty(node, ui, prev, cur) = nothing
 
 """
+How far from what a node paints its custom `draw` reads the pixels that are already there, in px.
+It's `nothing` for a node that reads none, as most do. Frosted glass reads what's behind it, and as
+far round it as the blur spreads:
+
+    reads_under(glass::Glass) = 3glass.blur
+
+When something that near is painted again, all of the node is painted again too. So its `paint_key`
+needn't say how the pixels under it look.
+"""
+reads_under(node) = nothing
+
+"""
 True when `paint_key(node, ui)` depends only on `node`'s own memoized inputs and `ui`'s rect,
 so reused `ConcreteRect` subtrees containing `node` can hit `SnapCache` in O(1).
 """
@@ -345,13 +357,14 @@ const track_world = Ref(true)
 @inline memo_world() = track_world[] ? Base.get_world_counter() : UInt(epoch[])
 
 hash_inputs(mine, h::UInt) = hash(mine, h)
-hash_inputs(mine::Tuple, h::UInt) = begin
-  n = nfields(mine)
-  n <= 12 && return hash(mine, h)
-  @inbounds for i in 1:n
-    h = hash(getfield(mine, i), h)
+# `hash` of a tuple makes a copy of the rest of it for each thing in it that could be of several types.
+# This reads each thing where it is.
+@generated hash_inputs(mine::Tuple, h::UInt) = begin
+  steps = [:(h = hash_inputs(getfield(mine, $i), h)) for i in 1:fieldcount(mine)]
+  quote
+    $(steps...)
+    hash($(fieldcount(mine)), h)
   end
-  h
 end
 
 "A node's inputs as one number, or 0 for a node that's described on every frame"

@@ -5,7 +5,7 @@
 @use "github.com/jkroso/Font.jl" ["units" px pt]
 @use "../../Geometric"...
 @use "../../Specific" ConcreteRect
-@use "../../abstract" SemanticUI WrapMode describe theme sized scale Theme inputs handled focus window_of kept!
+@use "../../abstract" SemanticUI WrapMode describe theme sized scale Theme inputs paint_key handled focus window_of kept!
 @use "../../draw" draw redraw_in! ishovered cursor show_menu! show_tooltip! hide_tooltip! click_starts! click_ends!
 @use "../TextInput" TextInput
 @use "../Icon" Icon
@@ -528,20 +528,34 @@ show!(ctx, paint, t::Theme, u, s::Slice) = begin
   Skia.sk_path_delete(path)
 end
 
+"""
+Note where the picture of `m`, made for `ui`, is in the window, for the mouse to
+find its parts. In less room than the picture needs, all of it is drawn smaller.
+"""
+note_place!(m::Mermaid, ui::ConcreteRect) = begin
+  # The picture is the last thing in it, under its buttons when it has them
+  r = isempty(ui.children) ? ui : ui.children[end]
+  m.place = (Float64(r.left.value), Float64(r.top.value), Float64(flt(r.width) / flt(m.made[2].w)))
+end
+
+# A scroll moves the picture and doesn't draw it again, so this notes its place too. While it's changed, what's under
+# the mouse and what's typed show in it, and it's drawn on every frame.
+paint_key(m::Mermaid, ui::ConcreteRect) = begin
+  (m.made !== nothing && m.made[2] isa Picture && m.made[2].w > 0) || return nothing
+  note_place!(m, ui)
+  m.editing ? :always : (objectid(m.made[2]), theme(m), m.place[3])
+end
+
 draw(ctx, size, ui::ConcreteRect, m::Mermaid) = begin
   m.made === nothing && return
   made = m.made[2]
   (made isa Picture && made.w > 0) || return
   t, u = theme(m), m.made[1][3]
-  # The picture is the last thing in it, under its buttons when it has them
-  ui = isempty(ui.children) ? ui : ui.children[end]
   paint = Skia.sk_paint_new()
   Skia.sk_paint_set_antialias(paint, true)
   Skia.sk_canvas_save(ctx)
-  Skia.sk_canvas_translate(ctx, flt(ui.left), flt(ui.top))
-  # In less room than the picture needs, all of it is drawn smaller
-  k = flt(ui.width) / flt(made.w)
-  m.place = (Float64(ui.left.value), Float64(ui.top.value), Float64(k))
+  left, top, k = Float32.(note_place!(m, ui))
+  Skia.sk_canvas_translate(ctx, left, top)
   Skia.sk_canvas_scale(ctx, k, k)
   # The words of the part that are being typed are drawn as they're typed, in their place.
   # A box that's too small for them is drawn bigger, in its own place among the rest.
