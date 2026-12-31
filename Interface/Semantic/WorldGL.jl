@@ -24,6 +24,7 @@
 # it draws.
 
 @use ModernGL...
+@use "github.com/jkroso/MiniFB.jl/context" => GLContext
 @use Skia
 @use "./World" World Shape Part Coat Place Vec Camera bounds
 
@@ -34,13 +35,13 @@ const OPENGL = "/System/Library/Frameworks/OpenGL.framework/OpenGL"
 glVertexAttrib3f(i, x, y, z) = if Sys.isapple()
   ccall((:glVertexAttrib3f, OPENGL), Cvoid, (GLuint, GLfloat, GLfloat, GLfloat), i, x, y, z)
 else
-  p = ModernGL.getprocaddress("glVertexAttrib3f")
+  p = GLContext.proc(:glVertexAttrib3f)
   p == C_NULL || ccall(p, Cvoid, (GLuint, GLfloat, GLfloat, GLfloat), i, x, y, z)
 end
 glVertexAttrib4f(i, x, y, z, w) = if Sys.isapple()
   ccall((:glVertexAttrib4f, OPENGL), Cvoid, (GLuint, GLfloat, GLfloat, GLfloat, GLfloat), i, x, y, z, w)
 else
-  p = ModernGL.getprocaddress("glVertexAttrib4f")
+  p = GLContext.proc(:glVertexAttrib4f)
   p == C_NULL || ccall(p, Cvoid, (GLuint, GLfloat, GLfloat, GLfloat, GLfloat), i, x, y, z, w)
 end
 
@@ -718,6 +719,7 @@ void main() {
 
 compile(kind, source) = begin
   s = glCreateShader(kind)
+  source = GLContext.glsl(source)
   GC.@preserve source begin
     p = Ptr{GLchar}[pointer(source)]
     glShaderSource(s, 1, p, C_NULL)

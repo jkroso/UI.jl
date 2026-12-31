@@ -13,6 +13,7 @@
 #   - single-pixel depth readback for orbit pivot & zoom-to-cursor picking
 
 @use ModernGL...
+@use "github.com/jkroso/MiniFB.jl/context" => GLContext
 @use "./GLTF" => GLTF
 
 const Vec = NTuple{3,Float32}
@@ -28,13 +29,13 @@ const OPENGL = "/System/Library/Frameworks/OpenGL.framework/OpenGL"
 glVertexAttrib2f(i, x, y) = if Sys.isapple()
   ccall((:glVertexAttrib2f, OPENGL), Cvoid, (GLuint, GLfloat, GLfloat), i, x, y)
 else
-  p = ModernGL.getprocaddress("glVertexAttrib2f")
+  p = GLContext.proc(:glVertexAttrib2f)
   p == C_NULL || ccall(p, Cvoid, (GLuint, GLfloat, GLfloat), i, x, y)
 end
 glVertexAttrib3f(i, x, y, z) = if Sys.isapple()
   ccall((:glVertexAttrib3f, OPENGL), Cvoid, (GLuint, GLfloat, GLfloat, GLfloat), i, x, y, z)
 else
-  p = ModernGL.getprocaddress("glVertexAttrib3f")
+  p = GLContext.proc(:glVertexAttrib3f)
   p == C_NULL || ccall(p, Cvoid, (GLuint, GLfloat, GLfloat, GLfloat), i, x, y, z)
 end
 
@@ -424,6 +425,7 @@ void main() {
 
 compile_shader(kind, source) = begin
   s = glCreateShader(kind)
+  source = GLContext.glsl(source)
   GC.@preserve source begin
     p = Ptr{GLchar}[pointer(source)]
     glShaderSource(s, 1, p, C_NULL)

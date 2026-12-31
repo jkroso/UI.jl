@@ -25,6 +25,7 @@
 # face is made from Core Text's font, so what's measured is what's drawn.
 
 @use Skia
+@use "github.com/jkroso/MiniFB.jl/skia" find_typeface
 @use Libdl: dlopen, dlsym
 
 mutable struct FontOwner
@@ -94,18 +95,21 @@ mgr() = begin
   manager[]
 end
 
-const SYSTEM = Sys.iswindows() ? "Segoe UI" : ".AppleSystemUIFont"
-# The fonts that Safari draws these names with (and Windows equivalents)
+const SYSTEM = Sys.iswindows() ? "Segoe UI" : Sys.isapple() ? ".AppleSystemUIFont" : "sans-serif"
+# The fonts that Safari draws these names with (and Windows equivalents). A Linux desktop has its own for the plain names.
 const GENERIC = Sys.iswindows() ?
   Dict("serif" => "Times New Roman", "sans-serif" => "Arial", "monospace" => "Consolas", "cursive" => "Comic Sans MS", "fantasy" => "Impact",
        "system-ui" => SYSTEM, "-apple-system" => SYSTEM, "blinkmacsystemfont" => SYSTEM,
        "ui-sans-serif" => SYSTEM, "ui-rounded" => SYSTEM, "ui-serif" => "Times New Roman", "ui-monospace" => "Consolas",
        "math" => "Cambria Math", "emoji" => "Segoe UI Emoji") :
+  !Sys.isapple() ?
+  Dict("cursive" => "sans-serif", "fantasy" => "sans-serif", "system-ui" => SYSTEM, "-apple-system" => SYSTEM, "blinkmacsystemfont" => SYSTEM,
+       "ui-sans-serif" => SYSTEM, "ui-rounded" => SYSTEM, "ui-serif" => "serif", "ui-monospace" => "monospace", "math" => "serif") :
   Dict("serif" => "Times", "sans-serif" => "Helvetica", "monospace" => "Courier", "cursive" => "Apple Chancery", "fantasy" => "Papyrus",
        "system-ui" => SYSTEM, "-apple-system" => SYSTEM, "blinkmacsystemfont" => SYSTEM,
        "ui-sans-serif" => SYSTEM, "ui-rounded" => SYSTEM, "ui-serif" => "Times", "ui-monospace" => "Menlo",
        "math" => "STIX Two Math", "emoji" => "Apple Color Emoji")
-const STANDARD = Sys.iswindows() ? "Times New Roman" : "Times"
+const STANDARD = Sys.iswindows() ? "Times New Roman" : Sys.isapple() ? "Times" : "serif"
 
 covers(f::WebFace, c::Char) = isempty(f.ranges) || any(r -> UInt32(c) in r, f.ranges)
 
@@ -231,7 +235,7 @@ face(name::String, weight::Int, italic::Bool, width::Real=100.0) = begin
     # A family that has no such face, which shouldn't happen, is drawn in the font that every system has
     found == C_NULL && name != STANDARD && (found = Skia.sk_fontmgr_match_family_style(mgr(), STANDARD, st))
     found == C_NULL && (found = Skia.sk_fontmgr_match_family_style(mgr(), "Arial", st))
-    found == C_NULL && (found = Skia.sk_fontmgr_match_family_style(mgr(), "", st))
+    found == C_NULL && (found = find_typeface(mgr(), STANDARD, st))
     Skia.sk_fontstyle_delete(st)
     width == 100 || found == C_NULL || (found = narrowed(found, name, weight, italic, width))
     found

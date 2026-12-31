@@ -36,7 +36,7 @@
 # the program. So `Context`, `evaluate` and `call` throw an error there.
 
 const LIB = Sys.isapple() ? "/System/Library/Frameworks/JavaScriptCore.framework/JavaScriptCore" :
-            Sys.iswindows() ? "JavaScriptCore.dll" : "libjavascriptcoregtk-4.1.so"
+            Sys.iswindows() ? "JavaScriptCore.dll" : "libjavascriptcoregtk-4.1.so.0"
 const AVAILABLE = Ref(false)
 const Handle = Ptr{Cvoid}   # a JSValueRef, a JSObjectRef, a JSStringRef or a JSContextRef
 
@@ -192,6 +192,13 @@ thread_stack() = if Sys.iswindows()
   lo, hi = Ref{UInt}(0), Ref{UInt}(0)
   ccall((:GetCurrentThreadStackLimits, "kernel32"), Cvoid, (Ref{UInt}, Ref{UInt}), lo, hi)
   (lo[], hi[])
+elseif Sys.islinux()
+  about = zeros(UInt8, 64)   # a pthread_attr_t, which has 56 bytes on Intel and 64 on ARM
+  ccall(:pthread_getattr_np, Cint, (Culong, Ptr{UInt8}), ccall(:pthread_self, Culong, ()), about)
+  low, size = Ref{Ptr{Cvoid}}(C_NULL), Ref{Csize_t}(0)
+  ccall(:pthread_attr_getstack, Cint, (Ptr{UInt8}, Ref{Ptr{Cvoid}}, Ref{Csize_t}), about, low, size)
+  ccall(:pthread_attr_destroy, Cint, (Ptr{UInt8},), about)
+  (UInt(low[]), UInt(low[]) + size[])
 else
   thread = ccall(:pthread_self, Ptr{Cvoid}, ())
   top = UInt(ccall(:pthread_get_stackaddr_np, Ptr{Cvoid}, (Ptr{Cvoid},), thread))
@@ -582,6 +589,33 @@ load_windows_jsc() = begin
   Base.Libc.Libdl.dlopen_e(LIB) != C_NULL
 end
 
+"Load WebKitGTK's JavaScriptCore on Linux: the one that a built app has in its own folder, or else the system's"
+load_linux_jsc() = begin
+  own = joinpath(Sys.BINDIR, "..", "lib", "webkit", LIB)
+  # Calls name the library as `LIB`. The system gives them the one that's loaded already, since it has that name.
+  isfile(own) && Base.Libc.Libdl.dlopen_e(own) != C_NULL && return true
+  Base.Libc.Libdl.dlopen_e(LIB) != C_NULL
+end
+
+"""
+Have JavaScriptCore halt a thread with signal 40, which nothing else uses. By
+default it takes signal 10 on Linux. Julia sends that one to its own threads, as
+when it profiles them, and the program would crash in JavaScriptCore.
+
+It reads the number from the environment as its lowest layer, WTF, starts. The
+layer above then reads each `JSC_*` variable as a setting, and prints an error
+for this one. So the lowest layer starts first, on its own.
+"""
+take_signal!() = begin
+  start = Base.Libc.Libdl.dlsym(Base.Libc.Libdl.dlopen(LIB), :_ZN3WTF10initializeEv; throw_error=false)
+  haskey(ENV, "JSC_SIGNAL_FOR_GC") && return nothing
+  ENV["JSC_SIGNAL_FOR_GC"] = "40"
+  start === nothing && return nothing
+  ccall(start, Cvoid, ())
+  delete!(ENV, "JSC_SIGNAL_FOR_GC")
+  nothing
+end
+
 "Set a `JSC_*` environment variable where both Julia and JavaScriptCore's C runtime (`getenv`) see it."
 set_jsc_env(k::String, v::String) = begin
   haskey(ENV, k) && return
@@ -610,8 +644,9 @@ __init__() = begin
   # underflows and JavaScriptCore aborts with out-of-memory. Collecting synchronously keeps scanning inside calls
   # where `guard` has already checked the stack.
   set_jsc_env("JSC_useConcurrentGC", "0")
-  ok = Sys.isapple() ? true : Sys.iswindows() ? load_windows_jsc() : Base.Libc.Libdl.dlopen_e(LIB) != C_NULL
+  ok = Sys.isapple() ? true : Sys.iswindows() ? load_windows_jsc() : load_linux_jsc()
   ok || return nothing
+  Sys.islinux() && take_signal!()
   lib = Base.Libc.Libdl.dlopen_e(LIB)
   if lib != C_NULL
     # Even with JSC_useConcurrentGC=0, JSC's Eden/Full GCActivityCallback run-loop timers call Heap::collectAsync,

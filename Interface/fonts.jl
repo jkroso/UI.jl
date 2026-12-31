@@ -1,4 +1,4 @@
-@use "github.com/jkroso/MiniFB.jl/skia" SkiaFont fontmgr
+@use "github.com/jkroso/MiniFB.jl/skia" SkiaFont fontmgr find_typeface
 @use "github.com/jkroso/MiniFB.jl" flt
 @use Fontconfig
 @use Skia
@@ -159,7 +159,7 @@ end
 "The installed typeface that Skia finds nearest to a family, weight and slant"
 match_typeface(family::String, weight::Integer, slant) = begin
   style = Skia.sk_fontstyle_new(Int32(weight), Int32(Skia.SK_FONT_STYLE_WIDTH_NORMAL), slant)
-  typeface = Skia.sk_fontmgr_match_family_style(fontmgr[], family, style)
+  typeface = find_typeface(fontmgr[], family, style)
   Skia.sk_fontstyle_delete(style)
   typeface
 end

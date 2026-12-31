@@ -1,5 +1,6 @@
 @use "github.com/jkroso/Prospects.jl" @def
 @use "github.com/jkroso/MiniFB.jl" Keys KeyPress MouseMove Typed onkey onmouse onscroll ontype flt lock_cursor! set_cursor_pos! is_focused
+@use "github.com/jkroso/MiniFB.jl/context" => GLContext
 @use "github.com/jkroso/MiniFB.jl/skia" gpus srgb text measure_text rounded_rectangle
 @use Skia
 @use "github.com/jkroso/Font.jl" ["units" px pt]
@@ -74,9 +75,8 @@
 # screen, like a test's, draws with the CPU. Then the view draws its world with
 # an OpenGL context of its own, and reads the pixels back.
 
-const CGL = "/System/Library/Frameworks/OpenGL.framework/OpenGL"
-current_context() = Sys.isapple() ? ccall((:CGLGetCurrentContext, CGL), Ptr{Cvoid}, ()) : C_NULL
-use_context(c) = Sys.isapple() ? ccall((:CGLSetCurrentContext, CGL), Int32, (Ptr{Cvoid},), c) : Int32(0)
+current_context() = GLContext.current()
+use_context(c) = GLContext.use(c)
 
 "Run `f` with the OpenGL context `c` as the current one, then make the one before current again"
 within(f, c) = begin
@@ -89,18 +89,8 @@ end
 
 const OWN = Ref{Ptr{Cvoid}}(C_NULL)
 
-"An OpenGL context of the views' own, for a window that draws with the CPU, or C_NULL when macOS can't make one"
-own_context() = begin
-  Sys.isapple() || return C_NULL
-  OWN[] == C_NULL || return OWN[]
-  attrs = Int32[99, 0x4100, 73, 96, 0]   # OpenGL 4.1, on the graphics card, which can be one that shows no screen
-  pix, n = Ref{Ptr{Cvoid}}(C_NULL), Ref{Int32}(0)
-  ccall((:CGLChoosePixelFormat, CGL), Int32, (Ptr{Int32}, Ref{Ptr{Cvoid}}, Ref{Int32}), attrs, pix, n) == 0 && pix[] != C_NULL || return C_NULL
-  ctx = Ref{Ptr{Cvoid}}(C_NULL)
-  ccall((:CGLCreateContext, CGL), Int32, (Ptr{Cvoid}, Ptr{Cvoid}, Ref{Ptr{Cvoid}}), pix[], C_NULL, ctx)
-  ccall((:CGLReleasePixelFormat, CGL), Cvoid, (Ptr{Cvoid},), pix[])
-  OWN[] = ctx[]
-end
+"An OpenGL context of the views' own, for a window that draws with the CPU, or C_NULL when the system can't make one"
+own_context() = OWN[] == C_NULL ? (OWN[] = GLContext.make()) : OWN[]
 
 @def mutable struct WorldView <: SemanticUI
   world::Any = ""                 # the World it shows, or a sentence that says why there isn't one

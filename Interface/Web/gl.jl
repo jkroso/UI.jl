@@ -2,9 +2,9 @@
 #
 #     start!(js; node, picture, board)    # once for each page: context.jl calls it
 #
-# Each context of a script is an OpenGL context of macOS, which draws off the
-# screen into a framebuffer of its own: the drawing buffer. macOS has OpenGL
-# 4.1, which it runs on Metal. That's close to OpenGL ES 3.0, which WebGL 2
+# Each context of a script is an OpenGL context, which draws off the screen into
+# a framebuffer of its own: the drawing buffer. macOS has OpenGL 4.1, which it
+# runs on Metal, and Windows and Linux are asked for the same. That's close to OpenGL ES 3.0, which WebGL 2
 # is, so most calls of a script are the same call of OpenGL. What differs:
 #
 # - A shader of WebGL is written for OpenGL ES (`#version 300 es`, or no
@@ -25,6 +25,7 @@
 # Julia's call into the scripts ends: see `giveback!`.
 
 @use Skia
+@use "github.com/jkroso/MiniFB.jl/context" => GLContext
 @use "./app_name" APP
 @use "./jsc" Context evaluate Raw
 @use "./jsc" => JS
@@ -66,8 +67,6 @@ end
 const OURS = Set{Ptr{Cvoid}}()
 const BEFORE = Ref{Ptr{Cvoid}}(C_NULL)
 const ACTIVE = Ref{Ptr{Cvoid}}(C_NULL)
-const GL_LIB = Ref{Ptr{Cvoid}}(C_NULL)
-const GL_SYMS = Dict{Symbol,Ptr{Cvoid}}()
 # Each WebGL context by its number, which its script holds
 const SURFACES = Dict{Int,WeakRef}()
 const LAST = Ref(0)
@@ -75,13 +74,14 @@ const LAST = Ref(0)
 const GONE = Ptr{Cvoid}[]
 const GOING = Threads.SpinLock()
 
-glsym(name::Symbol) = get!(GL_SYMS, name) do
-  GL_LIB[] == C_NULL && (GL_LIB[] = Libc.Libdl.dlopen(GL))
-  Libc.Libdl.dlsym(GL_LIB[], name)
+glsym(name::Symbol) = GLContext.proc(name)
+"What `ccall` calls for the OpenGL function `name`: a Mac's own library, or the place that the graphics driver has it at"
+macro gl(name)
+  Sys.isapple() ? Expr(:tuple, QuoteNode(name), GL) : :(glsym($(QuoteNode(name))))
 end
 
-current() = ccall((:CGLGetCurrentContext, GL), Ptr{Cvoid}, ())
-setcurrent(c) = ccall((:CGLSetCurrentContext, GL), Int32, (Ptr{Cvoid},), c)
+current() = GLContext.current()
+setcurrent(c) = GLContext.use(c)
 
 "Make the OpenGL context of `s` the current one"
 use(s::Surface) = begin
@@ -98,7 +98,6 @@ end
 "Make current again the context that was current before a script's OpenGL context was, and destroy what's freed"
 giveback!() = begin
   ACTIVE[] = C_NULL
-  Sys.isapple() || return nothing
   current() in OURS && (setcurrent(BEFORE[]); BEFORE[] = C_NULL)
   if !isempty(GONE)
     lock(GOING)
@@ -107,7 +106,7 @@ giveback!() = begin
     unlock(GOING)
     for c in gone
       delete!(OURS, c)
-      ccall((:CGLDestroyContext, GL), Int32, (Ptr{Cvoid},), c)
+      GLContext.release!(c)
     end
   end
   filter!(p -> p.second.value !== nothing, SURFACES)
@@ -118,11 +117,11 @@ end
 made(f::Symbol) = (n = Ref{UInt32}(0); ccall(glsym(f), Cvoid, (Int32, Ref{UInt32}), 1, n); n[])
 
 "Bind a framebuffer, as OpenGL knows it, to `target`"
-bindfb(target, fb) = ccall((:glBindFramebuffer, GL), Cvoid, (UInt32, UInt32), target, fb)
+bindfb(target, fb) = ccall(@gl(glBindFramebuffer), Cvoid, (UInt32, UInt32), target, fb)
 "The framebuffer that the script's `fb` is: the drawing buffer for 0"
 actual(s::Surface, fb) = fb == 0 ? (s.samples > 0 ? s.msfbo : s.fbo) : UInt32(fb)
-geti(pname) = (v = Ref{Int32}(0); ccall((:glGetIntegerv, GL), Cvoid, (UInt32, Ref{Int32}), pname, v); v[])
-enabled(cap) = ccall((:glIsEnabled, GL), UInt8, (UInt32,), cap) != 0
+geti(pname) = (v = Ref{Int32}(0); ccall(@gl(glGetIntegerv), Cvoid, (UInt32, Ref{Int32}), pname, v); v[])
+enabled(cap) = ccall(@gl(glIsEnabled), UInt8, (UInt32,), cap) != 0
 
 const FRAMEBUFFER, DRAW_FRAMEBUFFER, READ_FRAMEBUFFER, RENDERBUFFER = 0x8D40, 0x8CA9, 0x8CA8, 0x8D41
 const SCISSOR_TEST, RASTERIZER_DISCARD = 0x0C11, 0x8C89
@@ -135,24 +134,24 @@ set comes back after.
 plainly(f) = begin
   scissor, discard = enabled(SCISSOR_TEST), enabled(RASTERIZER_DISCARD)
   mask = zeros(UInt8, 4)
-  ccall((:glGetBooleanv, GL), Cvoid, (UInt32, Ptr{UInt8}), 0x0C23, mask)
+  ccall(@gl(glGetBooleanv), Cvoid, (UInt32, Ptr{UInt8}), 0x0C23, mask)
   depth = Ref{UInt8}(0)
-  ccall((:glGetBooleanv, GL), Cvoid, (UInt32, Ref{UInt8}), 0x0B72, depth)
+  ccall(@gl(glGetBooleanv), Cvoid, (UInt32, Ref{UInt8}), 0x0B72, depth)
   front, back = geti(0x0B98), geti(0x8CA5)
-  scissor && ccall((:glDisable, GL), Cvoid, (UInt32,), SCISSOR_TEST)
-  discard && ccall((:glDisable, GL), Cvoid, (UInt32,), RASTERIZER_DISCARD)
-  ccall((:glColorMask, GL), Cvoid, (UInt8, UInt8, UInt8, UInt8), 1, 1, 1, 1)
-  ccall((:glDepthMask, GL), Cvoid, (UInt8,), 1)
-  ccall((:glStencilMask, GL), Cvoid, (UInt32,), 0xffffffff)
+  scissor && ccall(@gl(glDisable), Cvoid, (UInt32,), SCISSOR_TEST)
+  discard && ccall(@gl(glDisable), Cvoid, (UInt32,), RASTERIZER_DISCARD)
+  ccall(@gl(glColorMask), Cvoid, (UInt8, UInt8, UInt8, UInt8), 1, 1, 1, 1)
+  ccall(@gl(glDepthMask), Cvoid, (UInt8,), 1)
+  ccall(@gl(glStencilMask), Cvoid, (UInt32,), 0xffffffff)
   try
     f()
   finally
-    scissor && ccall((:glEnable, GL), Cvoid, (UInt32,), SCISSOR_TEST)
-    discard && ccall((:glEnable, GL), Cvoid, (UInt32,), RASTERIZER_DISCARD)
-    ccall((:glColorMask, GL), Cvoid, (UInt8, UInt8, UInt8, UInt8), mask[1], mask[2], mask[3], mask[4])
-    ccall((:glDepthMask, GL), Cvoid, (UInt8,), depth[])
-    ccall((:glStencilMaskSeparate, GL), Cvoid, (UInt32, UInt32), 0x0404, UInt32(reinterpret(UInt32, front)))
-    ccall((:glStencilMaskSeparate, GL), Cvoid, (UInt32, UInt32), 0x0405, UInt32(reinterpret(UInt32, back)))
+    scissor && ccall(@gl(glEnable), Cvoid, (UInt32,), SCISSOR_TEST)
+    discard && ccall(@gl(glEnable), Cvoid, (UInt32,), RASTERIZER_DISCARD)
+    ccall(@gl(glColorMask), Cvoid, (UInt8, UInt8, UInt8, UInt8), mask[1], mask[2], mask[3], mask[4])
+    ccall(@gl(glDepthMask), Cvoid, (UInt8,), depth[])
+    ccall(@gl(glStencilMaskSeparate), Cvoid, (UInt32, UInt32), 0x0404, UInt32(reinterpret(UInt32, front)))
+    ccall(@gl(glStencilMaskSeparate), Cvoid, (UInt32, UInt32), 0x0405, UInt32(reinterpret(UInt32, back)))
   end
 end
 
@@ -163,11 +162,11 @@ size!(s::Surface, wide, high) = begin
   colour = s.alpha ? 0x8058 : 0x8051        # RGBA8 or RGB8
   holds = s.depth || s.stencil
   rb(name, format, samples) = begin
-    ccall((:glBindRenderbuffer, GL), Cvoid, (UInt32, UInt32), RENDERBUFFER, name)
-    samples > 0 ? ccall((:glRenderbufferStorageMultisample, GL), Cvoid, (UInt32, Int32, UInt32, Int32, Int32), RENDERBUFFER, samples, format, s.wide, s.high) :
-                  ccall((:glRenderbufferStorage, GL), Cvoid, (UInt32, UInt32, Int32, Int32), RENDERBUFFER, format, s.wide, s.high)
+    ccall(@gl(glBindRenderbuffer), Cvoid, (UInt32, UInt32), RENDERBUFFER, name)
+    samples > 0 ? ccall(@gl(glRenderbufferStorageMultisample), Cvoid, (UInt32, Int32, UInt32, Int32, Int32), RENDERBUFFER, samples, format, s.wide, s.high) :
+                  ccall(@gl(glRenderbufferStorage), Cvoid, (UInt32, UInt32, Int32, Int32), RENDERBUFFER, format, s.wide, s.high)
   end
-  attach(fb, name, point) = (bindfb(FRAMEBUFFER, fb); ccall((:glFramebufferRenderbuffer, GL), Cvoid, (UInt32, UInt32, UInt32, UInt32), FRAMEBUFFER, point, RENDERBUFFER, name))
+  attach(fb, name, point) = (bindfb(FRAMEBUFFER, fb); ccall(@gl(glFramebufferRenderbuffer), Cvoid, (UInt32, UInt32, UInt32, UInt32), FRAMEBUFFER, point, RENDERBUFFER, name))
   s.fbo == 0 && (s.fbo = made(:glGenFramebuffers); s.colour = made(:glGenRenderbuffers))
   rb(s.colour, colour, 0)
   attach(s.fbo, s.colour, 0x8CE0)
@@ -186,11 +185,11 @@ size!(s::Surface, wide, high) = begin
     for fb in (s.fbo, s.msfbo)
       fb == 0 && continue
       bindfb(FRAMEBUFFER, fb)
-      ccall((:glClearBufferfv, GL), Cvoid, (UInt32, Int32, Ptr{Float32}), 0x1800, 0, Float32[0, 0, 0, 0])
-      holds && ccall((:glClearBufferfi, GL), Cvoid, (UInt32, Int32, Float32, Int32), 0x84F9, 0, 1f0, 0)
+      ccall(@gl(glClearBufferfv), Cvoid, (UInt32, Int32, Ptr{Float32}), 0x1800, 0, Float32[0, 0, 0, 0])
+      holds && ccall(@gl(glClearBufferfi), Cvoid, (UInt32, Int32, Float32, Int32), 0x84F9, 0, 1f0, 0)
     end
   end
-  ccall((:glBindRenderbuffer, GL), Cvoid, (UInt32, UInt32), RENDERBUFFER, s.renderbuffer)
+  ccall(@gl(glBindRenderbuffer), Cvoid, (UInt32, UInt32), RENDERBUFFER, s.renderbuffer)
   bindfb(DRAW_FRAMEBUFFER, actual(s, s.draw))
   bindfb(READ_FRAMEBUFFER, actual(s, s.read))
   s.drawn = true
@@ -199,28 +198,23 @@ end
 
 """
 A WebGL context for the canvas whose surface is `board`, or nothing when
-macOS can't make one.
+the system can't make one.
 """
 surface(board; alpha=true, depth=true, stencil=false, antialias=true, premultiplied=true) = begin
-  attrs = Int32[99, 0x4100, 73, 96, 0]   # OpenGL 4.1, on the graphics card, which can be one that shows no screen
-  pix, n = Ref{Ptr{Cvoid}}(C_NULL), Ref{Int32}(0)
-  ccall((:CGLChoosePixelFormat, GL), Int32, (Ptr{Int32}, Ref{Ptr{Cvoid}}, Ref{Int32}), attrs, pix, n) == 0 && pix[] != C_NULL || return nothing
-  ctx = Ref{Ptr{Cvoid}}(C_NULL)
-  failed = ccall((:CGLCreateContext, GL), Int32, (Ptr{Cvoid}, Ptr{Cvoid}, Ref{Ptr{Cvoid}}), pix[], C_NULL, ctx)
-  ccall((:CGLReleasePixelFormat, GL), Cvoid, (Ptr{Cvoid},), pix[])
-  (failed == 0 && ctx[] != C_NULL) || return nothing
-  push!(OURS, ctx[])
-  s = Surface(ctx[], board, 0, 0, alpha, depth, stencil, antialias ? 4 : 0, premultiplied, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, false,
+  ctx = GLContext.make()
+  ctx == C_NULL && return nothing
+  push!(OURS, ctx)
+  s = Surface(ctx, board, 0, 0, alpha, depth, stencil, antialias ? 4 : 0, premultiplied, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, false,
               Dict{UInt32,Int32}(), false, 0)
   use(s)
   s.vao = made(:glGenVertexArrays)
-  ccall((:glBindVertexArray, GL), Cvoid, (UInt32,), s.vao)
+  ccall(@gl(glBindVertexArray), Cvoid, (UInt32,), s.vao)
   size!(s, board.wide, board.high)
-  ccall((:glViewport, GL), Cvoid, (Int32, Int32, Int32, Int32), 0, 0, s.wide, s.high)
-  ccall((:glScissor, GL), Cvoid, (Int32, Int32, Int32, Int32), 0, 0, s.wide, s.high)
+  ccall(@gl(glViewport), Cvoid, (Int32, Int32, Int32, Int32), 0, 0, s.wide, s.high)
+  ccall(@gl(glScissor), Cvoid, (Int32, Int32, Int32, Int32), 0, 0, s.wide, s.high)
   # A shader of WebGL sets gl_PointSize with nothing turned on, and the sides of a cube's texture join
-  ccall((:glEnable, GL), Cvoid, (UInt32,), 0x8642)   # PROGRAM_POINT_SIZE
-  ccall((:glEnable, GL), Cvoid, (UInt32,), 0x884F)   # TEXTURE_CUBE_MAP_SEAMLESS
+  ccall(@gl(glEnable), Cvoid, (UInt32,), 0x8642)   # PROGRAM_POINT_SIZE
+  ccall(@gl(glEnable), Cvoid, (UInt32,), 0x884F)   # TEXTURE_CUBE_MAP_SEAMLESS
   finalizer(s) do s
     lock(GOING)
     push!(GONE, s.cgl)
@@ -244,23 +238,23 @@ present!(s::Surface) = begin
     w, h = s.wide, s.high
     if s.samples > 0
       scissor = enabled(SCISSOR_TEST)
-      scissor && ccall((:glDisable, GL), Cvoid, (UInt32,), SCISSOR_TEST)
+      scissor && ccall(@gl(glDisable), Cvoid, (UInt32,), SCISSOR_TEST)
       bindfb(READ_FRAMEBUFFER, s.msfbo)
       bindfb(DRAW_FRAMEBUFFER, s.fbo)
-      ccall((:glBlitFramebuffer, GL), Cvoid, (Int32, Int32, Int32, Int32, Int32, Int32, Int32, Int32, UInt32, UInt32), 0, 0, w, h, 0, 0, w, h, 0x4000, 0x2600)
-      scissor && ccall((:glEnable, GL), Cvoid, (UInt32,), SCISSOR_TEST)
+      ccall(@gl(glBlitFramebuffer), Cvoid, (Int32, Int32, Int32, Int32, Int32, Int32, Int32, Int32, UInt32, UInt32), 0, 0, w, h, 0, 0, w, h, 0x4000, 0x2600)
+      scissor && ccall(@gl(glEnable), Cvoid, (UInt32,), SCISSOR_TEST)
     end
     bindfb(READ_FRAMEBUFFER, s.fbo)
     # What the script set of packing is put aside, so the pixels come in rows of their own
     packs = (0x88ED, 0x0D05, 0x0D02, 0x0D03, 0x0D04)   # PIXEL_PACK_BUFFER binding, PACK_ALIGNMENT, PACK_ROW_LENGTH, PACK_SKIP_ROWS, PACK_SKIP_PIXELS
     kept = map(geti, packs)
-    ccall((:glBindBuffer, GL), Cvoid, (UInt32, UInt32), 0x88EB, 0)
-    ccall((:glPixelStorei, GL), Cvoid, (UInt32, Int32), 0x0D05, 4)
-    foreach(p -> ccall((:glPixelStorei, GL), Cvoid, (UInt32, Int32), p, 0), packs[3:5])
-    GC.@preserve b ccall((:glReadPixels, GL), Cvoid, (Int32, Int32, Int32, Int32, UInt32, UInt32, Ptr{UInt8}), 0, 0, w, h, 0x1908, 0x1401, b.pixels)
-    ccall((:glBindBuffer, GL), Cvoid, (UInt32, UInt32), 0x88EB, kept[1])
+    ccall(@gl(glBindBuffer), Cvoid, (UInt32, UInt32), 0x88EB, 0)
+    ccall(@gl(glPixelStorei), Cvoid, (UInt32, Int32), 0x0D05, 4)
+    foreach(p -> ccall(@gl(glPixelStorei), Cvoid, (UInt32, Int32), p, 0), packs[3:5])
+    GC.@preserve b ccall(@gl(glReadPixels), Cvoid, (Int32, Int32, Int32, Int32, UInt32, UInt32, Ptr{UInt8}), 0, 0, w, h, 0x1908, 0x1401, b.pixels)
+    ccall(@gl(glBindBuffer), Cvoid, (UInt32, UInt32), 0x88EB, kept[1])
     for (p, v) in zip(packs[2:5], kept[2:5])
-      ccall((:glPixelStorei, GL), Cvoid, (UInt32, Int32), p, v)
+      ccall(@gl(glPixelStorei), Cvoid, (UInt32, Int32), p, v)
     end
     bindfb(DRAW_FRAMEBUFFER, actual(s, s.draw))
     bindfb(READ_FRAMEBUFFER, actual(s, s.read))
@@ -349,7 +343,7 @@ let types = Dict('u' => :UInt32, 'i' => :Int32, 'f' => :Float32, 'd' => :Float64
     NATIVES[name] = @eval (c, a) -> begin
       s = surface(c, a)
       use(s)
-      ccall(($(QuoteNode(fn)), GL), Cvoid, $sig, $(args...))
+      ccall(@gl($fn), Cvoid, $sig, $(args...))
       $(draws ? :(s.drawn = true) : nothing)
       nothing
     end
@@ -374,8 +368,8 @@ for (name, fn, each, matrix) in (("uniform1fv", :glUniform1fv, 1, false), ("unif
     m === nothing && return nothing
     count = m[2] ÷ (4 * $each)
     count == 0 && return nothing
-    $(matrix ? :(ccall(($(QuoteNode(fn)), GL), Cvoid, (Int32, Int32, UInt8, Ptr{UInt8}), i32(arg(c, a, 2)), count, UInt8(JS.flag(c, a[3])), m[1])) :
-               :(ccall(($(QuoteNode(fn)), GL), Cvoid, (Int32, Int32, Ptr{UInt8}), i32(arg(c, a, 2)), count, m[1])))
+    $(matrix ? :(ccall(@gl($fn), Cvoid, (Int32, Int32, UInt8, Ptr{UInt8}), i32(arg(c, a, 2)), count, UInt8(JS.flag(c, a[3])), m[1])) :
+               :(ccall(@gl($fn), Cvoid, (Int32, Int32, Ptr{UInt8}), i32(arg(c, a, 2)), count, m[1])))
     nothing
   end
 end
@@ -460,7 +454,7 @@ end
 
 "Read a texture's colours in the order `swizzle`, as LUMINANCE and ALPHA need"
 swizzle!(target, swizzle) = swizzle === nothing ||
-  ccall((:glTexParameteriv, GL), Cvoid, (UInt32, UInt32, Ptr{Int32}), target, 0x8E46, Int32[swizzle...])   # TEXTURE_SWIZZLE_RGBA
+  ccall(@gl(glTexParameteriv), Cvoid, (UInt32, UInt32, Ptr{Int32}), target, 0x8E46, Int32[swizzle...])   # TEXTURE_SWIZZLE_RGBA
 
 "How many bytes one pixel of `format` and `type` takes"
 pixel_bytes(format, type) = begin
@@ -510,18 +504,18 @@ here are read as they are. What the script set comes back after.
 """
 unpacked(f, s::Surface) = begin
   pbo = geti(0x88EF)   # PIXEL_UNPACK_BUFFER_BINDING
-  pbo == 0 || ccall((:glBindBuffer, GL), Cvoid, (UInt32, UInt32), 0x88EC, 0)
+  pbo == 0 || ccall(@gl(glBindBuffer), Cvoid, (UInt32, UInt32), 0x88EC, 0)
   plain = (0x0CF5 => 4, 0x0CF2 => 0, 0x0CF3 => 0, 0x0CF4 => 0, 0x806E => 0, 0x806D => 0)
   for (p, v) in plain
-    get(s.unpack, p, Int32(v)) == v || ccall((:glPixelStorei, GL), Cvoid, (UInt32, Int32), p, v)
+    get(s.unpack, p, Int32(v)) == v || ccall(@gl(glPixelStorei), Cvoid, (UInt32, Int32), p, v)
   end
   try
     f()
   finally
     for (p, v) in plain
-      get(s.unpack, p, Int32(v)) == v || ccall((:glPixelStorei, GL), Cvoid, (UInt32, Int32), p, s.unpack[p])
+      get(s.unpack, p, Int32(v)) == v || ccall(@gl(glPixelStorei), Cvoid, (UInt32, Int32), p, s.unpack[p])
     end
-    pbo == 0 || ccall((:glBindBuffer, GL), Cvoid, (UInt32, UInt32), 0x88EC, pbo)
+    pbo == 0 || ccall(@gl(glBindBuffer), Cvoid, (UInt32, UInt32), 0x88EC, pbo)
   end
 end
 
@@ -543,7 +537,7 @@ natives(js::Context; node, picture, board) = begin
   out = Dict{String,Any}(name => Raw(f) for (name, f) in NATIVES)
   out["app"] = APP[]
   raw(name, f) = (out[name] = Raw(f))
-  # A context for the canvas with the number `id`, with its attributes. Gives its number, or 0 when macOS can't make one.
+  # A context for the canvas with the number `id`, with its attributes. Gives its number, or 0 when the system can't make one.
   raw("make", (c, a) -> begin
     e = node(Int(arg(c, a, 1)))::Element
     b = board(e)
@@ -564,8 +558,8 @@ natives(js::Context; node, picture, board) = begin
     s = surface(c, a)
     use(s)
     kind = JS.text(c, a[2])
-    kind == "program" && return Int(ccall((:glCreateProgram, GL), UInt32, ()))
-    kind == "shader" && return Int(ccall((:glCreateShader, GL), UInt32, (UInt32,), u32(arg(c, a, 3))))
+    kind == "program" && return Int(ccall(@gl(glCreateProgram), UInt32, ()))
+    kind == "shader" && return Int(ccall(@gl(glCreateShader), UInt32, (UInt32,), u32(arg(c, a, 3))))
     Int(made(GENS[kind]))
   end)
   raw("delete", (c, a) -> begin
@@ -574,9 +568,9 @@ natives(js::Context; node, picture, board) = begin
     kind, name = JS.text(c, a[2]), u32(arg(c, a, 3))
     name == 0 && return nothing
     if kind == "program"
-      ccall((:glDeleteProgram, GL), Cvoid, (UInt32,), name)
+      ccall(@gl(glDeleteProgram), Cvoid, (UInt32,), name)
     elseif kind == "shader"
-      ccall((:glDeleteShader, GL), Cvoid, (UInt32,), name)
+      ccall(@gl(glDeleteShader), Cvoid, (UInt32,), name)
     else
       ccall(glsym(DELETES[kind]), Cvoid, (Int32, Ref{UInt32}), 1, Ref(name))
     end
@@ -585,7 +579,7 @@ natives(js::Context; node, picture, board) = begin
       s.draw == name && (s.draw = 0; bindfb(DRAW_FRAMEBUFFER, actual(s, 0)))
       s.read == name && (s.read = 0; bindfb(READ_FRAMEBUFFER, actual(s, 0)))
     elseif kind == "vertexArray"
-      geti(0x85B5) == 0 && ccall((:glBindVertexArray, GL), Cvoid, (UInt32,), s.vao)
+      geti(0x85B5) == 0 && ccall(@gl(glBindVertexArray), Cvoid, (UInt32,), s.vao)
     elseif kind == "renderbuffer"
       s.renderbuffer == name && (s.renderbuffer = 0)
     end
@@ -604,14 +598,14 @@ natives(js::Context; node, picture, board) = begin
     s = surface(c, a)
     use(s)
     s.renderbuffer = u32(arg(c, a, 3))
-    ccall((:glBindRenderbuffer, GL), Cvoid, (UInt32, UInt32), RENDERBUFFER, s.renderbuffer)
+    ccall(@gl(glBindRenderbuffer), Cvoid, (UInt32, UInt32), RENDERBUFFER, s.renderbuffer)
     nothing
   end)
   raw("bindVertexArray", (c, a) -> begin
     s = surface(c, a)
     use(s)
     v = u32(arg(c, a, 2))
-    ccall((:glBindVertexArray, GL), Cvoid, (UInt32,), v == 0 ? s.vao : v)
+    ccall(@gl(glBindVertexArray), Cvoid, (UInt32,), v == 0 ? s.vao : v)
     nothing
   end)
   renderbuffer(f) = (c, a) -> begin
@@ -619,8 +613,8 @@ natives(js::Context; node, picture, board) = begin
     use(s)
     internal = u32(arg(c, a, f == :plain ? 3 : 4))
     internal == 0x84F9 && (internal = 0x88F0)   # WebGL's DEPTH_STENCIL is DEPTH24_STENCIL8
-    f == :plain ? ccall((:glRenderbufferStorage, GL), Cvoid, (UInt32, UInt32, Int32, Int32), u32(arg(c, a, 2)), internal, i32(arg(c, a, 4)), i32(arg(c, a, 5))) :
-                  ccall((:glRenderbufferStorageMultisample, GL), Cvoid, (UInt32, Int32, UInt32, Int32, Int32), u32(arg(c, a, 2)), i32(arg(c, a, 3)), internal,
+    f == :plain ? ccall(@gl(glRenderbufferStorage), Cvoid, (UInt32, UInt32, Int32, Int32), u32(arg(c, a, 2)), internal, i32(arg(c, a, 4)), i32(arg(c, a, 5))) :
+                  ccall(@gl(glRenderbufferStorageMultisample), Cvoid, (UInt32, Int32, UInt32, Int32, Int32), u32(arg(c, a, 2)), i32(arg(c, a, 3)), internal,
                         i32(arg(c, a, 5)), i32(arg(c, a, 6)))
     nothing
   end
@@ -630,14 +624,14 @@ natives(js::Context; node, picture, board) = begin
     s = surface(c, a)
     use(s)
     src = u32(arg(c, a, 2))
-    ccall((:glReadBuffer, GL), Cvoid, (UInt32,), src == 0x0405 ? 0x8CE0 : src)   # BACK is the drawing buffer's colour
+    ccall(@gl(glReadBuffer), Cvoid, (UInt32,), src == 0x0405 ? 0x8CE0 : src)   # BACK is the drawing buffer's colour
     nothing
   end)
   raw("drawBuffers", (c, a) -> begin
     s = surface(c, a)
     use(s)
     list = UInt32[(b = u32(arg(c, a, i)); b == 0x0405 ? 0x8CE0 : b) for i in 2:length(a)]
-    ccall((:glDrawBuffers, GL), Cvoid, (Int32, Ptr{UInt32}), length(list), list)
+    ccall(@gl(glDrawBuffers), Cvoid, (Int32, Ptr{UInt32}), length(list), list)
     nothing
   end)
   # clearBufferfv, iv and uiv: the buffer, which of them, and up to 4 numbers
@@ -658,7 +652,7 @@ natives(js::Context; node, picture, board) = begin
   raw("clearBufferfi", (c, a) -> begin
     s = surface(c, a)
     use(s)
-    ccall((:glClearBufferfi, GL), Cvoid, (UInt32, Int32, Float32, Int32), u32(arg(c, a, 2)), i32(arg(c, a, 3)), Float32(arg(c, a, 4)), i32(arg(c, a, 5)))
+    ccall(@gl(glClearBufferfi), Cvoid, (UInt32, Int32, Float32, Int32), u32(arg(c, a, 2)), i32(arg(c, a, 3)), Float32(arg(c, a, 4)), i32(arg(c, a, 5)))
     s.drawn = true
     nothing
   end)
@@ -675,7 +669,7 @@ natives(js::Context; node, picture, board) = begin
       # How colours are changed, which they aren't here
     else
       s.unpack[pname] = i32(v)
-      ccall((:glPixelStorei, GL), Cvoid, (UInt32, Int32), pname, i32(v))
+      ccall(@gl(glPixelStorei), Cvoid, (UInt32, Int32), pname, i32(v))
     end
     nothing
   end)
@@ -684,10 +678,10 @@ natives(js::Context; node, picture, board) = begin
     use(s)
     e = s.error
     s.error = 0
-    e != 0 ? Int(e) : Int(ccall((:glGetError, GL), UInt32, ()))
+    e != 0 ? Int(e) : Int(ccall(@gl(glGetError), UInt32, ()))
   end)
   raw("isEnabled", (c, a) -> (s = surface(c, a); use(s); enabled(u32(arg(c, a, 2)))))
-  raw("checkFramebufferStatus", (c, a) -> (s = surface(c, a); use(s); Int(ccall((:glCheckFramebufferStatus, GL), UInt32, (UInt32,), u32(arg(c, a, 2))))))
+  raw("checkFramebufferStatus", (c, a) -> (s = surface(c, a); use(s); Int(ccall(@gl(glCheckFramebufferStatus), UInt32, (UInt32,), u32(arg(c, a, 2))))))
   # A number, a list of numbers or of flags, or a string, for getParameter. The script answers for what it binds.
   raw("getParameter", (c, a) -> begin
     s = surface(c, a)
@@ -696,30 +690,30 @@ natives(js::Context; node, picture, board) = begin
     p == 0x9240 && return s.flip
     p == 0x9241 && return s.multiply
     p == 0x9243 && return 0x9244
-    p in (0x1F00, 0x1F01, 0x1F02, 0x8B8C) && return unsafe_string(ccall((:glGetString, GL), Ptr{UInt8}, (UInt32,), p))
+    p in (0x1F00, 0x1F01, 0x1F02, 0x8B8C) && return unsafe_string(ccall(@gl(glGetString), Ptr{UInt8}, (UInt32,), p))
     shape = get(SHAPES, p, nothing)
     if shape !== nothing
       kind, n = shape
       if kind == :ints
-        v = zeros(Int32, n); ccall((:glGetIntegerv, GL), Cvoid, (UInt32, Ptr{Int32}), p, v)
+        v = zeros(Int32, n); ccall(@gl(glGetIntegerv), Cvoid, (UInt32, Ptr{Int32}), p, v)
         return Any["ints", Float64.(v)...]
       elseif kind == :floats
-        v = zeros(Float32, n); ccall((:glGetFloatv, GL), Cvoid, (UInt32, Ptr{Float32}), p, v)
+        v = zeros(Float32, n); ccall(@gl(glGetFloatv), Cvoid, (UInt32, Ptr{Float32}), p, v)
         return Any["floats", Float64.(v)...]
       else
-        v = zeros(UInt8, n); ccall((:glGetBooleanv, GL), Cvoid, (UInt32, Ptr{UInt8}), p, v)
+        v = zeros(UInt8, n); ccall(@gl(glGetBooleanv), Cvoid, (UInt32, Ptr{UInt8}), p, v)
         return Any["flags", (v .!= 0)...]
       end
     end
-    p in FLAGS && return enabled(p) || (v = Ref{UInt8}(0); ccall((:glGetBooleanv, GL), Cvoid, (UInt32, Ref{UInt8}), p, v); v[] != 0)
-    p in FLOATS && return (v = Ref{Float32}(0); ccall((:glGetFloatv, GL), Cvoid, (UInt32, Ref{Float32}), p, v); Float64(v[]))
+    p in FLAGS && return enabled(p) || (v = Ref{UInt8}(0); ccall(@gl(glGetBooleanv), Cvoid, (UInt32, Ref{UInt8}), p, v); v[] != 0)
+    p in FLOATS && return (v = Ref{Float32}(0); ccall(@gl(glGetFloatv), Cvoid, (UInt32, Ref{Float32}), p, v); Float64(v[]))
     Float64(geti(p))
   end)
   raw("getShaderPrecisionFormat", (c, a) -> begin
     s = surface(c, a)
     use(s)
     range, precision = zeros(Int32, 2), Ref{Int32}(0)
-    ccall((:glGetShaderPrecisionFormat, GL), Cvoid, (UInt32, UInt32, Ptr{Int32}, Ref{Int32}), u32(arg(c, a, 2)), u32(arg(c, a, 3)), range, precision)
+    ccall(@gl(glGetShaderPrecisionFormat), Cvoid, (UInt32, UInt32, Ptr{Int32}, Ref{Int32}), u32(arg(c, a, 2)), u32(arg(c, a, 3)), range, precision)
     Float64[range[1], range[2], precision[]]
   end)
   raw("shaderSource", (c, a) -> begin
@@ -727,9 +721,9 @@ natives(js::Context; node, picture, board) = begin
     use(s)
     shader = u32(arg(c, a, 2))
     kind = Ref{Int32}(0)
-    ccall((:glGetShaderiv, GL), Cvoid, (UInt32, UInt32, Ref{Int32}), shader, 0x8B4F, kind)   # SHADER_TYPE
-    code = glsl(JS.text(c, a[3]), UInt32(kind[]))
-    GC.@preserve code ccall((:glShaderSource, GL), Cvoid, (UInt32, Int32, Ref{Ptr{UInt8}}, Ptr{Int32}), shader, 1, Ref(pointer(code)), C_NULL)
+    ccall(@gl(glGetShaderiv), Cvoid, (UInt32, UInt32, Ref{Int32}), shader, 0x8B4F, kind)   # SHADER_TYPE
+    code = GLContext.glsl(glsl(JS.text(c, a[3]), UInt32(kind[])))
+    GC.@preserve code ccall(@gl(glShaderSource), Cvoid, (UInt32, Int32, Ref{Ptr{UInt8}}, Ptr{Int32}), shader, 1, Ref(pointer(code)), C_NULL)
     nothing
   end)
   status(getiv) = (c, a) -> begin
@@ -759,7 +753,7 @@ natives(js::Context; node, picture, board) = begin
   raw("bindAttribLocation", (c, a) -> begin
     s = surface(c, a)
     use(s)
-    ccall((:glBindAttribLocation, GL), Cvoid, (UInt32, UInt32, Cstring), u32(arg(c, a, 2)), u32(arg(c, a, 3)), JS.text(c, a[4]))
+    ccall(@gl(glBindAttribLocation), Cvoid, (UInt32, UInt32, Cstring), u32(arg(c, a, 2)), u32(arg(c, a, 3)), JS.text(c, a[4]))
     nothing
   end)
   active(fn, count) = (c, a) -> begin
@@ -767,7 +761,7 @@ natives(js::Context; node, picture, board) = begin
     use(s)
     program, i = u32(arg(c, a, 2)), u32(arg(c, a, 3))
     n = Ref{Int32}(0)
-    ccall((:glGetProgramiv, GL), Cvoid, (UInt32, UInt32, Ref{Int32}), program, count, n)
+    ccall(@gl(glGetProgramiv), Cvoid, (UInt32, UInt32, Ref{Int32}), program, count, n)
     i < n[] || return nothing
     buf, len, size, type = zeros(UInt8, 512), Ref{Int32}(0), Ref{Int32}(0), Ref{UInt32}(0)
     ccall(glsym(fn), Cvoid, (UInt32, UInt32, Int32, Ref{Int32}, Ref{Int32}, Ref{UInt32}, Ptr{UInt8}), program, i, 512, len, size, type, buf)
@@ -781,20 +775,20 @@ natives(js::Context; node, picture, board) = begin
     program, block, p = u32(arg(c, a, 2)), u32(arg(c, a, 3)), u32(arg(c, a, 4))
     if p == 0x8A43   # UNIFORM_BLOCK_ACTIVE_UNIFORM_INDICES
       n = Ref{Int32}(0)
-      ccall((:glGetActiveUniformBlockiv, GL), Cvoid, (UInt32, UInt32, UInt32, Ref{Int32}), program, block, 0x8A42, n)
+      ccall(@gl(glGetActiveUniformBlockiv), Cvoid, (UInt32, UInt32, UInt32, Ref{Int32}), program, block, 0x8A42, n)
       v = zeros(Int32, max(n[], 1))
-      ccall((:glGetActiveUniformBlockiv, GL), Cvoid, (UInt32, UInt32, UInt32, Ptr{Int32}), program, block, p, v)
+      ccall(@gl(glGetActiveUniformBlockiv), Cvoid, (UInt32, UInt32, UInt32, Ptr{Int32}), program, block, p, v)
       return Float64.(v[1:n[]])
     end
     v = Ref{Int32}(0)
-    ccall((:glGetActiveUniformBlockiv, GL), Cvoid, (UInt32, UInt32, UInt32, Ref{Int32}), program, block, p, v)
+    ccall(@gl(glGetActiveUniformBlockiv), Cvoid, (UInt32, UInt32, UInt32, Ref{Int32}), program, block, p, v)
     p in (0x8A44, 0x8A46) ? v[] != 0 : Float64(v[])
   end)
   # Buffers: (target, size, usage), (target, data, usage), (target, place, data) and (target, place, data to fill)
   raw("bufferSize", (c, a) -> begin
     s = surface(c, a)
     use(s)
-    ccall((:glBufferData, GL), Cvoid, (UInt32, Int, Ptr{Cvoid}, UInt32), u32(arg(c, a, 2)), trunc(Int, arg(c, a, 3)), C_NULL, u32(arg(c, a, 4)))
+    ccall(@gl(glBufferData), Cvoid, (UInt32, Int, Ptr{Cvoid}, UInt32), u32(arg(c, a, 2)), trunc(Int, arg(c, a, 3)), C_NULL, u32(arg(c, a, 4)))
     nothing
   end)
   raw("bufferData", (c, a) -> begin
@@ -802,7 +796,7 @@ natives(js::Context; node, picture, board) = begin
     use(s)
     m = memory(c, a, 3)
     p, n = m === nothing ? (Ptr{UInt8}(0), 0) : (m[1], m[2])
-    ccall((:glBufferData, GL), Cvoid, (UInt32, Int, Ptr{UInt8}, UInt32), u32(arg(c, a, 2)), n, p, u32(arg(c, a, 4)))
+    ccall(@gl(glBufferData), Cvoid, (UInt32, Int, Ptr{UInt8}, UInt32), u32(arg(c, a, 2)), n, p, u32(arg(c, a, 4)))
     nothing
   end)
   raw("bufferSubData", (c, a) -> begin
@@ -810,7 +804,7 @@ natives(js::Context; node, picture, board) = begin
     use(s)
     m = memory(c, a, 4)
     m === nothing && return nothing
-    ccall((:glBufferSubData, GL), Cvoid, (UInt32, Int, Int, Ptr{UInt8}), u32(arg(c, a, 2)), trunc(Int, arg(c, a, 3)), m[2], m[1])
+    ccall(@gl(glBufferSubData), Cvoid, (UInt32, Int, Int, Ptr{UInt8}), u32(arg(c, a, 2)), trunc(Int, arg(c, a, 3)), m[2], m[1])
     nothing
   end)
   raw("getBufferSubData", (c, a) -> begin
@@ -818,7 +812,7 @@ natives(js::Context; node, picture, board) = begin
     use(s)
     m = memory(c, a, 4)
     m === nothing && return nothing
-    ccall((:glGetBufferSubData, GL), Cvoid, (UInt32, Int, Int, Ptr{UInt8}), u32(arg(c, a, 2)), trunc(Int, arg(c, a, 3)), m[2], m[1])
+    ccall(@gl(glGetBufferSubData), Cvoid, (UInt32, Int, Int, Ptr{UInt8}), u32(arg(c, a, 2)), trunc(Int, arg(c, a, 3)), m[2], m[1])
     nothing
   end)
   # readPixels(x, y, w, h, format, type, data), or with a place in the PIXEL_PACK_BUFFER in place of data
@@ -833,13 +827,13 @@ natives(js::Context; node, picture, board) = begin
     resolve = s.read == 0 && s.samples > 0
     if resolve
       scissor = enabled(SCISSOR_TEST)
-      scissor && ccall((:glDisable, GL), Cvoid, (UInt32,), SCISSOR_TEST)
+      scissor && ccall(@gl(glDisable), Cvoid, (UInt32,), SCISSOR_TEST)
       bindfb(DRAW_FRAMEBUFFER, s.fbo)
-      ccall((:glBlitFramebuffer, GL), Cvoid, (Int32, Int32, Int32, Int32, Int32, Int32, Int32, Int32, UInt32, UInt32), 0, 0, s.wide, s.high, 0, 0, s.wide, s.high, 0x4000, 0x2600)
-      scissor && ccall((:glEnable, GL), Cvoid, (UInt32,), SCISSOR_TEST)
+      ccall(@gl(glBlitFramebuffer), Cvoid, (Int32, Int32, Int32, Int32, Int32, Int32, Int32, Int32, UInt32, UInt32), 0, 0, s.wide, s.high, 0, 0, s.wide, s.high, 0x4000, 0x2600)
+      scissor && ccall(@gl(glEnable), Cvoid, (UInt32,), SCISSOR_TEST)
       bindfb(READ_FRAMEBUFFER, s.fbo)
     end
-    ccall((:glReadPixels, GL), Cvoid, (Int32, Int32, Int32, Int32, UInt32, UInt32, Ptr{UInt8}), x, y, w, h, format, type, p)
+    ccall(@gl(glReadPixels), Cvoid, (Int32, Int32, Int32, Int32, UInt32, UInt32, Ptr{UInt8}), x, y, w, h, format, type, p)
     resolve && (bindfb(READ_FRAMEBUFFER, actual(s, s.read)); bindfb(DRAW_FRAMEBUFFER, actual(s, s.draw)))
     nothing
   end)
@@ -852,10 +846,10 @@ natives(js::Context; node, picture, board) = begin
     targets = target == 0x8513 ? (0x8515:0x851A) : (target,)   # each side of a cube
     unpacked(s) do
       for l in 0:levels-1, t in targets
-        ccall((:glTexImage2D, GL), Cvoid, (UInt32, Int32, Int32, Int32, Int32, Int32, UInt32, UInt32, Ptr{Cvoid}), t, l, internal, max(1, w >> l), max(1, h >> l), 0, format, type, C_NULL)
+        ccall(@gl(glTexImage2D), Cvoid, (UInt32, Int32, Int32, Int32, Int32, Int32, UInt32, UInt32, Ptr{Cvoid}), t, l, internal, max(1, w >> l), max(1, h >> l), 0, format, type, C_NULL)
       end
     end
-    ccall((:glTexParameteri, GL), Cvoid, (UInt32, UInt32, Int32), target, 0x813D, levels - 1)   # TEXTURE_MAX_LEVEL
+    ccall(@gl(glTexParameteri), Cvoid, (UInt32, UInt32, Int32), target, 0x813D, levels - 1)   # TEXTURE_MAX_LEVEL
     nothing
   end)
   raw("texStorage3D", (c, a) -> begin
@@ -866,10 +860,10 @@ natives(js::Context; node, picture, board) = begin
     unpacked(s) do
       for l in 0:levels-1
         depth = target == 0x806F ? max(1, d >> l) : d   # a 3D texture's depth halves with each level, and an array's layers stay
-        ccall((:glTexImage3D, GL), Cvoid, (UInt32, Int32, Int32, Int32, Int32, Int32, Int32, UInt32, UInt32, Ptr{Cvoid}), target, l, internal, max(1, w >> l), max(1, h >> l), depth, 0, format, type, C_NULL)
+        ccall(@gl(glTexImage3D), Cvoid, (UInt32, Int32, Int32, Int32, Int32, Int32, Int32, UInt32, UInt32, Ptr{Cvoid}), target, l, internal, max(1, w >> l), max(1, h >> l), depth, 0, format, type, C_NULL)
       end
     end
-    ccall((:glTexParameteri, GL), Cvoid, (UInt32, UInt32, Int32), target, 0x813D, levels - 1)
+    ccall(@gl(glTexParameteri), Cvoid, (UInt32, UInt32, Int32), target, 0x813D, levels - 1)
     nothing
   end)
   # texImage2D(target, level, internal, w, h, border, format, type, data): data is a typed array, a place in the PIXEL_UNPACK_BUFFER, or null
@@ -899,13 +893,13 @@ natives(js::Context; node, picture, board) = begin
     end
     GC.@preserve flipped_copy begin
       if dims == 2 && sub
-        ccall((:glTexSubImage2D, GL), Cvoid, (UInt32, Int32, Int32, Int32, Int32, Int32, UInt32, UInt32, Ptr{UInt8}), target, level, i32(arg(c, a, 4)), i32(arg(c, a, 5)), w, h, format, type, data)
+        ccall(@gl(glTexSubImage2D), Cvoid, (UInt32, Int32, Int32, Int32, Int32, Int32, UInt32, UInt32, Ptr{UInt8}), target, level, i32(arg(c, a, 4)), i32(arg(c, a, 5)), w, h, format, type, data)
       elseif dims == 2
-        ccall((:glTexImage2D, GL), Cvoid, (UInt32, Int32, Int32, Int32, Int32, Int32, UInt32, UInt32, Ptr{UInt8}), target, level, internal, w, h, 0, format, type, data)
+        ccall(@gl(glTexImage2D), Cvoid, (UInt32, Int32, Int32, Int32, Int32, Int32, UInt32, UInt32, Ptr{UInt8}), target, level, internal, w, h, 0, format, type, data)
       elseif sub
-        ccall((:glTexSubImage3D, GL), Cvoid, (UInt32, Int32, Int32, Int32, Int32, Int32, Int32, Int32, UInt32, UInt32, Ptr{UInt8}), target, level, i32(arg(c, a, 4)), i32(arg(c, a, 5)), i32(arg(c, a, 6)), w, h, d, format, type, data)
+        ccall(@gl(glTexSubImage3D), Cvoid, (UInt32, Int32, Int32, Int32, Int32, Int32, Int32, Int32, UInt32, UInt32, Ptr{UInt8}), target, level, i32(arg(c, a, 4)), i32(arg(c, a, 5)), i32(arg(c, a, 6)), w, h, d, format, type, data)
       else
-        ccall((:glTexImage3D, GL), Cvoid, (UInt32, Int32, Int32, Int32, Int32, Int32, Int32, UInt32, UInt32, Ptr{UInt8}), target, level, internal, w, h, d, 0, format, type, data)
+        ccall(@gl(glTexImage3D), Cvoid, (UInt32, Int32, Int32, Int32, Int32, Int32, Int32, UInt32, UInt32, Ptr{UInt8}), target, level, internal, w, h, d, 0, format, type, data)
       end
     end
     sub || swizzle!(target, swizzle)
@@ -928,10 +922,10 @@ natives(js::Context; node, picture, board) = begin
     px === nothing && return false
     bytes, w, h = px
     if sub
-      unpacked(() -> ccall((:glTexSubImage2D, GL), Cvoid, (UInt32, Int32, Int32, Int32, Int32, Int32, UInt32, UInt32, Ptr{UInt8}), target, level, i32(arg(c, a, 4)), i32(arg(c, a, 5)), w, h, RGBA, UNSIGNED_BYTE, bytes), s)
+      unpacked(() -> ccall(@gl(glTexSubImage2D), Cvoid, (UInt32, Int32, Int32, Int32, Int32, Int32, UInt32, UInt32, Ptr{UInt8}), target, level, i32(arg(c, a, 4)), i32(arg(c, a, 5)), w, h, RGBA, UNSIGNED_BYTE, bytes), s)
     else
       internal, _, _, swizzle = formats(u32(arg(c, a, 4)), u32(arg(c, a, 5)), u32(arg(c, a, 6)))
-      unpacked(() -> ccall((:glTexImage2D, GL), Cvoid, (UInt32, Int32, Int32, Int32, Int32, Int32, UInt32, UInt32, Ptr{UInt8}), target, level, internal, w, h, 0, RGBA, UNSIGNED_BYTE, bytes), s)
+      unpacked(() -> ccall(@gl(glTexImage2D), Cvoid, (UInt32, Int32, Int32, Int32, Int32, Int32, UInt32, UInt32, Ptr{UInt8}), target, level, internal, w, h, 0, RGBA, UNSIGNED_BYTE, bytes), s)
       swizzle!(target, swizzle)
     end
     true

@@ -95,7 +95,11 @@ end
 const CACHE = Ref{Union{Nothing,String}}(nothing)
 
 "The folder that files are kept in between runs, or \"\". It's worked out each time, since a built app runs on another Mac than the one that built it."
-cache_folder() = something(CACHE[], joinpath(homedir(), "Library", "Caches", APP[], "web"))
+cache_folder() = something(CACHE[], joinpath(caches(), "web"))
+"The folder where this system keeps what an app can fetch again, with a folder of the app's own in it"
+caches() = Sys.isapple() ? joinpath(homedir(), "Library", "Caches", APP[]) :
+           Sys.iswindows() ? joinpath(get(ENV, "LOCALAPPDATA", joinpath(homedir(), "AppData", "Local")), APP[], "Caches") :
+           joinpath(startswith(get(ENV, "XDG_CACHE_HOME", ""), '/') ? ENV["XDG_CACHE_HOME"] : joinpath(homedir(), ".cache"), APP[])
 
 const CACHE_MOST = 512 * 1024 * 1024    # bytes: when the kept files come to more than this, the ones used longest ago are deleted
 const LONGEST_GUESS = 7 * 24 * 3600.0   # seconds: the longest that a file whose site doesn't say how long it stays fresh is used without asking

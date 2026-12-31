@@ -2,7 +2,7 @@
 # the app's own top bar instead, dark mode and the system's own menus. None of
 # it does anything on other systems.
 
-@use "github.com/jkroso/MiniFB.jl" AbstractWindow Keys KeyPress KeyRelease onkey redraw onfiledrop stale! cursor_pos wake! native_handle onpinch scrolled_by_wheel register_drag_types! set_drag_handler! backend_name
+@use "github.com/jkroso/MiniFB.jl" AbstractWindow Keys KeyPress KeyRelease onkey redraw onfiledrop stale! cursor_pos wake! native_handle onpinch scrolled_by_wheel register_drag_types! set_drag_handler! backend_name drag_by_mouse! dark_title_bar!
 @use "./objc" libobjc cls sel msg send get_value nsstring jstring with_pool
 @use "github.com/jkroso/Font.jl/units" px
 
@@ -241,6 +241,8 @@ drag_window!(w::AbstractWindow) = begin
       event = msg(msg(cls("NSApplication"), "sharedApplication"), "currentEvent")
       event == C_NULL || msg(win, "performWindowDragWithEvent:", event)
     end
+  elseif drag_by_mouse!(w)
+    # MiniFB's own window on Windows or Linux asked the system to do it
   elseif Sys.iswindows()
     win = hwnd(w)
     if win != C_NULL
@@ -256,10 +258,51 @@ drag_window!(w::AbstractWindow) = begin
   w
 end
 
-"True when macOS is in dark mode. It follows the setting as it changes."
-dark_mode() = Sys.isapple() && with_pool() do
+"True when the system is in dark mode. It follows the setting as it changes."
+dark_mode() = Sys.iswindows() ? windows_dark() : !Sys.isapple() ? desktop_dark() : with_pool() do
   app = msg(cls("NSApplication"), "sharedApplication")
   occursin("Dark", jstring(msg(msg(app, "effectiveAppearance"), "name")))
+end
+
+"Windows keeps a 0 for its apps to be dark, and no number at all until the person has chosen"
+windows_dark() = begin
+  light, size = Ref{UInt32}(1), Ref{UInt32}(4)
+  key, name = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", "AppsUseLightTheme"
+  failed = ccall((:RegGetValueW, "advapi32"), Int32, (UInt, Cwstring, Cwstring, UInt32, Ptr{Cvoid}, Ref{UInt32}, Ref{UInt32}),
+                 0xffffffff80000001, key, name, 0x10, C_NULL, light, size)
+  failed == 0 && light[] == 0
+end
+
+const desktop_is_dark = Ref(false)
+const desktop_asked = Ref(0.0)
+const desktop_asking = Threads.Atomic{Bool}(false)
+"""
+A Linux desktop says if it's dark when it's asked, by a program that takes a few
+milliseconds. So it's asked at most every five seconds, on another thread, and
+the windows are drawn again when the answer changes.
+"""
+desktop_dark() = begin
+  now, first = time(), desktop_asked[] == 0
+  if now - desktop_asked[] > 5 && !Threads.atomic_xchg!(desktop_asking, true)
+    desktop_asked[] = now
+    ask() = try
+      dark = asked_dark()
+      dark == desktop_is_dark[] || (desktop_is_dark[] = dark; first || wake!())
+    finally
+      desktop_asking[] = false
+    end
+    first ? ask() : Threads.@spawn ask()
+  end
+  desktop_is_dark[]
+end
+
+"Ask the desktop's portal, which GNOME, KDE and others answer, and then GNOME's own settings"
+asked_dark() = begin
+  answer(cmd) = try readchomp(pipeline(cmd, stderr=devnull)) catch; "" end
+  said = answer(`gdbus call --session --timeout 1 --dest org.freedesktop.portal.Desktop --object-path /org/freedesktop/portal/desktop --method org.freedesktop.portal.Settings.Read org.freedesktop.appearance color-scheme`)
+  m = match(r"uint32 (\d)", said)
+  m === nothing || return m[1] == "1"
+  occursin("dark", answer(`gsettings get org.gnome.desktop.interface color-scheme`))
 end
 
 """
@@ -274,6 +317,8 @@ set_dark!(w::AbstractWindow, dark::Bool) = begin
       name = nsstring(dark ? "NSAppearanceNameDarkAqua" : "NSAppearanceNameAqua")
       msg(nswindow(w), "setAppearance:", msg(cls("NSAppearance"), "appearanceNamed:", name))
     end
+  elseif dark_title_bar!(w, dark)
+    # MiniFB's own window on Windows or Linux asked the system to do it
   elseif Sys.iswindows()
     win = hwnd(w)
     if win != C_NULL

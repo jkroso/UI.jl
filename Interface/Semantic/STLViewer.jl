@@ -1,5 +1,6 @@
 @use "github.com/jkroso/Prospects.jl" @def Field
-@use "github.com/jkroso/MiniFB.jl" Keys KeyPress KeyRelease MouseMove onkey onmouse onscroll flt make_context_current
+@use "github.com/jkroso/MiniFB.jl" Keys KeyPress KeyRelease MouseMove onkey onmouse onscroll flt
+@use "github.com/jkroso/MiniFB.jl/context" => GLContext
 @use "github.com/jkroso/MiniFB.jl/skia" gpus srgb
 @use Skia
 @use "github.com/jkroso/Font.jl" ["units" px pt]
@@ -1520,9 +1521,8 @@ end
 
 # --- OpenGL context & GPU drawer lifecycle -------------------------------------
 
-const CGL = "/System/Library/Frameworks/OpenGL.framework/OpenGL"
-current_context() = Sys.isapple() ? ccall((:CGLGetCurrentContext, CGL), Ptr{Cvoid}, ()) : C_NULL
-use_context(c) = Sys.isapple() ? ccall((:CGLSetCurrentContext, CGL), Int32, (Ptr{Cvoid},), c) : Int32(0)
+current_context() = GLContext.current()
+use_context(c) = GLContext.use(c)
 
 "Run `f` with the OpenGL context `c` as the current one, then restore the previous one"
 within(f, c) = begin
@@ -1903,14 +1903,7 @@ depth_at(v::STLViewer, area, at) = begin
     col = floor(Int, (at[1] / area.width.value + 0.5) * w)
     row = floor(Int, (at[2] / area.height.value + 0.5) * h)
     (0 <= col < w && 0 <= row < h) || return nothing
-    if Sys.isapple()
-      return ctx == C_NULL ? nothing : within(() -> STLGL.depth_at(d, col, row), ctx)
-    else
-      win = window_of(v)
-      (win === nothing || !isopen(win)) && return nothing
-      make_context_current(win)
-      return STLGL.depth_at(d, col, row)
-    end
+    return ctx == C_NULL ? nothing : within(() -> STLGL.depth_at(d, col, row), ctx)
   end
   p = v.picture
   (p.of isa Tuple && p.of[2:4] == (q, v.zoom, v.focus)) || return nothing

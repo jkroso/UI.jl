@@ -2814,7 +2814,13 @@ end
 
 "Open a URL or file with the system's default application"
 open_url(url::AbstractString) = begin
-  cmd = Sys.isapple() ? `open $url` : Sys.iswindows() ? `cmd /c start "" $url` : `xdg-open $url`
+  if Sys.iswindows()
+    # Windows itself takes any address. Its `cmd` would cut one at an &, and run what comes after as a command.
+    wide(s) = push!(transcode(UInt16, String(s)), 0x0000)
+    @ccall "shell32".ShellExecuteW(C_NULL::Ptr{Cvoid}, wide("open")::Ptr{UInt16}, wide(url)::Ptr{UInt16}, C_NULL::Ptr{UInt16}, C_NULL::Ptr{UInt16}, 1::Cint)::Ptr{Cvoid}
+    return nothing
+  end
+  cmd = Sys.isapple() ? `open $url` : `xdg-open $url`
   run(pipeline(cmd, stdout=devnull, stderr=devnull), wait=false)
   nothing
 end
