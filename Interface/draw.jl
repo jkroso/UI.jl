@@ -90,7 +90,8 @@ work. Outside a clip context this always returns false."
       if pb !== nothing
         rect = Ref(Skia.sk_rect_t(Float32(pb[1]), Float32(pb[2]),
                                    Float32(pb[1] + pb[3]), Float32(pb[2] + pb[4])))
-        return Skia.sk_canvas_quick_reject_rect(ctx, rect)
+        # That's only what the node draws itself, which can be a line down one edge of it. What's in the node is looked at below.
+        Skia.sk_canvas_quick_reject_rect(ctx, rect) || return false
       end
     end
   end

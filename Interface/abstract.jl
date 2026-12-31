@@ -284,7 +284,9 @@ paint_key(node, ui) = :always
 """
 Logical rectangle `(left, top, width, height)` in px (as `Float64`s) that a
 custom `draw(ctx, size, ui, node)` may paint outside `ui`'s own layout box,
-or `nothing` when it paints strictly within `ui`'s bounds.
+or `nothing` when it paints strictly within `ui`'s bounds. It can also be
+smaller than the box, for a `draw` that paints only a part of it. What's in the
+node isn't counted: UI.jl looks at that itself.
 """
 paint_bounds(node, ui) = nothing
 

@@ -412,3 +412,34 @@ end
   @test RGB(img[4, 100]) == RGB(1, 0, 0)     # the first line ends at 20px, and what's in it at 35px
   @test img == full_frame(w)
 end
+
+# A list that draws a line down its left edge itself, and says that it paints only there
+@def mutable struct LinedList <: SemanticUI
+  lit::Int = 0
+  shade::RGB{Float64} = RGB(1.0, 1.0, 1.0)
+end
+describe(l::LinedList) =
+  Column(width(200px), Alignment.Start, background(l.shade),
+         (Row(width(200px), height(24px), padding(4px, 0px, 0px, 60px),
+              Text("Row $i", size=14px, color=i == l.lit ? RGB(0.9, 0.1, 0.1) : RGB(0.4, 0.4, 0.4))) for i in 1:5)...)
+draw(ctx, size, ui::ConcreteRect, ::LinedList) = rectangle(ctx, ui.left + 4px, ui.top, 2px, ui.height, background=RGB(0.1, 0.1, 0.1), border=0px)
+paint_key(::LinedList, ui::ConcreteRect) = :line
+paint_bounds(::LinedList, ui::ConcreteRect) = (Float64(ui.left.value), Float64(ui.top.value), 10.0, Float64(ui.height.value))
+
+@def mutable struct ListPage <: SemanticUI
+  list::LinedList = LinedList()
+end
+describe(p::ListPage) = Box(width(220px), height(140px), background("white"), p.list)
+
+@testset "What's in a node is painted when it's outside of what the node draws itself" begin
+  list = LinedList()
+  w = Window(ListPage(list=list), size=(220px, 140px))
+  frame(w)
+  for lit in (2, 3, 0)   # as the mouse goes from row to row, and away
+    list.lit = lit
+    part = copy(frame(w))
+    @test 0 < frame_stats(w).dirty_area < 0.3   # the words that changed, and not the whole window
+    @test part == full_frame(w)
+    frame(w)
+  end
+end
