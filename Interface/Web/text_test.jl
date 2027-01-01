@@ -33,6 +33,17 @@ places || @info "No HarfBuzz here, so each letter is as wide as it is alone"
   places && @test drawn.w < sum(Text.widths(f, "AVAVAVAV")) - 5
 end
 
+@testset "a name that most pages use has a font, or one like it" begin
+  plain, serif, code = (Text.family([name]) for name in ("sans-serif", "serif", "monospace"))
+  @test allunique([plain, serif, code])
+  for name in ("Helvetica", "Arial")
+    @test Text.family([name]) != serif && Text.family([name, "serif"]) == Text.family([name])
+  end
+  @test Text.family(["Courier New", "serif"]) != serif
+  @test Text.family(["No Such Font", "monospace"]) == code
+  @test Text.family(["No Such Font"]) == Text.family(String[]) == serif
+end
+
 const VARIABLE = first([filter(isfile, [get(ENV, "UI_VARIABLE_FONT", ""), "/System/Library/Fonts/SFNS.ttf", "C:\\Windows\\Fonts\\bahnschrift.ttf"]); ""])
 isempty(VARIABLE) && @info "No variable font here, so its test didn't run"
 places && !isempty(VARIABLE) && @testset "a variable font has the weight and the width that the page asks for" begin

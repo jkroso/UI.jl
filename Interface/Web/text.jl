@@ -26,7 +26,7 @@
 # another system Skia sets them itself.
 
 @use Skia
-@use "github.com/jkroso/MiniFB.jl/skia" find_typeface
+@use "github.com/jkroso/MiniFB.jl/skia" find_typeface one_family
 @use "github.com/jkroso/MiniFB.jl/harfbuzz" => HarfBuzz
 @use Libdl: dlopen, dlsym
 
@@ -111,6 +111,13 @@ const GENERIC = Sys.iswindows() ?
        "system-ui" => SYSTEM, "-apple-system" => SYSTEM, "blinkmacsystemfont" => SYSTEM,
        "ui-sans-serif" => SYSTEM, "ui-rounded" => SYSTEM, "ui-serif" => "Times", "ui-monospace" => "Menlo",
        "math" => "STIX Two Math", "emoji" => "Apple Color Emoji")
+# The fonts whose letters are as wide as those of a font that most pages name and this system may not have
+const ALIKE = Sys.isapple() ? Dict{String,Vector{String}}() :
+  Dict("helvetica" => ["Arial", "Liberation Sans", "Arimo", "Nimbus Sans"], "helvetica neue" => ["Arial", "Liberation Sans", "Arimo", "Nimbus Sans"],
+       "arial" => ["Liberation Sans", "Arimo", "Nimbus Sans"], "times" => ["Times New Roman", "Liberation Serif", "Tinos", "Nimbus Roman"],
+       "times new roman" => ["Liberation Serif", "Tinos", "Nimbus Roman"], "courier" => ["Courier New", "Liberation Mono", "Cousine", "Nimbus Mono PS"],
+       "courier new" => ["Liberation Mono", "Cousine", "Nimbus Mono PS"], "georgia" => ["Gelasio"], "cambria" => ["Caladea"], "calibri" => ["Carlito"],
+       "menlo" => ["Consolas", "DejaVu Sans Mono"], "sf mono" => ["Consolas", "DejaVu Sans Mono"], "monaco" => ["Consolas", "DejaVu Sans Mono"])
 const STANDARD = Sys.iswindows() ? "Times New Roman" : Sys.isapple() ? "Times" : "serif"
 
 covers(f::WebFace, c::Char) = isempty(f.ranges) || any(r -> UInt32(c) in r, f.ranges)
@@ -201,14 +208,26 @@ has(name::AbstractString) = haskey(web, name) || begin
   end
 end
 
-"The first of `families` that this computer has, or the font that a page with no font gets"
+"""
+The first of `families` that this computer has, or has a font just like, or the
+font that a page with no font gets. Linux can take the letters of a plain name
+like serif from several fonts, so it's the one that the rest of the app has for it.
+"""
 family(families) = begin
   for name in families
     name = get(GENERIC, lowercase(name), name)
-    has(name) && return name
+    (haskey(web, name) || !haskey(ALIKE, lowercase(name)) && has(name)) && return own_name(name)
+    for like in (name, get(ALIKE, lowercase(name), String[])...)
+      really(like) && return like
+    end
   end
-  STANDARD
+  own_name(STANDARD)
 end
+
+own_name(name) = Sys.islinux() && !haskey(web, name) ? one_family(mgr(), name) : name
+
+"True when this computer has the font `name` itself. Linux says that it has Arial, and gives the letters of another."
+really(name) = has(name) && (!Sys.islinux() || lowercase(one_family(mgr(), name)) == lowercase(name))
 
 # Skia's nine widths, from ultra-condensed to ultra-expanded, as percents of a normal width
 const WIDTHS = (50.0, 62.5, 75.0, 87.5, 100.0, 112.5, 125.0, 150.0, 200.0)
