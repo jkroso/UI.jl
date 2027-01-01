@@ -2,7 +2,7 @@
 # the app's own top bar instead, dark mode and the system's own menus. None of
 # it does anything on other systems.
 
-@use "github.com/jkroso/MiniFB.jl" AbstractWindow Keys KeyPress KeyRelease onkey redraw onfiledrop stale! cursor_pos wake! native_handle onpinch scrolled_by_wheel register_drag_types! set_drag_handler! backend_name drag_by_mouse! dark_title_bar! colour_title_bar!
+@use "github.com/jkroso/MiniFB.jl" AbstractWindow Keys KeyPress KeyRelease onkey redraw onfiledrop stale! cursor_pos wake! native_handle onpinch scrolled_by_wheel register_drag_types! set_drag_handler! backend_name drag_by_mouse! dark_title_bar! colour_title_bar! full_screen! is_full_screen
 @use "./objc" libobjc cls sel msg send get_value nsstring jstring with_pool
 @use "github.com/jkroso/Font.jl/units" px
 
@@ -97,17 +97,19 @@ place_window_buttons!(w::AbstractWindow, x, y) = begin
   w
 end
 
-"True when the window fills a screen of its own, as the green button of its title bar makes it. A window that isn't on the screen never does."
-fills_screen(w::AbstractWindow) = Sys.isapple() && isopen(w) && get_value(UInt, nswindow(w), "styleMask") & full_screen != 0
+"True when the window fills a screen of its own, as the green button of its title bar makes it on a Mac. A window that isn't on the screen never does."
+fills_screen(w::AbstractWindow) = isopen(w) && (Sys.isapple() ? get_value(UInt, nswindow(w), "styleMask") & full_screen != 0 : is_full_screen(w))
 
 """
 Make the window fill a screen of its own, as the green button of its title bar
-does, or with `on` false put it back. macOS takes a moment to do it, and
-`fills_screen` is true only once it's done. A window that isn't on the screen
-stays as it is.
+does, or with `on` false put it back. macOS and a Linux desktop take a moment
+to do it, and `fills_screen` is true only once it's done. On Windows and Linux
+the window has no title bar meanwhile, so the app needs a way back, like F11.
+A window that isn't on the screen stays as it is.
 """
 fill_screen!(w::AbstractWindow, on::Bool=true) = begin
-  (Sys.isapple() && isopen(w)) || return w
+  isopen(w) || return w
+  Sys.isapple() || return (full_screen!(w, on); w)
   fills_screen(w) == on || with_pool(() -> msg(nswindow(w), "toggleFullScreen:", C_NULL))
   w
 end
