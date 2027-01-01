@@ -13,6 +13,7 @@
 @use "./dom" document Element attr
 @use "./form" => Forms
 @use "./files" => Fetch
+@use "./url" file_url
 @use "./live" => Live
 @use "./browser" Browser go! back! forward! reload! can_back can_forward loading scroll!
 @use "./browser" => Browsers
@@ -108,15 +109,16 @@ end
   @test Fetch.text(extra, "windows-1252") == "‚ƒ„†‡ˆ‰Š‹ŒŽ˜š›œžŸ" && Fetch.text(extra, "iso-8859-1") == "‚ƒ„†‡ˆ‰Š‹ŒŽ˜š›œžŸ"
   # A page from the web gets no file of this computer. A page that's such a file does.
   mktempdir() do dir
-    write(joinpath(dir, "note.txt"), "private")
-    @test load(joinpath(dir, "note.txt")) === nothing && load("file://" * joinpath(dir, "note.txt")) === nothing
-    here = Fetch.loader(f, "file://" * joinpath(dir, "page.html"))
-    @test String(here("file://" * joinpath(dir, "note.txt"))) == "private" && String(here(joinpath(dir, "note.txt"))) == "private"
-    @test String(copy(here("file://" * joinpath(dir, "note.txt") * "?v=2"))) == "private"
-    @test String(copy(here("file://" * joinpath(dir, "note.txt") * "?v=2#top"))) == "private"
-    @test Fetch.path("file://" * joinpath(dir, "note.txt") * "#top") == joinpath(dir, "note.txt")
-    @test Fetch.path("file://" * joinpath(dir, "why%3F.txt") * "?v=2") == joinpath(dir, "why?.txt")
-    @test Fetch.readable(f, joinpath(dir, "note.txt"), joinpath(dir, "page.html")) && !Fetch.readable(f, joinpath(dir, "note.txt"), "https://example.com/")
+    note = joinpath(dir, "note.txt")
+    write(note, "private")
+    @test load(note) === nothing && load(file_url(note)) === nothing
+    here = Fetch.loader(f, file_url(joinpath(dir, "page.html")))
+    @test String(here(file_url(note))) == "private" && String(here(note)) == "private"
+    @test String(copy(here(file_url(note) * "?v=2"))) == "private"
+    @test String(copy(here(file_url(note) * "?v=2#top"))) == "private"
+    @test Fetch.path(file_url(note) * "#top") == note
+    @test Fetch.path(file_url(dir) * "/why%3F.txt?v=2") == joinpath(dir, "why?.txt")
+    @test Fetch.readable(f, note, joinpath(dir, "page.html")) && !Fetch.readable(f, note, "https://example.com/")
   end
   # A script reads the files of its page's own site, and another site's only when that site says so
   foreach(load, ("https://other.org/open.json", "https://other.org/shut.json"))
@@ -1088,7 +1090,10 @@ end
       APP[] = name
       l = Live.live("<p>x</p>"; wide=300)
       @test Live.evaluate(l, "navigator.userAgent.endsWith('(KHTML, like Gecko) $name')") == true
-      @test Fetch.cache_folder() == joinpath(homedir(), "Library", "Caches", name, "web")
+      # Each system has a folder of its own for what an app can fetch again
+      at = Fetch.cache_folder()
+      @test splitpath(at)[end-1:end] == (Sys.iswindows() ? ["Caches", "web"] : [name, "web"]) && name in splitpath(at)
+      Sys.isapple() && @test at == joinpath(homedir(), "Library", "Caches", name, "web")
     end
   finally
     APP[] = was
