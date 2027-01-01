@@ -36,14 +36,14 @@ export draw, draw_enter, draw_exit, ui, hittest, last_press, emit, ontaken, rect
 
 @use "./Interface/image" image_source image_aspect ImageSource register_image has_image forget_image!
 @use "./Interface/fonts" register_font skia_font installed_faces weight_of weight_name isitalic
-@use "./Interface/window" fills_screen fill_screen! hide_titlebar! place_window_buttons! fade_window_buttons! drag_window! dark_mode set_dark! system_menu onpinch watch_pinch! watch_swipes! swipe_button click_button! watch_drops! scrolled_by_wheel nswindow
+@use "./Interface/window" fills_screen fill_screen! hide_titlebar! place_window_buttons! fade_window_buttons! drag_window! dark_mode set_dark! colour_titlebar! system_menu onpinch watch_pinch! watch_swipes! swipe_button click_button! watch_drops! scrolled_by_wheel nswindow
 @use "./Interface/save" save_png save_scene
 @use "./Interface/inspector" LayoutInspector toggle_inspector!
 
 export image_source, image_aspect, ImageSource, register_image, has_image, forget_image!,
        register_font, skia_font, installed_faces, weight_of, weight_name, isitalic,
        fills_screen, fill_screen!, hide_titlebar!, place_window_buttons!, fade_window_buttons!, drag_window!,
-       dark_mode, set_dark!, system_menu, onpinch, watch_pinch!, watch_swipes!, swipe_button, click_button!, watch_drops!, scrolled_by_wheel, nswindow,
+       dark_mode, set_dark!, colour_titlebar!, system_menu, onpinch, watch_pinch!, watch_swipes!, swipe_button, click_button!, watch_drops!, scrolled_by_wheel, nswindow,
        save_png, save_scene, LayoutInspector, toggle_inspector!
 
 @use "./Interface/Semantic" Button ButtonGroup TextInput Checkbox Toggle Slider ElasticSlider ProgressBar RadioGroup Select Item Menu Dropdown SVG SVGPath Icon AbstractSatellite Tooltip KeyCombo Table TableHeader TableRow TableCell ListTree ItemGroup ColorPicker Inspector inspect Link STLViewer WorldView World play! has_life AudioPlayer VideoPlayer AudioRecorder Mermaid

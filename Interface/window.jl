@@ -2,7 +2,7 @@
 # the app's own top bar instead, dark mode and the system's own menus. None of
 # it does anything on other systems.
 
-@use "github.com/jkroso/MiniFB.jl" AbstractWindow Keys KeyPress KeyRelease onkey redraw onfiledrop stale! cursor_pos wake! native_handle onpinch scrolled_by_wheel register_drag_types! set_drag_handler! backend_name drag_by_mouse! dark_title_bar!
+@use "github.com/jkroso/MiniFB.jl" AbstractWindow Keys KeyPress KeyRelease onkey redraw onfiledrop stale! cursor_pos wake! native_handle onpinch scrolled_by_wheel register_drag_types! set_drag_handler! backend_name drag_by_mouse! dark_title_bar! colour_title_bar!
 @use "./objc" libobjc cls sel msg send get_value nsstring jstring with_pool
 @use "github.com/jkroso/Font.jl/units" px
 
@@ -336,6 +336,13 @@ set_dark!(w::AbstractWindow, dark::Bool) = begin
   end
   w
 end
+
+"""
+Draw the title bar in the colour `bar` and its words in `words`, so that it goes
+with what the window shows under it. Only Windows 11 can. It's for a window that
+has a title bar: see `hide_titlebar!` for a Mac. Call it in each frame if you like.
+"""
+colour_titlebar!(w::AbstractWindow, bar, words) = (Sys.isapple() || !isopen(w) || colour_title_bar!(w, bar, words); w)
 
 # --- the system's menu ---------------------------------------------------------
 #
@@ -836,4 +843,4 @@ watch_drops!(w::AbstractWindow) = begin
   w
 end
 
-export fills_screen, fill_screen!, hide_titlebar!, place_window_buttons!, fade_window_buttons!, drag_window!, dark_mode, set_dark!, system_menu, onpinch, watch_pinch!, watch_swipes!, swipe_button, click_button!, watch_drops!, scrolled_by_wheel
+export fills_screen, fill_screen!, hide_titlebar!, place_window_buttons!, fade_window_buttons!, drag_window!, dark_mode, set_dark!, colour_titlebar!, system_menu, onpinch, watch_pinch!, watch_swipes!, swipe_button, click_button!, watch_drops!, scrolled_by_wheel
