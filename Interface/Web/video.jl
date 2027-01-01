@@ -424,7 +424,7 @@ end
 
 "The picture numbered `i` of a Reel that FFmpeg reads. It reads them one after the other, so one from before means to start again."
 leaf!(r::Reel, i) = begin
-  if i <= r.leaf
+  if i < r.leaf
     close(r.leaves)
     again = stills(r.file; most=typemax(Int))
     again === nothing && return nothing

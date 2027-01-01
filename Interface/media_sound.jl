@@ -177,10 +177,62 @@ struct PulseRoom
   piece::UInt32     # for a microphone: how much comes at a time
 end
 
+"""
+How far a speaker is with its sound, when all it says is how much is still to be
+heard. Bluetooth headphones take a fifth of a second or more for themselves. The
+speaker has to be given that much more, or the sound runs out before the first of
+it is heard. Until then nobody knows how long they take.
+"""
+mutable struct Pace
+  given::Int
+  heard::Int        # what had been heard when this last changed
+  since::Float64    # and when that was
+  began::Float64    # when it was given the first of its sound
+  early::Bool       # it got its last before it had played any
+  done::Float64     # when it'll have played all of it, if it isn't early
+  late::Int         # how many frames the output takes for itself, as far as that's known
+end
+Pace() = Pace(0, 0, 0.0, 0.0, true, 0.0, 0)
+
+const LATEST = 2RATE   # no output takes longer than this
+
+"`n` frames more were given at the time `t`, and `waiting` is how many haven't been heard then"
+given!(p::Pace, n, waiting, t) = begin
+  p.given == 0 && (p.began = p.since = t)
+  p.given += n
+  p.early, p.done = p.heard == 0, t + waiting / RATE
+  nothing
+end
+
+"Have all the frames been heard at the time `t`? An output goes on saying how long it takes, so `waiting` never gets to 0."
+all_heard(p::Pace, t) = t > (p.early ? p.began + (p.given + (p.heard == 0 ? max(p.late, RATE ÷ 2) : p.late)) / RATE : p.done)
+
+"How many frames have been heard at the time `t`, when `waiting` are still to be"
+heard!(p::Pace, waiting, t) = begin
+  p.given == 0 && return 0
+  over = all_heard(p, t)
+  now = over ? p.given : clamp(p.given - waiting, p.heard, p.given)
+  # With nothing new to hear, what was given is on its way through the output. So is the first that's heard.
+  if !over && (now == p.heard ? waiting >= AHEAD * RATE + p.late : p.heard == 0)
+    p.late = clamp(round(Int, (t - p.since) * RATE), p.late, LATEST)
+  end
+  now == p.heard || ((p.heard, p.since) = (now, t))
+  now
+end
+
+"How many frames more it can have at the time `t`"
+room!(p::Pace, waiting, t) = begin
+  heard!(p, waiting, t)
+  max(0, round(Int, AHEAD * RATE) + (p.given == 0 ? 0 : p.late - waiting))
+end
+
+"Its sound was dropped. The output takes as long as before."
+dropped!(p::Pace) = (p.given = p.heard = 0; nothing)
+
 mutable struct Pulse <: Speaker
   handle::Ptr{Cvoid}
   lib::Ptr{Cvoid}
-  given::Int
+  pace::Pace
   broken::Bool
 end
 
@@ -191,7 +243,7 @@ open_pulse() = begin
   form = Ref(PulseForm(5, RATE, 2))   # 5 says that the samples are Float32s
   keep = Ref(PulseRoom(any_size, round(UInt32, AHEAD * RATE) * 8, 8 * UInt32(480), any_size, any_size))
   h = @ccall gc_safe=true $(call_of(lib, :pa_simple_new))(C_NULL::Ptr{Cvoid}, app_name()::Cstring, 1::Cint, C_NULL::Ptr{Cvoid}, "Sound"::Cstring, form::Ref{PulseForm}, C_NULL::Ptr{Cvoid}, keep::Ref{PulseRoom}, C_NULL::Ptr{Cvoid})::Ptr{Cvoid}
-  h == C_NULL ? nothing : Pulse(h, lib, 0, false)
+  h == C_NULL ? nothing : Pulse(h, lib, Pace(), false)
 end
 
 "The name that the system's sound settings show for this app"
@@ -204,14 +256,14 @@ waiting(s::Pulse) = begin
   err[] == 0 || (s.broken = true)
   s.broken ? 0 : round(Int, us / 1e6 * RATE)
 end
-heard(s::Pulse) = s.given == 0 ? 0 : clamp(s.given - waiting(s), 0, s.given)
-room(s::Pulse) = s.given == 0 ? round(Int, AHEAD * RATE) : max(0, round(Int, AHEAD * RATE) - waiting(s))
+heard(s::Pulse) = s.pace.given == 0 ? 0 : heard!(s.pace, waiting(s), time())
+room(s::Pulse) = room!(s.pace, s.pace.given == 0 ? 0 : waiting(s), time())
 give!(s::Pulse, samples::Vector{Float32}, n::Integer) = begin
   n > 0 && (s.broken |= (@ccall gc_safe=true $(call_of(s.lib, :pa_simple_write))(s.handle::Ptr{Cvoid}, samples::Ptr{Float32}, (8n)::Csize_t, C_NULL::Ptr{Cint})::Cint) < 0)
-  s.given += n
+  given!(s.pace, n, s.broken ? 0 : waiting(s), time())
   !s.broken
 end
-hush!(s::Pulse) = (@ccall gc_safe=true $(call_of(s.lib, :pa_simple_flush))(s.handle::Ptr{Cvoid}, C_NULL::Ptr{Cint})::Cint; s.given = 0; nothing)
+hush!(s::Pulse) = (@ccall gc_safe=true $(call_of(s.lib, :pa_simple_flush))(s.handle::Ptr{Cvoid}, C_NULL::Ptr{Cint})::Cint; dropped!(s.pace))
 Base.close(s::Pulse) = (s.handle == C_NULL || @ccall gc_safe=true $(call_of(s.lib, :pa_simple_free))(s.handle::Ptr{Cvoid})::Cvoid; s.handle = C_NULL; nothing)
 
 # --- Linux: ALSA, where there's no PulseAudio ------------------------------------------------------
@@ -421,8 +473,12 @@ hear!(s::Tone, into::Vector{Float32}) = begin
 end
 Base.close(::Tone) = nothing
 
+# How many seconds the tone takes to start, for a test of a slow microphone. There's none to use after the seconds of a number under 0.
+const tone_takes = Ref(0.0)
+tone() = (sleep(abs(tone_takes[])); tone_takes[] < 0 ? nothing : Tone(time_ns(), 0, false))
+
 "The microphone that the person chose in the system's settings, or nothing when there's none that can be used"
-ear() = no_sound() ? Tone(time_ns(), 0, false) : Sys.iswindows() ? open_wave_in() : @something(only_alsa() ? nothing : open_pulse_in(), open_alsa_in(), Some(nothing))
+ear() = no_sound() ? tone() : Sys.iswindows() ? open_wave_in() : @something(only_alsa() ? nothing : open_pulse_in(), open_alsa_in(), Some(nothing))
 
 "Is there a microphone? It doesn't open one."
 has_ear() = begin

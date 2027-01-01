@@ -6,7 +6,7 @@
 @use "../Specific"... text_width
 @use "../abstract" SemanticUI WrapMode describe focus theme scale handled sized carry!
 @use "../draw" draw cursor redraw_in! rect
-@use "../media" Recording start! stop! recording elapsed loudness microphone ask_microphone! can_ask can_play by_ffmpeg
+@use "../media" Recording start! stop! recording elapsed loudness failed microphone ask_microphone! can_ask can_play by_ffmpeg
 @use "./Icon" Icon
 @use "./Player" AudioPlayer card clock within BAR GAP pause! toggle!
 @use Colors: RGB, @colorant_str
@@ -111,6 +111,7 @@ plays(a::AudioRecorder) = !recording(a) && !a.waiting && isfile(a.path) && files
 
 describe(a::AudioRecorder) = begin
   t, k = theme(a), scale(theme(a))
+  a.recording isa Recording && failed(a.recording) && (a.recording = nothing; a.problem = no_microphone())
   # Once macOS answers, the recorder starts, or says why it can't
   a.waiting && (microphone() == :ask ? redraw_in!(a, 0.25) : record!(a))
   if plays(a)

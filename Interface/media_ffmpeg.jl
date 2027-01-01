@@ -159,10 +159,13 @@ end
 
 # --- the clock. Each of these is for a task that has the lock. ---------------------------
 
+"Nanoseconds that stand still while the computer sleeps, so that a film doesn't go on then. Windows counts that time in its other clock."
+ticks() = Sys.iswindows() ? (t = Ref{UInt64}(0); @ccall("kernelbase".QueryUnbiasedInterruptTimePrecise(t::Ref{UInt64})::Cvoid); 100t[]) : time_ns()
+
 "The time of the file now. In a file that loops it goes on past the end."
-now(s::Film) = s.running ? min(s.base + (time_ns() - s.since) / 1e9 * s.pace, max(s.limit, s.base)) : s.base
+now(s::Film) = s.running ? min(s.base + (ticks() - s.since) / 1e9 * s.pace, max(s.limit, s.base)) : s.base
 "Set the clock to `t`, and have it go on from there or not"
-set!(s::Film, t, running) = (s.base = t; s.since = time_ns(); s.running = running; nothing)
+set!(s::Film, t, running) = (s.base = t; s.since = ticks(); s.running = running; nothing)
 "Where the part that plays ends"
 stop_of(s::Film) = s.duration > 0 ? min(s.to, s.duration) : s.to
 "How long one round of a file that loops is"
@@ -694,13 +697,14 @@ mutable struct Mouth
   tried::Float64               # when it last looked for a speaker
   played::Int                  # how much the speaker had played when that last changed
   moved::Float64               # and when that was
+  looked::Float64              # when it last looked at how the speaker gets on
   given::Int                   # how many frames the speaker has been given since it was last hushed
   parts::Vector{Part}
   stretch::Union{Nothing,Stretch}
   gain::Float32                # how loud the last frame was played
   piece::Vector{Float32}
 end
-Mouth() = Mouth(Float32[], NaN, 0.0, 0, 0, Float32[], nothing, nothing, 0.0, 0, 0.0, 0, Part[], nothing, 0f0, Float32[])
+Mouth() = Mouth(Float32[], NaN, 0.0, 0, 0, Float32[], nothing, nothing, 0.0, 0, 0.0, 0.0, 0, Part[], nothing, 0f0, Float32[])
 
 frames(m::Mouth) = length(m.ring) ÷ 2
 ends(m::Mouth) = isnan(m.from) ? m.start : m.from + frames(m) / RATE
@@ -737,6 +741,9 @@ const stuck = Ref(0.0)
 "Find a speaker when there's none, and swap one that doesn't work for silence. `from` is the time of the film to go on from."
 find_speaker!(m::Mouth, from) = begin
   swap(new) = (m.out === nothing || (quiet!(m, from()); close(m.out)); m.out = new; quiet!(m, from()))
+  # After a time without a look, as when the computer slept, the speaker has as long as before to play something
+  time() - m.looked > 0.5 && (m.moved = time())
+  m.looked = time()
   if m.out !== nothing && broken(m.out)
     # It was unplugged. The film goes on in silence, and looks for another.
     swap(Silence(true))

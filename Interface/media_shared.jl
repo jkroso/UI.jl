@@ -26,6 +26,8 @@ abstract type Levels end
 
 "Sound from the microphone, recorded into a file"
 abstract type Recording end
+"Did the recording stop since the microphone can't be used? macOS says that when it starts."
+failed(::Recording) = false
 
 "True when `path` is a web address and not the path of a file"
 isweb(path) = occursin(r"^https?://"i, path)

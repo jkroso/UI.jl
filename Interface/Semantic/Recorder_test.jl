@@ -7,6 +7,7 @@
 @use "../draw" frame rect
 @use "../testing"...
 @use "../media" Recording start! stop! recording elapsed loudness microphone ready duration can_play by_ffmpeg
+@use "../media_sound" tone_takes
 @use "./Recorder" AudioRecorder record! stop! toggle! parts plays
 @use "./Player" AudioPlayer
 
@@ -67,6 +68,39 @@ let old = AudioRecorder(joinpath(dir, "a.m4a")), new = AudioRecorder(joinpath(di
   @test new.recording === old.recording && new.heard == [0.5]
   carry!(other, old)
   @test other.recording === nothing
+end
+
+# A microphone that's slow to open doesn't hold up the window. It records once it's open, and a stop before that leaves no file.
+if by_ffmpeg()
+  tone_takes[] = 1.0
+  let a = AudioRecorder(joinpath(dir, "slow.m4a"))
+    w = Window(Shelf(a), size=(500px, 200px))
+    frame(w)
+    @test (@elapsed record!(a)) < 0.9
+    @test recording(a) && elapsed(a) == 0
+    @test until(() -> elapsed(a) > 0.2)
+    stop!(a)
+    @test !recording(a) && filesize(a.path) > 0
+    b = AudioRecorder(joinpath(dir, "stopped.m4a"))
+    record!(b)
+    @test (@elapsed stop!(b)) < 0.2
+    sleep(0.8)
+    @test !recording(b) && !isfile(b.path)
+  end
+  # One that can't be used after all makes the recorder say so
+  tone_takes[] = -1.0
+  let a = AudioRecorder(joinpath(dir, "none.m4a"))
+    w = Window(Shelf(a), size=(500px, 200px))
+    frame(w)
+    record!(a)
+    @test recording(a) && isempty(a.problem)
+    @test until(() -> (frame(w); !isempty(a.problem))) && !recording(a) && !isfile(a.path)
+    tone_takes[] = -0.05
+    b = AudioRecorder(joinpath(dir, "none at once.m4a"))
+    record!(b)
+    @test !recording(b) && !isempty(b.problem)
+  end
+  tone_takes[] = 0.0
 end
 
 # Recording from the microphone. It records the room, so it only runs when it's asked for: UI_TEST_MICROPHONE=1

@@ -2,7 +2,7 @@
 # Mac does. media.jl says how to use it. media_sound.jl hears the microphone, and
 # FFmpeg makes the file.
 
-@use "./media_shared" Recording start! stop! recording elapsed loudness
+@use "./media_shared" Recording start! stop! recording elapsed loudness failed
 @use "./media_libs"... @ff
 @use "./media_file" new_frame new_packet free_frame! free_packet! free_decoder!
 @use "./media_sound" RATE Ear ear hear! waits has_ear
@@ -13,8 +13,9 @@ mutable struct FileRecording <: Recording
   task::Union{Task,Nothing}   # what records, or nothing when nothing does
   frames::Int                 # how many frames it has
   level::Float64              # how loud the last twentieth of a second was: the root of the mean of its samples squared
+  state::Symbol               # :opens while the microphone does, then :records, or :failed
 end
-FileRecording(path::AbstractString) = FileRecording(abspath(path), Threads.Atomic{Bool}(false), nothing, 0, 0.0)
+FileRecording(path::AbstractString) = FileRecording(abspath(path), Threads.Atomic{Bool}(false), nothing, 0, 0.0, :opens)
 
 # The recordings that are going now, so that they stop when the app quits. A file that isn't stopped can't be played.
 const recording_now = FileRecording[]
@@ -106,13 +107,13 @@ Base.close(w::Writer) = begin
   nothing
 end
 
-"Record from the microphone `m` into the file `w`, until the recording is told to stop"
-record!(r::FileRecording, m::Ear, w::Writer) = begin
+"Record from the microphone `m` into the file `w`, until `stop` is true"
+record!(r::FileRecording, m::Ear, w::Writer, stop) = begin
   heard, samples = zeros(Float32, RATE ÷ 4), Float32[]
   power, count = 0.0, 0
   try
     while true
-      last = r.stop[]
+      last = stop[]
       n = hear!(m, heard)
       if n > 0
         power += sum(abs2, view(heard, 1:n))
@@ -140,26 +141,44 @@ record!(r::FileRecording, m::Ear, w::Writer) = begin
   nothing
 end
 
+const SLOW_MICROPHONE = 0.5   # how many seconds `start!` waits for one to open. Headphones can take longer to change over to theirs.
+
+"Open the microphone, and record from it unless `stop` is true by then"
+open_and_record!(r::FileRecording, stop) = begin
+  m = ear()
+  stop[] && (m === nothing || close(m); return)
+  w = m === nothing ? nothing : writer(r.path)
+  if w === nothing
+    m === nothing || close(m)
+    r.state = :failed
+    return
+  end
+  r.state = :records
+  record!(r, m, w, stop)
+end
+
+# It's true when it records, and when the microphone hasn't opened yet. `failed` says later when that one can't be used.
 start!(r::FileRecording) = begin
   recording(r) && return true
   mkpath(dirname(r.path))
-  m = ear()
-  m === nothing && return false
-  w = writer(r.path)
-  w === nothing && (close(m); return false)
-  r.stop = Threads.Atomic{Bool}(false)
-  r.frames, r.level = 0, 0.0
+  stop = r.stop = Threads.Atomic{Bool}(false)
+  r.frames, r.level, r.state = 0, 0.0, :opens
   hooked[] || (atexit(() -> foreach(stop!, copy(recording_now))); hooked[] = true)
   push!(recording_now, r)
-  r.task = Threads.@spawn :default record!(r, m, w)
-  true
+  r.task = Threads.@spawn :default open_and_record!(r, stop)
+  timedwait(() -> r.state != :opens || istaskdone(r.task), SLOW_MICROPHONE; pollint=0.005)
+  failed(r) || return true
+  stop!(r)
+  false
 end
+failed(r::FileRecording) = r.state == :failed || (r.state == :opens && r.task !== nothing && istaskdone(r.task))
 
 stop!(r::FileRecording) = begin
   r.task === nothing && return r
   r.stop[] = true
-  # It takes a fiftieth of a second to write the rest of the file. A microphone that gives nothing at all doesn't hold up the window for long.
-  timedwait(() -> istaskdone(r.task), 2; pollint=0.005)
+  # It takes a fiftieth of a second to write the rest of the file. A microphone that gives nothing at all doesn't hold up
+  # the window for long, and one that hasn't opened yet doesn't hold it up.
+  r.state == :opens || timedwait(() -> istaskdone(r.task), 2; pollint=0.005)
   r.task = nothing
   filter!(x -> x !== r, recording_now)
   r
