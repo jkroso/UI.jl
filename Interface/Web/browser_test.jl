@@ -441,7 +441,7 @@ end
   mktempdir() do dir
     write(joinpath(dir, "side.js"), "document.getElementById('out').textContent = 'from a file'")
     b = Browser(html="""<body style="margin:0"><p id=out>nothing yet</p><input id=name value="Jake"><script src="side.js"></script></body>""",
-                base="file://" * joinpath(dir, "page.html"), wide=300px, high=200px)
+                base=file_url(joinpath(dir, "page.html")), wide=300px, high=200px)
     w = Window(b, size=(300px, 200px))
     frame(w); frame(w)
     @test !loading(b) && Live.evaluate(b.view.live, "document.getElementById('out').textContent") == "from a file"
