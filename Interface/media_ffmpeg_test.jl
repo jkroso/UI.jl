@@ -80,7 +80,7 @@ let p = opened(long)
   @test take(p) === nothing && position(p) == 0
   Media.close!(p)
   @test Media.failed(p) && !Media.playing(p) && position(p) == 0 && take(p) === nothing
-  @test until(() -> istaskdone(p.film.task))
+  @test until(() -> p.film.task === nothing)
 end
 
 # A file that isn't a video, and one that isn't there
@@ -214,7 +214,7 @@ record(file, from, to; speed=1, volume=1) = begin
   Media.close!(p)
   sound = tape[]
   tape[] = nothing
-  until(() -> istaskdone(p.film.task))
+  until(() -> p.film.task === nothing)
   sound[1:2:end]
 end
 "How many times in a second the tone in `sound` goes up through 0"
@@ -287,7 +287,7 @@ let a = Media.Playback(tone), b = Media.Playback(long), gif = Media.Playback(sho
   b.seen = gif.seen = time() - 100
   Media.pause!(gif)
   Media.seek!(b, 2)
-  @test until(() -> b.film.run == 0 && gif.film.run == 0) && until(() -> istaskdone(b.film.task))
+  @test until(() -> b.film.run == 0 && gif.film.run == 0) && until(() -> b.film.task === nothing)
   @test Media.ready(b) && position(b) == 2 && Media.duration(b) > 5.9
   Media.shown!(b)
   Media.play!(b)

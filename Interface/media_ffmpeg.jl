@@ -1026,7 +1026,13 @@ begin!(s::Film) = lock(s.lock) do
   set!(s, s.target, false)
   s.order += 1
   run, stop, before = s.run, s.stop, s.task
-  s.task = Threads.@spawn :default read_on!(s, run, stop, before)
+  # It lets go of itself when it ends. A task keeps what it worked with, which has the task before it, and so on.
+  # Julia also can't save a program with a task in it: see the app/build.jl of Ladder.
+  s.task = Threads.@spawn :default try
+    read_on!(s, run, stop, before)
+  finally
+    lock(() -> s.task === current_task() && (s.task = nothing), s.lock)
+  end
   nothing
 end
 
