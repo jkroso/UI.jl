@@ -16,16 +16,18 @@
 #
 # On a Mac, `advances` asks Core Text, the Mac's own text system, so a run of
 # text is as wide as Safari draws it: with the font's kerning, and with the
-# system font's own spacing at each size. Anywhere else, each letter is as
-# wide as it is alone.
+# system font's own spacing at each size. Anywhere else it asks HarfBuzz, as
+# Chrome and Firefox do, for text that goes from left to right.
 #
 # A variable font, which has all of its weights and widths in one file, is
 # drawn at the weight and the width that the page asks for, as far as its
 # @font-face says that it goes. Core Text sets the font's axes, and Skia's
-# face is made from Core Text's font, so what's measured is what's drawn.
+# face is made from Core Text's font, so what's measured is what's drawn. On
+# another system Skia sets them itself.
 
 @use Skia
 @use "github.com/jkroso/MiniFB.jl/skia" find_typeface
+@use "github.com/jkroso/MiniFB.jl/harfbuzz" => HarfBuzz
 @use Libdl: dlopen, dlsym
 
 mutable struct FontOwner
@@ -50,7 +52,7 @@ struct Font
   xheight::Float64
   under::Float64        # how far under the line an underline is, and how thick
   thick::Float64
-  core::Ptr{Cvoid}      # Core Text's font for it, or C_NULL
+  core::Ptr{Cvoid}      # Core Text's font for it, or HarfBuzz's off a Mac, or C_NULL
   owner::FontOwner
 end
 
@@ -327,12 +329,16 @@ has them. `face` itself when it has neither. The new face is made from Core
 Text's font, so Core Text measures what Skia draws.
 """
 varied(face, weight, width) = get!(variants, (face, weight, Float64(width))) do
+  if !Sys.isapple()
+    want = wanted(HarfBuzz.axes(face), weight, width)
+    made = isempty(want) ? Ptr{Skia.sk_typeface_t}(C_NULL) : HarfBuzz.with_axes(face, want...)
+    made == C_NULL && return face
+    made_for[made] = (weight, Float64(width))
+    return made
+  end
   ct = ct_font(face)
   ct == C_NULL && return face
-  has = variation_axes(ct)
-  want = Tuple{UInt32,Float64}[]
-  weight === nothing || !haskey(has, WGHT) || push!(want, (WGHT, clamp(Float64(weight), has[WGHT][1], has[WGHT][3])))
-  haskey(has, WDTH) && push!(want, (WDTH, clamp(Float64(width), has[WDTH][1], has[WDTH][3])))
+  want = wanted(variation_axes(ct), weight, width)
   isempty(want) && return face
   desc = ccall((:CTFontCopyFontDescriptor, CT), Ptr{Cvoid}, (Ptr{Cvoid},), ct)
   for (tag, x) in want
@@ -350,6 +356,14 @@ varied(face, weight, width) = get!(variants, (face, weight, Float64(width))) do
   described[made] = desc
   made_for[made] = (weight, Float64(width))
   made
+end
+
+"What to set the axes `has` of a font to, for a weight and a width"
+wanted(has, weight, width) = begin
+  want = Pair{UInt32,Float64}[]
+  weight === nothing || !haskey(has, WGHT) || push!(want, WGHT => clamp(Float64(weight), has[WGHT][1], has[WGHT][3]))
+  haskey(has, WDTH) && push!(want, WDTH => clamp(Float64(width), has[WDTH][1], has[WDTH][3]))
+  want
 end
 
 "The name of the family of a typeface"
@@ -381,7 +395,7 @@ at(face::Ptr{Skia.sk_typeface_t}, size::Float64, name=family_name(face)) = begin
   st = Skia.sk_typeface_get_fontstyle(face)
   weight, italic = Int(Skia.sk_fontstyle_get_weight(st)), Skia.sk_fontstyle_get_slant(st) != Skia.SK_FONT_STYLE_SLANT_UPRIGHT
   Skia.sk_fontstyle_delete(st)
-  core = haskey(described, face) ? (size > 0 ? ccall((:CTFontCreateWithFontDescriptor, CT), Ptr{Cvoid}, (Ptr{Cvoid}, Float64, Ptr{Cvoid}), described[face], size, C_NULL) : C_NULL) :
+  core = !Sys.isapple() ? HarfBuzz.shaper(face, size) : haskey(described, face) ? (size > 0 ? ccall((:CTFontCreateWithFontDescriptor, CT), Ptr{Cvoid}, (Ptr{Cvoid}, Float64, Ptr{Cvoid}), described[face], size, C_NULL) : C_NULL) :
          haskey(web, name) ? C_NULL : core_font(name, weight, italic, size)
   owner = FontOwner(raw, core)
   finalizer(drop_font!, owner)
@@ -506,7 +520,7 @@ const CF = "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation"
 const NAMED_SYMS = Dict{Tuple{String,Symbol},Ptr{Cvoid}}()
 const CT_ZERO = Ref{Ptr{Cvoid}}(C_NULL)
 
-release(p) = p == C_NULL || ccall((:CFRelease, CF), Cvoid, (Ptr{Cvoid},), p)
+release(p) = p == C_NULL || (Sys.isapple() ? ccall((:CFRelease, CF), Cvoid, (Ptr{Cvoid},), p) : HarfBuzz.release(p))
 "One of Core Text's named values"
 named(lib, name::Symbol) = get!(NAMED_SYMS, (String(lib), name)) do
   unsafe_load(Ptr{Ptr{Cvoid}}(dlsym(dlopen(lib), name)))
@@ -568,7 +582,10 @@ end
 const ADVANCES_CACHE = Dict{Tuple{Ptr{Skia.sk_font_t},String},Vector{Float64}}()
 
 function _advances_raw(f::Font, s::String, n::Int)
-  if f.core == C_NULL || n == 0
+  isvalid(s) || (s = map(c -> isvalid(c) ? c : '\ufffd', s))     # Core Foundation makes no text of bytes that aren't UTF-8
+  if f.core == C_NULL || n == 0 || !Sys.isapple()
+    near = f.core == C_NULL || n < 2 ? nothing : beside(f, s)
+    near === nothing || return near
     out = Vector{Float64}(undef, n)
     i = 1
     for c in s
@@ -600,6 +617,20 @@ function _advances_raw(f::Font, s::String, n::Int)
   end
   foreach(release, (line, styled, attrs, text))
   out
+end
+
+"How wide each letter of `s` is beside the next, off a Mac. It's nothing when another font has one of them, or when letters join."
+beside(f::Font, s::String) = begin
+  text, glyphs = UInt32[], UInt16[]
+  for c in s
+    isvalid(c) || return nothing
+    font, glyph, _ = drawn(f, c)
+    font === f || return nothing
+    invisible(c) && return nothing
+    push!(text, c in ('\n', '\r', '\t', '\f') ? UInt32(' ') : UInt32(c))
+    push!(glyphs, glyph)
+  end
+  HarfBuzz.advances(f.core, text, glyphs)
 end
 
 """
