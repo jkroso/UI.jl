@@ -33,7 +33,7 @@ end
   if Sys.iswindows()
     there = "file://server/folder/page.html"
     @test !Fetch.allowed("file://server/folder/a.png", here) && !Fetch.allowed("file:////server/folder/a.png", here)
-    @test !Fetch.allowed("\\\\server\\folder\\a.png", here)
+    @test !Fetch.allowed("\\\\server\\folder\\a.png", here) && !Fetch.allowed("file:///%3F%3F/UNC/server/folder/a.png", here)
     @test Fetch.allowed("file://server/folder/a.png", there) && Fetch.allowed(here, there)
   end
 end

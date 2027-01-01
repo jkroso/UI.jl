@@ -256,7 +256,7 @@ path(address::AbstractString) = something(file_path(address), iswhole(address) ?
 
 "The computer that shares the file at `path` on Windows, as in \\\\server\\folder\\a.html, or \"\" for a file of this one"
 sharer(path::AbstractString; windows::Bool=Sys.iswindows()) =
-  (m = windows ? match(r"^[\\/]{2}([^\\/]+)", path) : nothing; m === nothing ? "" : lowercase(m[1]))
+  (m = windows ? match(r"^(?:[\\/]{2,}|[\\/](?=\?\?[\\/]))([^\\/]+)", path) : nothing; m === nothing ? "" : lowercase(m[1]))
 
 """
 True when the page at the address `page` may have the file at `address`. Only
