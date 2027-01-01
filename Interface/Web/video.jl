@@ -1,7 +1,8 @@
-# The pictures of a video file. macOS reads the file (AVFoundation), so this
-# shows what QuickTime plays: MP4, MOV and M4V. It only works on macOS.
+# The pictures of a video file. On a Mac, macOS reads the file (AVFoundation),
+# so this shows what QuickTime plays: MP4, MOV and M4V. On Windows and Linux,
+# FFmpeg's libraries read it (media_stills.jl), and they know WebM too.
 #
-#     v = video(bytes, "walk.mp4")    # or nothing, for a file that macOS can't read
+#     v = video(bytes, "walk.mp4")    # or nothing, for a file that can't be read
 #     v.wide, v.high                  # how big its pictures are, in pixels
 #     v.long                          # how many seconds it plays for
 #     f = frame(v, 2.5)               # the picture that it shows 2.5 seconds in, or nothing
@@ -20,7 +21,8 @@
 # A video with `autoplay` plays from when its page is first shown.
 #
 # A picture file that moves is read here too: a GIF, and a PNG or a WebP with
-# several pictures in it. macOS reads those as well (ImageIO).
+# several pictures in it. macOS reads those as well (ImageIO), and so does
+# FFmpeg.
 #
 #     r = reel(bytes)                 # or nothing, for a file with one picture or one that can't be read
 #     r.wide, r.high, r.long          # how big its pictures are, and how many seconds one run of them takes
@@ -28,6 +30,15 @@
 #     frame(r, 2.5)                   # the picture that it shows 2.5 seconds after it started
 
 @use Skia
+@use "../media_libs" open!
+@use "../media_file" NO_IMAGE
+@use "../media_stills" Stills stills still advance! upright
+@use "./reel_times" timing
+
+"Does FFmpeg read the files, and not macOS? A test on a Mac asks for it, as media.jl has it."
+by_ffmpeg() = !Sys.isapple() || get(ENV, "UI_MEDIA", "") == "ffmpeg"
+"Can this computer read a video? Windows and Linux can when FFmpeg's libraries came with the app."
+can_play() = !by_ffmpeg() || open!()
 
 const OBJC = "/usr/lib/libobjc.A.dylib"
 const AVFOUNDATION = "/System/Library/Frameworks/AVFoundation.framework/AVFoundation"
@@ -72,8 +83,9 @@ mutable struct Frame
   Frame(image, wide, high) = finalizer(f -> Skia.sk_image_unref(f.image), new(image, wide, high))
 end
 
-"A video file that macOS reads"
+"A video file that macOS or FFmpeg reads"
 mutable struct Video
+  stills::Union{Stills,Nothing}   # FFmpeg's reader, or nothing when macOS reads the file
   asset::Object         # macOS's AVURLAsset, or C_NULL once it's closed
   maker::Object         # its AVAssetImageGenerator, which gives the picture at a time
   file::String          # the file that the bytes were written to, which goes when the video does
@@ -87,29 +99,38 @@ end
 # No page shows a video bigger than this many pixels across or down
 const MOST = 2048
 
-"What a video file's name ends with, when macOS reads such a file"
+"What the name of a video's file ends with. macOS goes by it, and FFmpeg looks at what's in the file."
 ending(name) = begin
   m = match(r"\.(mp4|m4v|mov|qt|3gp|3g2)(?:[?#].*)?$"i, name)
   m === nothing ? ".mp4" : "." * lowercase(m[1])
 end
 
 """
-The video that `bytes` are the file of, or nothing when macOS can't read it.
+The video that `bytes` are the file of, or nothing when it can't be read.
 `name` is the file's name or its address: what it ends with says what kind
-of file it is. macOS reads a video from a file, so the bytes are written to
-one, which is deleted when Julia frees the video.
+of file it is. A video is read from a file, so the bytes are written to one,
+which is deleted when Julia frees the video.
 """
 video(bytes::Vector{UInt8}, name::AbstractString="") = begin
-  (Sys.isapple() && !isempty(bytes)) || return nothing
+  isempty(bytes) && return nothing
+  by_ffmpeg() && (open!() || return nothing)
   file = tempname() * ending(name)
   write(file, bytes)
   v = video(file)
   v === nothing ? (rm(file; force=true); nothing) : (v.file = file; v)
 end
 
-"The video in the file at `path`, or nothing when macOS can't read it"
+"The video in the file at `path`, or nothing when it can't be read"
 video(path::AbstractString) = begin
-  (Sys.isapple() && isfile(path)) || return nothing
+  isfile(path) || return nothing
+  if by_ffmpeg()
+    s = stills(path; most=MOST)
+    s === nothing && return nothing
+    v = finalizer(close, Video(s, C_NULL, C_NULL, "", s.size..., s.duration, NaN, nothing))
+    frame(v, 0.0) === nothing || return v
+    close(v)
+    return nothing
+  end
   # The classes of AVFoundation only have their names once it's loaded
   Base.Libc.Libdl.dlopen(AVFOUNDATION)
   text = ccall((:CFStringCreateWithCString, FOUNDATION), Object, (Object, Cstring, UInt32), C_NULL, abspath(path), 0x08000100)
@@ -127,18 +148,26 @@ video(path::AbstractString) = begin
   end
   ccall((:objc_msgSend, OBJC), Cvoid, (Object, Object, CGSize), maker, selector("setMaximumSize:"), CGSize(MOST, MOST))
   long = ccall((:CMTimeGetSeconds, COREMEDIA), Float64, (CMTime,), ccall((:objc_msgSend, OBJC), CMTime, (Object, Object), asset, selector("duration")))
-  v = finalizer(close, Video(asset, maker, "", 0, 0, isfinite(long) ? max(0.0, long) : 0.0, NaN, nothing))
+  v = finalizer(close, Video(nothing, asset, maker, "", 0, 0, isfinite(long) ? max(0.0, long) : 0.0, NaN, nothing))
   first = frame(v, 0.0)
   first === nothing && (close(v); return nothing)
   v.wide, v.high = first.wide, first.high
   v
 end
 
+"Is the video's file closed?"
+closed(v::Video) = v.stills === nothing && v.asset == C_NULL
+
 Base.close(v::Video) = begin
-  v.asset == C_NULL && return
-  send(v.maker, "release")
-  send(v.asset, "release")
-  v.asset = v.maker = C_NULL
+  closed(v) && return
+  if v.stills === nothing
+    send(v.maker, "release")
+    send(v.asset, "release")
+    v.asset = v.maker = C_NULL
+  else
+    close(v.stills)   # Windows doesn't delete a file that's open
+    v.stills = nothing
+  end
   v.shown = nothing
   isempty(v.file) || rm(v.file; force=true)
   nothing
@@ -146,14 +175,22 @@ end
 
 """
 The picture that the video shows `seconds` after its start, or nothing when
-macOS can't read one. A time after its end gives its last picture. The
+it can't be read. A time after its end gives its last picture. The
 picture that was asked for last is kept, so asking again costs nothing.
 """
 frame(v::Video, seconds::Real) = begin
-  v.asset == C_NULL && return nothing
+  closed(v) && return nothing
   # A little before the end, since the last moment of a file often has no picture
   t = clamp(Float64(seconds), 0.0, max(0.0, v.long - 0.05))
   v.shown !== nothing && v.at == t && return v.shown
+  if v.stills !== nothing
+    # The picture is the same until the next one's time
+    v.shown !== nothing && v.stills.at <= t < v.stills.till && return v.shown
+    found = still(v.stills, t)
+    found === nothing && return v.shown
+    v.at = t
+    return v.shown = Frame(Ptr{Cvoid}(found[1]), found[2], found[3])
+  end
   made = ccall((:objc_msgSend, OBJC), Object, (Object, Object, CMTime, Ptr{Cvoid}, Ptr{Cvoid}), v.maker, selector("copyCGImageAtTime:actualTime:error:"), cmtime(t), C_NULL, C_NULL)
   if made == C_NULL
     # Some codecs (e.g. AV1 with sparse keyframes) fail exact-time seeks: retry with generous tolerance
@@ -253,6 +290,9 @@ const IMAGEIO = "/System/Library/Frameworks/ImageIO.framework/ImageIO"
 "A picture file with several pictures that show one after the other: a GIF, or a PNG or a WebP that moves"
 mutable struct Reel
   source::Object                        # macOS's CGImageSource, or C_NULL once it's closed
+  leaves::Union{Stills,Nothing}         # FFmpeg's reader in place of it, and the file that it reads
+  file::String
+  leaf::Int                             # which picture it read last
   wide::Int
   high::Int
   starts::Vector{Float64}               # when each picture starts to show, in seconds from the start of a run
@@ -269,8 +309,8 @@ const KEPT = 12_000_000
 """
 True when `bytes` may be a picture file that moves: a GIF, a PNG with the
 part that says how its pictures follow each other, or a WebP that says it
-moves. It's a quick look at the start of the file, so that macOS is asked
-only for such a file.
+moves. It's a quick look at the start of the file, so that only such a file
+is opened.
 """
 moves(bytes::Vector{UInt8}) = begin
   n = length(bytes)
@@ -319,10 +359,11 @@ end
 
 """
 The pictures of the file `bytes`, when it's a picture file that moves, or
-nothing: for a file with one picture, and for one that macOS can't read.
+nothing: for a file with one picture, and for one that can't be read.
 """
 reel(bytes::Vector{UInt8}) = begin
-  (Sys.isapple() && moves(bytes)) || return nothing
+  moves(bytes) || return nothing
+  by_ffmpeg() && return ffmpeg_reel(bytes)
   data = ccall((:CFDataCreate, FOUNDATION), Object, (Object, Ptr{UInt8}, Clong), C_NULL, bytes, length(bytes))
   source = ccall((:CGImageSourceCreateWithData, IMAGEIO), Object, (Object, Object), data, C_NULL)
   ccall((:CFRelease, FOUNDATION), Cvoid, (Object,), data)
@@ -332,28 +373,83 @@ reel(bytes::Vector{UInt8}) = begin
   first = made == C_NULL ? nothing : picture(made)
   made == C_NULL || ccall((:CGImageRelease, GRAPHICS), Cvoid, (Object,), made)
   first === nothing && (ccall((:CFRelease, FOUNDATION), Cvoid, (Object,), source); return nothing)
-  starts, at = Float64[], 0.0
+  shows = Float64[]
   for i in 0:n-1
     facts = ccall((:CGImageSourceCopyPropertiesAtIndex, IMAGEIO), Object, (Object, Csize_t, Object), source, i, C_NULL)
-    shows = something(fact(facts, (2, 3)), 0.1)
+    push!(shows, something(fact(facts, (2, 3)), 0.1))
     facts == C_NULL || ccall((:CFRelease, FOUNDATION), Cvoid, (Object,), facts)
-    push!(starts, at)
-    # A picture that says it shows for next to no time shows for a tenth of a second, as in a browser
-    at += shows <= 0.011 ? 0.1 : shows
   end
+  starts, long = starts_of(shows)
   facts = ccall((:CGImageSourceCopyProperties, IMAGEIO), Object, (Object, Object), source, C_NULL)
   # A file that says nothing of it runs once. One that says 0 never stops.
   runs = something(fact(facts, (4,)), 1.0)
   facts == C_NULL || ccall((:CFRelease, FOUNDATION), Cvoid, (Object,), facts)
   kept = Vector{Union{Frame,Nothing}}(nothing, n)
   kept[1] = first
-  finalizer(close, Reel(source, first.wide, first.high, starts, at, runs <= 0 ? Inf : runs, first, kept, 4 * first.wide * first.high))
+  finalizer(close, Reel(source, nothing, "", 0, first.wide, first.high, starts, long, runs <= 0 ? Inf : runs, first, kept, 4 * first.wide * first.high))
 end
 
+"When each picture starts, and how long a run takes, for pictures that show for `shows` seconds each"
+starts_of(shows) = begin
+  starts, at = Float64[], 0.0
+  for s in shows
+    push!(starts, at)
+    # A picture that says it shows for next to no time shows for a tenth of a second, as in a browser
+    at += s <= 0.011 ? 0.1 : s
+  end
+  (starts, at)
+end
+
+"`reel`, with FFmpeg. It reads the pictures from a file, which goes when the Reel does."
+ffmpeg_reel(bytes) = begin
+  shows, runs = timing(bytes)
+  length(shows) > 1 && open!() || return nothing
+  file = tempname()
+  write(file, bytes)
+  s = stills(file; most=typemax(Int))
+  first = s === nothing || !advance!(s) ? nothing : leaf(s)
+  first === nothing && (s === nothing || close(s); rm(file; force=true); return nothing)
+  starts, long = starts_of(shows)
+  kept = Vector{Union{Frame,Nothing}}(nothing, length(shows))
+  kept[1] = first
+  finalizer(close, Reel(C_NULL, s, file, 1, first.wide, first.high, starts, long, runs, first, kept, 4 * first.wide * first.high))
+end
+
+"The picture that FFmpeg read last, as a Frame, or nothing when it has no pixels. What's see-through in it stays so."
+leaf(s::Stills) = begin
+  w, h = s.size
+  image = upright(s.painter, s.now, 0, w, h; see=true)
+  image == NO_IMAGE ? nothing : Frame(Ptr{Cvoid}(image), w, h)
+end
+
+"The picture numbered `i` of a Reel that FFmpeg reads. It reads them one after the other, so one from before means to start again."
+leaf!(r::Reel, i) = begin
+  if i <= r.leaf
+    close(r.leaves)
+    again = stills(r.file; most=typemax(Int))
+    again === nothing && return nothing
+    r.leaves, r.leaf = again, 0
+  end
+  while r.leaf < i
+    advance!(r.leaves) || return nothing
+    r.leaf += 1
+  end
+  leaf(r.leaves)
+end
+
+"Is the Reel's file closed?"
+closed(r::Reel) = r.source == C_NULL && r.leaves === nothing
+
 Base.close(r::Reel) = begin
-  r.source == C_NULL && return
-  ccall((:CFRelease, FOUNDATION), Cvoid, (Object,), r.source)
-  r.source = C_NULL
+  closed(r) && return
+  if r.leaves === nothing
+    ccall((:CFRelease, FOUNDATION), Cvoid, (Object,), r.source)
+    r.source = C_NULL
+  else
+    close(r.leaves)
+    r.leaves = nothing
+    rm(r.file; force=true)
+  end
   fill!(r.frames, nothing)
   r.room = 0
   nothing
@@ -376,11 +472,15 @@ frame(r::Reel, seconds::Real) = begin
   t = Float64(seconds)
   i = t <= 0 || r.long <= 0 ? 1 : t >= stops(r) ? length(r.starts) : searchsortedlast(r.starts, mod(t, r.long))
   kept = r.frames[i]
-  (kept !== nothing || r.source == C_NULL) && return something(kept, r.first)
-  made = ccall((:CGImageSourceCreateImageAtIndex, IMAGEIO), Object, (Object, Csize_t, Object), r.source, i - 1, C_NULL)
-  made == C_NULL && return r.first
-  shown = picture(made)
-  ccall((:CGImageRelease, GRAPHICS), Cvoid, (Object,), made)
+  (kept !== nothing || closed(r)) && return something(kept, r.first)
+  if r.leaves === nothing
+    made = ccall((:CGImageSourceCreateImageAtIndex, IMAGEIO), Object, (Object, Csize_t, Object), r.source, i - 1, C_NULL)
+    made == C_NULL && return r.first
+    shown = picture(made)
+    ccall((:CGImageRelease, GRAPHICS), Cvoid, (Object,), made)
+  else
+    shown = leaf!(r, i)
+  end
   shown === nothing && return r.first
   size = 4 * shown.wide * shown.high
   r.room + size <= KEPT && (r.frames[i] = shown; r.room += size)

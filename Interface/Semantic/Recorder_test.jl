@@ -6,14 +6,17 @@
 @use "../Geometric"...
 @use "../draw" frame rect
 @use "../testing"...
-@use "../media" Recording start! stop! recording elapsed loudness microphone ready duration
+@use "../media" Recording start! stop! recording elapsed loudness microphone ready duration can_play by_ffmpeg
 @use "./Recorder" AudioRecorder record! stop! toggle! parts plays
 @use "./Player" AudioPlayer
 
-if Sys.isapple()
+# In a test of the parts that Windows and Linux have, the microphone is a tone and no sound comes out
+by_ffmpeg() && (ENV["UI_SOUND"] = "none")
+can_play() || println("Recorder_test: the recording is skipped, since this computer hasn't got FFmpeg's libraries")
+if can_play()
 
 const CoreFoundation = "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation"
-loop(seconds) = ccall((:CFRunLoopRunInMode, CoreFoundation), Int32, (Ptr{Cvoid}, Float64, UInt8),
+loop(seconds) = by_ffmpeg() ? (sleep(seconds); Int32(0)) : ccall((:CFRunLoopRunInMode, CoreFoundation), Int32, (Ptr{Cvoid}, Float64, UInt8),
                       unsafe_load(cglobal((:kCFRunLoopDefaultMode, CoreFoundation), Ptr{Cvoid})), seconds, 0)
 
 "Run the loop until `f()` is true, for 5 seconds at the most. It's true if `f()` came true."

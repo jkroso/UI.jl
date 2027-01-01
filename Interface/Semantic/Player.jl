@@ -8,7 +8,7 @@
 @use "../abstract" SemanticUI WrapMode describe focus theme scale handled sized window_of carry!
 @use "../draw" draw cursor redraw_in! rect ishovered
 @use "../fonts" skia_font
-@use "../media" Drawn carry_on! Playback place_of isweb wanted ready failed duration span playing play! pause! seek! place! speed! volume volume! picture_size watch! watching picture shown! Levels finished level listen_keys! let_go_keys! taking_keys now_playing!
+@use "../media" Drawn carry_on! Playback place_of isweb wanted ready failed duration span playing play! pause! seek! place! speed! volume volume! picture_size watch! watching picture shown! Levels finished level listen_keys! let_go_keys! taking_keys now_playing! busy gone can_play by_ffmpeg
 @use "./Icon" Icon
 @use "./STLViewer" density smooth
 @use Colors: RGBA, @colorant_str
@@ -108,7 +108,8 @@
 # before. A stop doesn't take the key from another app, and nor does a video
 # that plays with no sound.
 #
-# macOS plays the file, so the players only work on a Mac. One file plays at a
+# macOS plays the file on a Mac, and FFmpeg's libraries play it on Windows and
+# Linux: see media.jl. One file plays at a
 # time: when a player starts, the one that was playing stops. A muted video is
 # the exception. When an app stops showing a player, its file stops within a
 # second or two.
@@ -312,7 +313,7 @@ key_held() = begin
   p = key_player[].value
   p isa Player || return false
   m = p.media
-  m isa Playback && m.player != C_NULL && ready(m) && time() - m.seen < 2 && !(!playing(m) && position(m) >= span(m)[2] - 0.05)
+  m isa Playback && !gone(m) && ready(m) && time() - m.seen < 2 && !(!playing(m) && position(m) >= span(m)[2] - 0.05)
 end
 
 "The name that the Control Centre shows for the file of `p`: its name without its ending. A stream has none."
@@ -321,7 +322,7 @@ title_of(p::Player) = isweb(p.path) ? "" : splitext(basename(p.path))[1]
 "Tell macOS whether `p` plays, what its file is called, and how far through the file it is"
 tell!(p::Player) = begin
   m = p.media
-  (m isa Playback && m.player != C_NULL) || return
+  (m isa Playback && !gone(m)) || return
   on = playing(m)
   told[] = (on, m.speed)
   from, to = span(m)
@@ -395,6 +396,8 @@ tick!(p::Player, wait) = begin
   p isa VideoPlayer && p.sliding && w !== nothing && !(Keys.mouse_left in w.keys) && (p.sliding = false)
   if !(ready(m) || failed(m)) || p.aim !== nothing
     redraw_in!(p, 1 / 30)
+  elseif busy(m)
+    redraw_in!(p, 1 / 60)   # the picture of a new place is on its way
   elseif wanted(m) !== nothing
     redraw_in!(p, 0.25)   # it waits for more of a stream
   elseif playing(m)
@@ -456,22 +459,21 @@ end
 "The border and the background that each player has"
 card(t) = (width(grow=GrowType.Grow), radius(8px), border(1px, :solid, t.line), background(t.surface))
 
-"What a player shows for a file that macOS can't play"
+"What a player shows for a file that can't be played"
 unplayable(p::Player, t, kind) =
   Row(card(t)..., height(56px * scale(t)), padding(16px * scale(t), 0px),
-    Text("$(basename(p.path)) isn't a $kind file that can be played", size=sized(12pt, t), color=t.dim))
+    Text(can_play() ? "$(basename(p.path)) isn't a $kind file that can be played" : "This app came without the parts that play sound and video",
+         size=sized(12pt, t), color=t.dim))
 
 const BAR, GAP = 2px, 1px   # how wide a bar of an AudioPlayer is, and the space between two bars
 
 describe(a::AudioPlayer) = begin
   t, k = theme(a), scale(theme(a))
-  Sys.isapple() || return Row(card(t)..., height(56px * k), padding(16px * k, 0px),
-                              Text("Sound plays on a Mac only", size=sized(12pt, t), color=t.dim))
   m = tick!(a, pace(a))
   failed(m) && return unplayable(a, t, "sound")
   a.levels === nothing && (a.levels = Levels(a.path))
   # The file is read a little in each frame, and the bars show as it goes
-  finished(a.levels) || (read!(a.levels); redraw_in!(a, 0.001))
+  finished(a.levels) || (read!(a.levels); redraw_in!(a, by_ffmpeg() ? 1 / 30 : 0.001))
   body = Row(card(t)..., height(56px * k), padding(12px * k, 0px), child_gap=12px * k,
     button(a, t, 32px * k),
     Box(width(grow=GrowType.Grow), height(32px * k)),   # the bars are drawn here
@@ -482,8 +484,6 @@ end
 describe(v::VideoPlayer) = begin
   t, k = theme(v), scale(theme(v))
   v.over = false
-  Sys.isapple() || return Row(card(t)..., height(56px * k), padding(16px * k, 0px),
-                              Text("Video plays on a Mac only", size=sized(12pt, t), color=t.dim))
   m = tick!(v, 1 / 60)
   failed(m) && return unplayable(v, t, "video")
   w, h = picture_size(m)

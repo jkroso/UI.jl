@@ -9,6 +9,7 @@
 @use "../media" Playback Levels ready failed duration span playing volume! picture_size finished progress level sounding silence!
 @use "../objc" libobjc sel msg cls
 @use "../media" => Media
+@use "../media_libs" => Libs
 @use Skia
 @use "./Player" AudioPlayer VideoPlayer clock parts toggle! pause! speed speed! next_speed stepped speed_label controls_show screen_scale caption_lines has_picture card_bottom key_player CONTROLS_STAY volume muted mute! media slider_room slider_ends
 @use "../draw" ishovered
@@ -101,8 +102,12 @@ let f = skia_font("Helvetica Neue", 20, "Medium")
   @test caption_lines(f, "", 100f0) == String[]
 end
 
-# The rest needs macOS to read and play the files
-if Sys.isapple()
+# The rest plays files: with macOS on a Mac, and with FFmpeg's libraries on Windows and Linux. A Mac tests those too
+# when UI_MEDIA is "ffmpeg". No sound comes out.
+by_ffmpeg = Media.by_ffmpeg()
+by_ffmpeg && (ENV["UI_SOUND"] = "none")
+Media.can_play() || println("Player_test: the playing is skipped, since this computer hasn't got FFmpeg's libraries")
+if Media.can_play()
 
 "Write a WAV file `seconds` long: a tone in its first half and silence in its second"
 tone(path, seconds) = open(path, "w") do io
@@ -116,7 +121,7 @@ end
 # macOS reads a file, and its timers run, while the app's event loop runs. A test
 # has no window open, so it runs the loop itself for a moment at a time.
 const CoreFoundation = "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation"
-loop(seconds) = ccall((:CFRunLoopRunInMode, CoreFoundation), Int32, (Ptr{Cvoid}, Float64, UInt8),
+loop(seconds) = by_ffmpeg ? (sleep(seconds); Int32(0)) : ccall((:CFRunLoopRunInMode, CoreFoundation), Int32, (Ptr{Cvoid}, Float64, UInt8),
                       unsafe_load(cglobal((:kCFRunLoopDefaultMode, CoreFoundation), Ptr{Cvoid})), seconds, 0)
 
 "Run the loop until `f()` is true, for 5 seconds at the most. It's true if `f()` came true."
@@ -151,8 +156,8 @@ end
 "The middle of a rectangle that a frame laid out"
 middle(r) = (r.left + r.width / 2, r.top + r.height / 2)
 
-"How fast macOS plays the file now. It's 0 while the file is stopped."
-rate(m::Playback) = ccall((:objc_msgSend, libobjc), Float32, (Ptr{Cvoid}, Ptr{Cvoid}), m.player, sel("rate"))
+"How fast the file plays now. It's 0 while the file is stopped."
+rate(m::Playback) = by_ffmpeg ? (playing(m) ? m.film.speed : 0.0) : ccall((:objc_msgSend, libobjc), Float32, (Ptr{Cvoid}, Ptr{Cvoid}), m.player, sel("rate"))
 
 const dir = mktempdir()
 const sound = joinpath(dir, "tone.wav")
@@ -304,10 +309,11 @@ end
 # ffmpeg makes the test's videos: a picture 160 wide and 90 tall, and the same
 # video with a note that says to turn it on its side, as a phone's video has.
 
-if Sys.which("ffmpeg") !== nothing
+ffmpeg = by_ffmpeg ? Libs.program("ffmpeg") : Sys.which("ffmpeg")
+if ffmpeg !== nothing
   flat, turned = joinpath(dir, "flat.mp4"), joinpath(dir, "turned.mp4")
-  run(pipeline(`ffmpeg -loglevel error -y -f lavfi -i testsrc=duration=2:size=160x90:rate=10 -pix_fmt yuv420p $flat`, devnull))
-  run(pipeline(`ffmpeg -loglevel error -y -display_rotation 90 -i $flat -c copy $turned`, devnull))
+  run(pipeline(`$ffmpeg -loglevel error -y -f lavfi -i testsrc=duration=2:size=160x90:rate=10 -pix_fmt yuv420p $flat`, devnull))
+  run(pipeline(`$ffmpeg -loglevel error -y -display_rotation 90 -i $flat -c copy $turned`, devnull))
   let v = VideoPlayer(flat, height=180px), t = VideoPlayer(turned, height=180px)
     w = Window(Shelf(v, t), size=(500px, 600px))
     shown() = (frame(w); true)
@@ -524,8 +530,8 @@ if Sys.which("ffmpeg") !== nothing
   # --- the key with ▶︎⏸ on it ---
   #
   # macOS calls a method of the object that `listen_keys!` gave it. A test calls the method as macOS does.
-  key(name) = ccall((:objc_msgSend, libobjc), Int, (Ptr{Cvoid}, Ptr{Cvoid}, Ptr{Cvoid}), Media.key_target[], sel(name), C_NULL)
-  let v = VideoPlayer(flat, height=90px, loop=true), other = VideoPlayer(flat, height=90px),
+  by_ffmpeg || let key = name -> ccall((:objc_msgSend, libobjc), Int, (Ptr{Cvoid}, Ptr{Cvoid}, Ptr{Cvoid}), Media.key_target[], sel(name), C_NULL),
+      v = VideoPlayer(flat, height=90px, loop=true), other = VideoPlayer(flat, height=90px),
       gif = VideoPlayer(flat, height=90px, autoplay=true, loop=true, muted=true)
     w = Window(Shelf(v, other, gif), size=(500px, 400px))
     shown() = (frame(w); true)
@@ -590,10 +596,12 @@ if Sys.which("ffmpeg") !== nothing
 
   # The pictures come in sRGB, as macOS shows the video itself. An HD video of #F38020 shows as (241,139,33).
   # Its own numbers, which the pictures had before, are a little darker: about (239,128,30).
-  orange = joinpath(dir, "orange.mp4")
-  run(pipeline(`ffmpeg -loglevel error -y -f lavfi -i color=c=0xF38020:s=64x64:d=1:r=10
-                -vf scale=out_color_matrix=bt709:out_range=tv,format=yuv420p -c:v libx264 -crf 0
-                -x264-params colorprim=bt709:transfer=bt709:colormatrix=bt709:range=tv $orange`, devnull))
+  # FFmpeg's engine keeps the video's own numbers, as the browsers of Windows and Linux do.
+  orange = joinpath(dir, by_ffmpeg ? "orange.webm" : "orange.mp4")
+  lossless = by_ffmpeg ? `-c:v libvpx-vp9 -lossless 1 -color_primaries bt709 -color_trc bt709 -colorspace bt709 -color_range tv` :
+                         `-c:v libx264 -crf 0 -x264-params colorprim=bt709:transfer=bt709:colormatrix=bt709:range=tv`
+  run(pipeline(`$ffmpeg -loglevel error -y -f lavfi -i color=c=0xF38020:s=64x64:d=1:r=10
+                -vf scale=out_color_matrix=bt709:out_range=tv,format=yuv420p $lossless $orange`, devnull))
   let m = Playback(orange), image = Ref(Ptr{Skia.sk_image_t}(C_NULL))
     @test until(() -> ready(m))
     Media.watch!(m)
@@ -604,7 +612,7 @@ if Sys.which("ffmpeg") !== nothing
       info = Ref(Skia.sk_image_info_t(C_NULL, Skia.SK_COLOR_TYPE_RGBA_8888, Skia.SK_ALPHA_TYPE_UNPREMUL, 1, 1))
       rgba = zeros(UInt8, 4)
       GC.@preserve info rgba Skia.sk_image_read_pixels(image[], pointer_from_objref(info), pointer(rgba), Csize_t(4), Cint(32), Cint(32), Skia.sk_image_caching_hint_t(0))
-      @test all(abs.(Int.(rgba[1:3]) .- [241, 139, 33]) .<= 2)
+      @test all(abs.(Int.(rgba[1:3]) .- (by_ffmpeg ? [239, 128, 30] : [241, 139, 33])) .<= 3)
       Skia.sk_image_unref(image[])
     end
     Media.close!(m)

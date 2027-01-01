@@ -6,7 +6,7 @@
 @use "../Specific"... text_width
 @use "../abstract" SemanticUI WrapMode describe focus theme scale handled sized carry!
 @use "../draw" draw cursor redraw_in! rect
-@use "../media" Recording start! stop! recording elapsed loudness microphone ask_microphone! can_ask
+@use "../media" Recording start! stop! recording elapsed loudness microphone ask_microphone! can_ask can_play by_ffmpeg
 @use "./Icon" Icon
 @use "./Player" AudioPlayer card clock within BAR GAP pause! toggle!
 @use Colors: RGB, @colorant_str
@@ -21,9 +21,9 @@
 # file. If the file is there already, the recorder is a player from the start.
 #
 # macOS asks once whether the app may use the microphone. The recorder waits
-# while macOS asks, and starts when the answer is yes. macOS records the sound,
-# so the recorder only works on a Mac. A recording goes on until it's stopped
-# or the app quits, even while the app doesn't show the recorder.
+# while macOS asks, and starts when the answer is yes. Windows and Linux don't
+# ask. A recording goes on until it's stopped or the app quits, even while the
+# app doesn't show the recorder.
 
 const RED = RGB(0.92, 0.26, 0.24)   # the button that records is this colour in any theme
 const STEP = 0.1                    # how many seconds of sound each bar shows
@@ -55,7 +55,7 @@ when the answer is yes.
 record!(a::AudioRecorder) = begin
   recording(a) && return a
   a.problem = ""
-  Sys.isapple() || (a.problem = "Sound records on a Mac only"; return a)
+  can_play() || (a.problem = "This app came without the parts that record sound"; return a)
   allowed = microphone()
   if allowed == :ask
     # A program that runs in a terminal can't ask, and macOS would stop it if it tried
@@ -68,15 +68,22 @@ record!(a::AudioRecorder) = begin
     return a
   end
   a.waiting = false
-  allowed == :no && (a.problem = "This app may not use the microphone. Allow it in System Settings › Privacy & Security."; return a)
+  allowed == :no && (a.problem = no_microphone(); return a)
   # The player had the old file open
   a.player === nothing || (pause!(a.player); a.player = nothing)
   r = Recording(a.path)
-  start!(r) || (a.problem = "macOS couldn't record into $(basename(a.path))"; return a)
+  # A program only finds out that Windows or Linux keeps the microphone from it when it starts
+  start!(r) || (a.problem = by_ffmpeg() ? no_microphone() : "macOS couldn't record into $(basename(a.path))"; return a)
   a.recording = r
   empty!(a.heard)
   a
 end
+
+"Why this app can't use the microphone, and where to change that"
+no_microphone() =
+  !by_ffmpeg() ? "This app may not use the microphone. Allow it in System Settings › Privacy & Security." :
+  Sys.iswindows() ? "There's no microphone that this app may use. Look in Settings › Privacy & security › Microphone." :
+  "There's no microphone that this app can use. Look in your system's sound settings."
 
 "Stop recording. From then on, the recorder plays the file."
 stop!(a::AudioRecorder) = begin

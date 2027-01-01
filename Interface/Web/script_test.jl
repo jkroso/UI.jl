@@ -10,6 +10,7 @@
 @use "./script" => Script
 @use "./live" => Live
 @use "./main" => Web
+@use "./video" => Film
 
 "The page that `html` writes, with its scripts run"
 running(html; kw...) = Live.live(html; wide=400, kw...)
@@ -1312,7 +1313,7 @@ end
   close(l_bin)
 
   # HTMLVideoElement metadata, events, play/pause/seek backed by video.jl
-  if Sys.isapple() && isfile(joinpath(@__DIR__, "test_clip.mp4"))
+  if Film.can_play() && isfile(joinpath(@__DIR__, "test_clip.mp4"))
     clip_bytes = read(joinpath(@__DIR__, "test_clip.mp4"))
     vid_load(addr) = endswith(addr, "clip.mp4") ? clip_bytes : nothing
     l_vid = Live.live("""<!DOCTYPE html><body>
