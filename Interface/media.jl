@@ -69,16 +69,26 @@ can_ask() = !by_ffmpeg() && Mac.can_ask()
 ask_microphone!() = by_ffmpeg() ? nothing : Mac.ask_microphone!()
 
 # --- the keys that play and stop: see media_mac.jl ---
+#
+# On Windows and Linux an app can give its own way to get them, in `key_service`.
+
+"""
+What gets the key that plays and stops when macOS doesn't: the functions
+`listen!`, `let_go!`, `taking` and `now_playing!`, which take what the ones
+below take. It's nothing until an app gives one, and then the key does nothing.
+"""
+const key_service = Ref{Union{Nothing,NamedTuple{(:listen!, :let_go!, :taking, :now_playing!)}}}(nothing)
+keys_of(name, args...; kwargs...) = key_service[] === nothing ? nothing : Base.invokelatest(key_service[][name], args...; kwargs...)
 
 "Call `f(command)` each time the key that plays and stops is pressed. `holds()` says whether the app still has something for the key to do."
-listen_keys!(f; holds=() -> true) = by_ffmpeg() ? nothing : Mac.listen_keys!(f; holds)
+listen_keys!(f; holds=() -> true) = by_ffmpeg() ? keys_of(:listen!, f; holds) : Mac.listen_keys!(f; holds)
 "Give the key that plays and stops back to the other apps"
-let_go_keys!() = by_ffmpeg() ? nothing : Mac.let_go_keys!()
+let_go_keys!() = by_ffmpeg() ? keys_of(:let_go!) : Mac.let_go_keys!()
 "Has this app the key that plays and stops now?"
-taking_keys() = !by_ffmpeg() && Mac.taking_keys()
+taking_keys() = by_ffmpeg() ? keys_of(:taking) === true : Mac.taking_keys()
 "Tell the system what this app plays, so that the key comes to it"
-now_playing!(state::Symbol; kwargs...) = by_ffmpeg() ? nothing : Mac.now_playing!(state; kwargs...)
+now_playing!(state::Symbol; kwargs...) = by_ffmpeg() ? keys_of(:now_playing!, state; kwargs...) : Mac.now_playing!(state; kwargs...)
 
 export Drawn, carry_on!, Playback, ready, failed, duration, span, playing, play!, pause!, seek!, place!, volume!, speed!, picture_size, watch!, watching, picture, shown!, close!, silence!,
        sounding, listen_keys!, let_go_keys!, taking_keys, now_playing!, Levels, finished, progress, level, Recording, start!, stop!, recording, elapsed, loudness, microphone, ask_microphone!, can_ask,
-       busy, gone, can_play, by_ffmpeg
+       busy, gone, can_play, by_ffmpeg, key_service

@@ -290,15 +290,14 @@ end
 
 # The player that the key plays and stops. It's weak, so that a player the app drops goes.
 const key_player = Ref(WeakRef(nothing))
-# What macOS was last told: whether the player plays, and how fast
+# What the system was last told: whether the player plays, and how fast
 const told = Ref((false, 1.0))
 
 "Is `p` the player that the key plays and stops? None is, once the app has given the key back."
 keyed(p::Player) = key_player[].value === p && taking_keys()
 
-"Make `p` the player that the key with ▶︎⏸ on it plays and stops, and tell macOS that the app plays it"
+"Make `p` the player that the key with ▶︎⏸ on it plays and stops, and tell the system that the app plays it"
 claim!(p::Player) = begin
-  Sys.isapple() || return
   key_player[] = WeakRef(p)
   listen_keys!(key_pressed, holds=key_held)
   tell!(p)
@@ -319,7 +318,7 @@ end
 "The name that the Control Centre shows for the file of `p`: its name without its ending. A stream has none."
 title_of(p::Player) = isweb(p.path) ? "" : splitext(basename(p.path))[1]
 
-"Tell macOS whether `p` plays, what its file is called, and how far through the file it is"
+"Tell the system whether `p` plays, what its file is called, and how far through the file it is"
 tell!(p::Player) = begin
   m = p.media
   (m isa Playback && !gone(m)) || return
@@ -388,7 +387,7 @@ sooner while the file loads or goes to a new time.
 """
 tick!(p::Player, wait) = begin
   m = place!(shown!(media(p)))
-  # The file can stop by itself at its end, or when another file starts. macOS should know.
+  # The file can stop by itself at its end, or when another file starts. The system should know.
   keyed(p) && told[] != (playing(m), m.speed) && tell!(p)
   w = window_of(p)
   # The button can come up while the mouse is somewhere else, and then no move tells the player
@@ -402,6 +401,8 @@ tick!(p::Player, wait) = begin
     redraw_in!(p, 0.25)   # it waits for more of a stream
   elseif playing(m)
     redraw_in!(p, wait)
+  elseif keyed(p) && key_held()
+    redraw_in!(p, 1)      # a window where nothing moves makes no frames, and the key is the player's for as long as it's shown
   end
   m
 end

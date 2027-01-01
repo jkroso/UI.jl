@@ -580,6 +580,35 @@ if ffmpeg !== nothing
     pause!(gif)
   end
 
+  # On Windows and Linux an app gives its own way to get the key
+  by_ffmpeg && let v = VideoPlayer(flat, height=90px, loop=true), on_key = Ref{Any}(nothing), still = Ref{Any}(nothing), told = Any[]
+    let_go!() = (on_key[] === nothing || push!(told, :gone); on_key[] = nothing)
+    Media.key_service[] = (listen! = (f; holds) -> (on_key[] = f; still[] = holds), let_go!, taking = () -> on_key[] !== nothing,
+                           now_playing! = (state; kwargs...) -> push!(told, state => kwargs[:title]))
+    w = Window(Shelf(v), size=(500px, 200px))
+    shown() = (frame(w); true)
+    @test until(() -> shown() && ready(v))
+    volume!(v.media, 0)
+    toggle!(v)
+    @test playing(v) && Media.taking_keys() && told == [:playing => "flat"]
+    on_key[](:toggle)
+    @test !playing(v) && last(told) == (:paused => "flat")
+    # A paused video on the screen keeps the key. The window makes a frame only when something asks for one.
+    frame(w)
+    t = time()
+    while (left = t + 3 - time()) > 0
+      soon = w.wake > 0 ? w.wake : Inf
+      sleep(min(soon, left))
+      soon < left && frame(w)
+    end
+    @test still[]() && on_key[](:toggle) && playing(v)
+    pause!(v)
+    # A video that's gone from the screen doesn't
+    sleep(2.1)
+    @test !still[]() && !on_key[](:toggle) && !playing(v) && !Media.taking_keys() && last(told) == :gone
+    Media.key_service[] = nothing
+  end
+
   # A player that isn't shown hasn't asked macOS for its file
   let v = VideoPlayer(flat)
     @test !ready(v) && !failed(v) && !playing(v) && !has_picture(v)
