@@ -1,4 +1,4 @@
-@use "github.com/jkroso/MiniFB.jl/skia" SkiaFont fontmgr find_typeface
+@use "github.com/jkroso/MiniFB.jl/skia" SkiaFont fontmgr find_typeface one_family
 @use "github.com/jkroso/MiniFB.jl" flt
 @use Fontconfig
 @use Skia
@@ -48,7 +48,7 @@ hides its faces, as it does for its own fonts whose names start with a dot.
 """
 installed_faces(family::AbstractString) = get!(_faces, String(family)) do
   faces = FontFace[]
-  set = Skia.sk_fontmgr_match_family(fontmgr[], String(family))
+  set = Skia.sk_fontmgr_match_family(fontmgr[], one_family(fontmgr[], family))
   set == C_NULL && return faces
   for i in 0:Skia.sk_fontstyleset_get_count(set)-1
     style = Skia.sk_fontstyle_new(Int32(400), Int32(Skia.SK_FONT_STYLE_WIDTH_NORMAL), Skia.SK_FONT_STYLE_SLANT_UPRIGHT)
@@ -69,7 +69,7 @@ named_face(family::AbstractString, name::AbstractString) = begin
   key = face_key(isempty(name) ? "Regular" : name)
   i = findfirst(f -> face_key(f.name) == key, installed_faces(family))
   i === nothing && return nothing
-  set = Skia.sk_fontmgr_match_family(fontmgr[], String(family))
+  set = Skia.sk_fontmgr_match_family(fontmgr[], one_family(fontmgr[], family))
   typeface = Skia.sk_fontstyleset_create_typeface(set, Cint(i - 1))
   Skia.sk_fontstyleset_unref(set)
   typeface == C_NULL ? nothing : (installed_faces(family)[i], typeface)
