@@ -489,7 +489,7 @@ forget!(f::Files; again=false, hard=false) = begin
   empty!(f.known); empty!(f.queue); empty!(f.checking)
   delete!(REQUEST_BODIES, f)
   f.running, f.held = 0, 0
-  now = time()
+  now = nextfloat(time())   # Windows' clock goes in steps, and a copy that was kept in this one is from before too
   (again || hard) && (f.since = now)
   hard && (f.fresh_from = now)
   f
