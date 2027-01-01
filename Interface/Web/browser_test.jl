@@ -19,6 +19,10 @@
 @use "./select" => Select
 @use "./video" => Film
 
+# ⌘ on a Mac and Ctrl elsewhere, and the key that goes by words
+const CMD = Sys.isapple() ? Keys.cmd : Keys.ctrl
+const BY_WORDS = Sys.isapple() ? Keys.opt : Keys.ctrl
+
 "Save a picture of the window `w` in the folder that `UI_SHOTS` names, if it names one"
 shot(w, name) = haskey(ENV, "UI_SHOTS") && save_png(joinpath(ENV["UI_SHOTS"], endswith(name, ".png") ? name : name * ".png"), w)
 
@@ -362,15 +366,27 @@ const HOME = """<!DOCTYPE html><title>Home &amp; garden</title><link rel=stylesh
   @test attr(q, "value") == "snow day"
   press!(w, Keys.left); press!(w, Keys.left, Keys.shft)
   @test (b.caret, b.anchor) == (6, 7)
-  press!(w, Keys.a, Keys.cmd)
-  press!(w, Keys.c, Keys.cmd)
+  press!(w, Keys.a, CMD)
+  press!(w, Keys.c, CMD)
   press!(w, Keys.right)
-  press!(w, Keys.v, Keys.cmd)
+  press!(w, Keys.v, CMD)
   @test attr(q, "value") == "snow daysnow day" && b.caret == 16
-  press!(w, Keys.a, Keys.cmd)
+  press!(w, Keys.a, CMD)
   type!(w, "snow day")
   @test attr(q, "value") == "snow day"
   shot(w, "web-browser-typing.png")
+  # By words: to the start of one going back, and past its end going on
+  press!(w, Keys.left, BY_WORDS)
+  @test (b.caret, b.anchor) == (5, 5)
+  press!(w, Keys.left, BY_WORDS, Keys.shft)
+  @test (b.caret, b.anchor) == (0, 5)
+  press!(w, Keys.right, BY_WORDS)
+  @test (b.caret, b.anchor) == (4, 4)
+  press!(w, Keys.backspace, BY_WORDS)
+  @test attr(q, "value") == " day" && b.caret == 0
+  type!(w, "snow")
+  press!(w, Keys.right, BY_WORDS)
+  @test attr(q, "value") == "snow day" && b.caret == 8
   # The caret is where the page drew the letters: after the last one, inside the field
   stops = Browsers.caret_stops(b, q)
   @test length(stops) == 9 && issorted(first.(stops)) && 0 < stops[1][1] < stops[end][1] < 210 && 120 <= stops[1][2] < 140
@@ -559,7 +575,7 @@ end
   @test Browsers.cursor(b) == :arrow
   drag!(spot(a), spot(z))
   @test Browsers.selected_words(b) == "One two three" && b.drag == :none && b.down === nothing
-  press!(w, Keys.c, Keys.cmd)
+  press!(w, Keys.c, CMD)
   @test clipboard(w) == "One two three"
   shot(w, "web-browser-selected.png")
   # A drag that starts on a link selects its words, and doesn't follow it
@@ -590,7 +606,7 @@ end
   click!(w, spot(around("second")[2]), Keys.shft)
   @test Browsers.selected_words(b) == "One two three, and a link here.\nA second"
   # ⌘A selects all of the page's words
-  press!(w, Keys.a, Keys.cmd)
+  press!(w, Keys.a, CMD)
   @test startswith(Browsers.selected_words(b), "One two") && endswith(Browsers.selected_words(b), "The end")
 
   # A box that cuts what's in it hides its words. They have no marks where they can't be seen, and the mouse doesn't
@@ -626,7 +642,7 @@ end
   f = around("in a field")[1]
   drag!(spot(f), spot(f + 4))
   @test Browsers.field(b) !== nothing && (b.anchor, b.caret) == (0, 4) && Browsers.selected_words(b) == ""
-  press!(w, Keys.c, Keys.cmd)
+  press!(w, Keys.c, CMD)
   @test clipboard(w) == "in a"
   close(w)
 end

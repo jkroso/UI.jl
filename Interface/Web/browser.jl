@@ -1014,15 +1014,40 @@ does it only with the keys that it's for. A key that holds all four does none.
 """
 held_keys(w) = w.keys & (Keys.ctrl | Keys.cmd | Keys.opt | Keys.shft)
 
+# ⌘ on a Mac and Ctrl elsewhere, for A, C, X and V, and ⌥ on a Mac and Ctrl elsewhere, to go by words
+const COMMAND = Sys.isapple() ? Keys.cmd : Keys.ctrl
+const BY_WORDS = Sys.isapple() ? Keys.opt : Keys.ctrl
+
+"The place in the letters `text` that a move by a word goes to from `at`: the word's start going back, and its end going on"
+word_edge(text::Vector{Char}, at::Int, back::Bool) = begin
+  inword(k) = isletter(text[k]) || isnumeric(text[k]) || text[k] == '_'
+  if back
+    while at > 0 && !inword(at); at -= 1 end
+    while at > 0 && inword(at); at -= 1 end
+  else
+    while at < length(text) && !inword(at + 1); at += 1 end
+    while at < length(text) && inword(at + 1); at += 1 end
+  end
+  at
+end
+
 "What the key `K` does in the field `e` that has the keyboard: `handled`, or nothing for a key that's for the app"
 edit!(b::Browser, e::Element, K, w) = begin
   down = held_keys(w)
   shift = Keys.shft in down
   n = length(Forms.value(e))
   lo, hi = selected(b, e)
-  if Keys.cmd in down
+  # By words: ⌥ with an arrow or ⌫ on a Mac, and Ctrl elsewhere. The words of a password are secret, so it goes to an end.
+  if down in (BY_WORDS, BY_WORDS | Keys.shft) && K in (Keys.left, Keys.right, Keys.backspace, Keys.delete)
+    back = K in (Keys.left, Keys.backspace)
+    at = Forms.kind(e) == "password" ? (back ? 0 : n) : word_edge(collect(Forms.value(e)), b.caret, back)
+    K in (Keys.left, Keys.right) && return caret!(b, e, at, shift)
+    hi > lo || (b.anchor = at)
+    return b.anchor == b.caret ? handled : type!(b, e, "")
+  end
+  if COMMAND in down
     # ⌘A, ⌘C, ⌘X and ⌘V with ⌘ alone. ⌘← and ⌘→ can have ⇧ with them, to grow the selection.
-    alone, moving = down == Keys.cmd, down in (Keys.cmd, Keys.cmd | Keys.shft)
+    alone, moving = down == COMMAND, down in (COMMAND, COMMAND | Keys.shft)
     K == Keys.a && alone && return (b.anchor = 0; caret!(b, e, n, true))
     K == Keys.left && moving && return caret!(b, e, 0, shift)
     K == Keys.right && moving && return caret!(b, e, n, shift)
@@ -1378,7 +1403,7 @@ browser_keydown!(b::Browser, w, K::Keys, is_repeat::Bool) = begin
   b.active || return nothing
   # The other buttons of the mouse do nothing here
   K in (Keys.mouse_right, Keys.mouse_back, Keys.mouse_forward) && return nothing
-  cmd, shift = Keys.cmd in w.keys, Keys.shft in w.keys
+  cmd, shift = COMMAND in w.keys, Keys.shft in w.keys
   l, name = live(b), key_name(K, shift)
   # Esc takes the mouse back from a script that has it to itself, and the page doesn't hear that Esc
   if K == Keys.escape && l !== nothing && Live.locked(l)
@@ -1387,7 +1412,7 @@ browser_keydown!(b::Browser, w, K::Keys, is_repeat::Bool) = begin
     wake!(b)
     return handled
   end
-  keydown() = Live.key!(l, "keydown", name; code=key_code(K), repeat=is_repeat, shift, meta=cmd, ctrl=Keys.ctrl in w.keys, alt=Keys.opt in w.keys)
+  keydown() = Live.key!(l, "keydown", name; code=key_code(K), repeat=is_repeat, shift, meta=Keys.cmd in w.keys, ctrl=Keys.ctrl in w.keys, alt=Keys.opt in w.keys)
   # A key that's held with others types nothing itself. The page's scripts hear it go down, and the app has it too.
   if K in HELD
     l === nothing || (keydown(); l.scripts.changed && wake!(b))
@@ -1405,8 +1430,8 @@ browser_keydown!(b::Browser, w, K::Keys, is_repeat::Bool) = begin
   e === nothing || return edit!(b, e, K, w)
   down = held_keys(w)
   if cmd
-    K == Keys.c && down == Keys.cmd && return (copy_words!(b, w); handled)
-    K == Keys.a && down == Keys.cmd && return (select_all!(b); handled)
+    K == Keys.c && down == COMMAND && return (copy_words!(b, w); handled)
+    K == Keys.a && down == COMMAND && return (select_all!(b); handled)
     return nothing
   end
   # The keys that scroll the page work by themselves. Space with ⇧ goes back up.
